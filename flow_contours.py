@@ -1,6 +1,6 @@
 """Display OpenFOAM cell and boundary fields on the solved polyMesh."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import math
 import re
@@ -10,7 +10,41 @@ from cfd_mesh import MAX_CELLS
 from mesh_preview import PreviewSample, SECTION_LIMIT, cut_polygon
 
 
-FIELDS = {"pressure": ("p", "scalar", "Pa"), "speed": ("U", "vector", "m/s")}
+@dataclass(frozen=True)
+class Field:
+    """A contour quantity: an OpenFOAM field file and how its values are shown.
+
+    op: "value", "magnitude", or a vector component index 0-2. Kinematic
+    OpenFOAM pressures and stresses are multiplied by the density (to_pa).
+    """
+    file: str
+    kind: str
+    unit: str
+    op: object = "value"
+    to_pa: bool = False
+    surface_only: bool = False
+    # Long-tailed quantities: colours span the 1st-99th percentile of the cells.
+    percentile_scale: bool = False
+
+
+FIELDS = {
+    "pressure": Field("p", "scalar", "Pa", to_pa=True),
+    "total_pressure": None,  # p + ½ρ|U|², built from pressure and speed.
+    "speed": Field("U", "vector", "m/s", "magnitude"),
+    "ux": Field("U", "vector", "m/s", 0),
+    "uy": Field("U", "vector", "m/s", 1),
+    "uz": Field("U", "vector", "m/s", 2),
+    # Written after the solve by foamPostProcess (app.DERIVED_FUNCTIONS).
+    "vorticity": Field("vorticity", "vector", "1/s", "magnitude", percentile_scale=True),
+    "q": Field("Q", "scalar", "1/s²", percentile_scale=True),
+    "wall_shear": Field("wallShearStress", "vector", "Pa", "magnitude", to_pa=True, surface_only=True),
+}
+UNITS = {name: ("Pa" if spec is None else spec.unit) for name, spec in FIELDS.items()}
+# Saved transient frames hold p and U only.
+BASE_FIELDS = ("pressure", "speed")
+# The channel–GDL contact patches are mostly an internal coupled interface:
+# their wall-type values (e.g. wall shear 20× the real walls) are not shown.
+INTERFACE_PATCHES = frozenset(("channelCouple", "gdlCouple"))
 SURFACE_LIMIT = 46_000
 
 
@@ -61,8 +95,8 @@ def timeline(case, rho, cells, area):
         _, areas = cfd_case.mesh_geometry(case)
         for time in times:
             drop = None
-            for field in FIELDS:
-                internal, boundary = read_field(time, field, cells, rho, patches, owners)
+            for field in BASE_FIELDS:
+                internal, boundary = read_field(time, FIELDS[field], cells, rho, patches, owners)
                 arrays = [internal, *boundary.values()]
                 lo, hi = min(map(min, arrays)), max(map(max, arrays))
                 previous = limits.get(field, (lo, hi))
@@ -86,25 +120,37 @@ class SolvedMesh:
     owners: list
     neighbours: list
     patches: dict
-    fields: dict
-    boundaries: dict
+    time: object
+    rho: float
+    cells: int
+    loaded: dict = field(default_factory=dict)
 
 
-def read_field(time, field, cells, rho, patches, owners):
-    filename, kind, _ = FIELDS[field]
-    text = cfd_case.foam_text(time / filename)
-    convert = math.hypot if kind == "vector" else None
-    raw = cfd_case.field_values(text, "internalField", kind, cells)
-    values = [convert(*row) for row in raw] if convert else [value * rho for value in raw]
+def converter(spec, rho):
+    """Map one raw OpenFOAM value (number or vector) to the shown number."""
+    scale = rho if spec.to_pa else 1.0
+    if spec.op == "magnitude":
+        return lambda row: math.hypot(*row) * scale
+    if isinstance(spec.op, int):
+        return lambda row: row[spec.op] * scale
+    return lambda value: value * scale
+
+
+def read_field(time, spec, cells, rho, patches, owners):
+    path = time / spec.file
+    if not path.is_file():
+        raise ValueError("이 결과에는 선택한 물리량이 저장되어 있지 않습니다. 이 기능을 넣은 뒤 계산한 실행에서 볼 수 있습니다.")
+    text = cfd_case.foam_text(path)
+    convert = converter(spec, rho)
+    values = [convert(row) for row in cfd_case.field_values(text, "internalField", spec.kind, cells)]
     boundary = {}
     for name, (start, size) in patches.items():
         if not size:
             continue
         block = cfd_case.patch_content(text, name)
         if re.search(r"\bvalue\s+(?:uniform|nonuniform)\b", block):
-            raw = cfd_case.field_values(block, "value", kind, size)
-            data = [convert(*row) for row in raw] if convert else [value * rho for value in raw]
-        elif kind == "vector" and re.search(r"\btype\s+noSlip\s*;", block):
+            data = [convert(row) for row in cfd_case.field_values(block, "value", spec.kind, size)]
+        elif spec.kind == "vector" and re.search(r"\btype\s+noSlip\s*;", block):
             data = [0.0] * size
         else:
             data = [values[owner] for owner in owners[start:start + size]]
@@ -114,6 +160,27 @@ def read_field(time, field, cells, rho, patches, owners):
     ):
         raise ValueError("컨투어에 표시할 필드에 유한하지 않은 값이 있습니다.")
     return values, boundary
+
+
+def field_data(mesh, name):
+    """Cell and boundary values of one contour quantity, read once per loaded result."""
+    if name not in mesh.loaded:
+        if name == "total_pressure":
+            (p, p_wall), (u, u_wall) = field_data(mesh, "pressure"), field_data(mesh, "speed")
+            dynamic = 0.5 * mesh.rho
+            mesh.loaded[name] = ([a + dynamic * b * b for a, b in zip(p, u)],
+                                 {patch: [a + dynamic * b * b for a, b in zip(p_wall[patch], u_wall[patch])]
+                                  for patch in p_wall})
+        else:
+            mesh.loaded[name] = read_field(mesh.time, FIELDS[name], mesh.cells, mesh.rho, mesh.patches, mesh.owners)
+    return mesh.loaded[name]
+
+
+def available_fields(time):
+    """Contour quantities a solved time folder can show."""
+    present = {spec.file for spec in FIELDS.values() if spec and (time / spec.file).is_file()}
+    return [name for name, spec in FIELDS.items() if (spec.file if spec else "p") in present
+            and (spec is not None or "U" in present)]
 
 
 @lru_cache(maxsize=1)
@@ -137,15 +204,16 @@ def load(case, time_name, rho, expected_cells, live=False):
     if (not coverage or coverage[0][0] != len(neighbours) or coverage[-1][1] != len(owners)
             or any(first[1] != second[0] for first, second in zip(coverage, coverage[1:]))):
         raise ValueError("OpenFOAM 외곽 격자 면이 경계 패치와 일치하지 않습니다.")
-    fields, boundaries = {}, {}
-    for field in FIELDS:
-        fields[field], boundaries[field] = read_field(time, field, cells, rho, patches, owners)
-    return SolvedMesh(points, bounds, faces, owners, neighbours, patches, fields, boundaries)
-
+    solved = SolvedMesh(points, bounds, faces, owners, neighbours, patches, time, rho, cells)
+    for name in BASE_FIELDS:  # Checked on load so a broken result fails early.
+        field_data(solved, name)
+    return solved
 
 def surface_samples(mesh, field):
     samples = PreviewSample(SURFACE_LIMIT)
-    for name, values in mesh.boundaries[field].items():
+    for name, values in field_data(mesh, field)[1].items():
+        if name in INTERFACE_PATCHES:
+            continue
         start, _ = mesh.patches[name]
         for face, value in zip(mesh.faces[start:start + len(values)], values):
             samples.append(([(node, mesh.points[node]) for node in face], value))
@@ -173,7 +241,7 @@ def cell_edges(faces):
 
 def section_samples(mesh, field, axis, position):
     samples = PreviewSample(SECTION_LIMIT)
-    values = mesh.fields[field]
+    values = field_data(mesh, field)[0]
     delta = mesh.bounds[axis + 3] - mesh.bounds[axis]
     epsilon = max(delta * 1e-12, math.ulp(position) * 8)
     offsets = [point[axis] - position for point in mesh.points]
@@ -228,6 +296,8 @@ def middle_profile(case, instant, rho, cells):
 
 
 def preview(mesh, field, axis=None, fraction=0.5):
+    if FIELDS[field] is not None and FIELDS[field].surface_only and axis is not None:
+        raise ValueError("벽 전단응력은 전체 표면 보기에서만 볼 수 있습니다.")
     position = None
     if axis is None:
         samples = surface_samples(mesh, field)
@@ -246,9 +316,19 @@ def preview(mesh, field, axis=None, fraction=0.5):
             ids.append(indices[key])
         polygons.append(ids)
         values.append(value)
-    scale = [mesh.fields[field], *mesh.boundaries[field].values()]
+    internal, boundary = field_data(mesh, field)
+    scale = [internal, *(values for name, values in boundary.items() if name not in INTERFACE_PATCHES)]
+    lowest, highest = min(map(min, scale)), max(map(max, scale))
+    low, high, clipped = lowest, highest, False
+    if FIELDS[field] is not None and FIELDS[field].percentile_scale and len(internal) >= 100:
+        ordered = sorted(internal)
+        low, high = ordered[len(ordered) // 100], ordered[-1 - len(ordered) // 100]
+        clipped = low < high and (low > lowest or high < highest)
+        if not clipped:
+            low, high = lowest, highest
     return {
         "bounds_mm": mesh.bounds, "points_mm": points, "polygons": polygons, "values": values,
-        "minimum": min(map(min, scale)), "maximum": max(map(max, scale)), "unit": FIELDS[field][2],
+        "minimum": low, "maximum": high, "unit": UNITS[field],
+        "clipped": clipped, "range_minimum": lowest, "range_maximum": highest,
         "position_mm": position, "count": samples.count, "truncated": samples.truncated,
     }

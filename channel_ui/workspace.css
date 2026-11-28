@@ -101,6 +101,21 @@ html:has(> .flow-workspace) { scrollbar-gutter: stable; }
   color: var(--accent);
 }
 .studio-head > [role=status] { margin-left: auto; }
+/* Installed app only (app-shell.js): right of the CAD / CFD switch. */
+.studio-head .update-check {
+  min-height: var(--control-height);
+  margin-left: calc(12px - clamp(16px, 3vw, 45px));
+  padding: 7px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--field);
+  color: var(--muted);
+  font: 650 13px/1.4 var(--ui-font);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.studio-head .update-check:hover:enabled { background: var(--raised); color: var(--ink); }
+.studio-head .update-check:disabled { opacity: .6; cursor: progress; }
 .studio-head .status-pill {
   display: inline-flex;
   align-items: center;

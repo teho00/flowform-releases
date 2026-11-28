@@ -62,6 +62,9 @@ STATIC = {
     "/flow.css": ("flow.css", "text/css; charset=utf-8"),
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
     "/contour-view.js": ("contour-view.js", "text/javascript; charset=utf-8"),
+    "/run-estimate.js": ("run-estimate.js", "text/javascript; charset=utf-8"),
+    "/fluid-properties.js": ("fluid-properties.js", "text/javascript; charset=utf-8"),
+    "/app-shell.js": ("app-shell.js", "text/javascript; charset=utf-8"),
 }
 CAD_EXPORTS = {"/api/cad/export/part.step": "part", "/api/cad/export/domain.step": "domain"}
 CAD_REQUEST_LIMIT = 6 * 1024 * 1024
@@ -70,8 +73,29 @@ LOG_LIMIT = 64 * 1024
 FLOW_LOGS = {
     "prepare": "log.prepare", "mesh": "log.gmsh", "convert": "log.gmshToFoam",
     "checkMesh": "log.checkMesh", "foamRun": "log.foamRun", "postprocess": "log.postprocess",
+    # GDL porous layer (cfd_case.write_gdl), run between convert and checkMesh.
+    "gdlZone": "log.topoSet", "gdlPatch": "log.createPatch", "gdlMesh": "log.blockMesh",
+    "gdlMerge": "log.mergeMeshes", "gdlCouple": "log.createNonConformalCouples",
+    "fields": "log.fieldFunctions",
+    # Hex-dominant (snappyHexMesh) meshing in the mesh step (cfd_case.write_snappy).
+    "background": "log.blockMeshBackground", "features": "log.surfaceFeatures", "snappy": "log.snappyHexMesh",
 }
+SNAPPY_STEPS = (
+    ("background", ("blockMesh",)), ("features", ("surfaceFeatures",)),
+    ("snappy", ("snappyHexMesh", "-overwrite")), ("checkMesh", ("checkMesh",)),
+)
+MAX_MESH_CELLS = 500_000  # cfd_mesh.MAX_CELLS
+# foamPostProcess functions for contour quantities (flow_contours.FIELDS).
+DERIVED_FUNCTIONS = "(vorticity Q wallShearStress)"
+GDL_STEPS = (
+    ("gdlZone", ("topoSet",)), ("gdlPatch", ("createPatch",)), ("gdlMesh", ("blockMesh", "-region", "gdl")),
+    ("gdlMerge", ("mergeMeshes", "-addRegions", "(gdl)")),
+    ("gdlCouple", ("createNonConformalCouples", "channelCouple", "gdlCouple")),
+)
 FLOW_STAGE_TITLES = {
+    "gdlZone": "GDL 접촉 면 선택 실패", "gdlPatch": "GDL 접촉 면 분리 실패", "gdlMesh": "GDL 격자 생성 실패",
+    "gdlMerge": "GDL 격자 결합 실패", "gdlCouple": "유로–GDL 연결 실패", "fields": "컨투어 물리량 계산 실패",
+    "background": "격자 생성 실패", "features": "격자 생성 실패", "snappy": "격자 생성 실패",
     "prepare": "케이스 준비 실패", "mesh": "격자 생성 실패", "convert": "격자 변환 실패",
     "checkMesh": "격자 검사 실패", "foamRun": "솔버 실행 중단", "postprocess": "후처리 실패",
 }
@@ -79,6 +103,16 @@ LOG_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 COURANT_MAX = re.compile(rf"^Courant Number[^\n]*\bmax:\s*({LOG_NUMBER})", re.MULTILINE)
 SOLVER_TIME = re.compile(rf"^Time\s*=\s*({LOG_NUMBER})", re.MULTILINE)
 STEP_TIMING = re.compile(rf"{COURANT_MAX.pattern}|{SOLVER_TIME.pattern}", re.MULTILINE)
+SOLVER_CLOCK = re.compile(r"ClockTime = (\d+(?:\.\d+)?) s")
+# Larger solver logs are skipped when learning this PC's solver speed.
+SPEED_LOG_LIMIT = 256 * 1024 * 1024
+COMPARE_LIMIT = 20  # Runs in one design comparison table (flow.js compareLimit).
+
+
+def speed_mode(setup):
+    """Solver speed key: 'steady', 'transient', or with ':kOmegaSST' (run-estimate.js speedMode)."""
+    model = flow_setup.flow_model(setup)
+    return setup["mode"] if model == "laminar" else f"{setup['mode']}:{model}"
 PRESSURE_FAILURE = re.compile(r"^GPU pressure residual .* failed convergence for p\s*$", re.MULTILINE)
 FLOW_DOWNLOADS = {
     "domain.msh": ("case/domain.msh", "application/octet-stream"),
@@ -216,6 +250,46 @@ def flow_failure(run, log):
     return report
 
 
+def solver_log_stats(path):
+    """Return (time steps, wall-clock seconds) from a foamRun log.
+
+    A transient run may restart foamRun several times; each process starts
+    its ClockTime at zero, so the last value of each process is summed.
+    """
+    steps, total, last = 0, 0.0, 0.0
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if not line.startswith("ExecutionTime"):
+                continue
+            steps += 1
+            clock = SOLVER_CLOCK.search(line)
+            if clock:
+                value = float(clock[1])
+                if value < last:
+                    total += last
+                last = value
+    return steps, total + last
+
+
+def fit_solver_speed(points):
+    """Fit seconds per step = intercept + per_cell * cells from (cells, s/step, weight)."""
+    if not points:
+        return None
+    cells = [point[0] for point in points]
+    weights = [point[2] for point in points]
+    total = sum(weights)
+    if max(cells) >= 3 * min(cells):
+        mean_x = sum(w * x for x, _, w in points) / total
+        mean_y = sum(w * y for _, y, w in points) / total
+        spread = sum(w * (x - mean_x) ** 2 for x, _, w in points)
+        slope = sum(w * (x - mean_x) * (y - mean_y) for x, y, w in points) / spread
+        if slope > 0:
+            return {"intercept_s": max(0.0, mean_y - slope * mean_x), "per_cell_s": slope,
+                    "runs": len(points), "max_cells": max(cells)}
+    return {"intercept_s": 0.0, "per_cell_s": sum(w * y for _, y, w in points) / sum(w * x for x, _, w in points),
+            "runs": len(points), "max_cells": max(cells)}
+
+
 def environment(demo):
     version = os.environ.get("WM_PROJECT_VERSION") or None
     commands = {name: shutil.which(name) for name in COMMANDS}
@@ -313,7 +387,7 @@ class Runs:
                 run["result_error"] = f"저장된 결과를 읽을 수 없습니다. {error}"
         return run
 
-    def capture(self, command, directory, log, run=None):
+    def capture(self, command, directory, log, run=None, on_line=None):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         with log.open("a", encoding="utf-8", buffering=1) as output:
             with subprocess.Popen(
@@ -322,6 +396,8 @@ class Runs:
             ) as process:
                 for line in process.stdout:
                     output.write(line)
+                    if on_line is not None:
+                        on_line(line)
                     if run is not None and line.startswith("Running "):
                         marker = line.strip().partition("; see ")[2]
                         if marker in STAGE_MARKERS:
@@ -447,6 +523,7 @@ class FlowRuns(Runs):
             if (run["status"] != "complete" or run["mesh_only"] or run.get("result_source") == "sample"
                     or run["setup"]["mode"] != "steady"
                     or run["setup"].get("outlet_mode", "target") != source["setup"].get("outlet_mode", "target")
+                    or flow_setup.flow_model(run["setup"]) != flow_setup.flow_model(source["setup"])
                     or any(run["setup"].get(key) != source["setup"].get(key) for key in keys)):
                 continue
             case = self.directory / run["id"] / "case"
@@ -462,84 +539,287 @@ class FlowRuns(Runs):
                     quality = flow_contours.tetra_orthogonality(case, mesh["cells"])
                 except (OSError, ValueError):
                     pass  # Older archives may not contain cell centres.
-            rows.append({"id": run["id"], "size": run["setup"]["mesh_mm"], "cells": mesh["cells"],
+            rows.append({"id": run["id"], "created_at": run.get("created_at"), "size": run["setup"]["mesh_mm"], "cells": mesh["cells"],
                          "max_angle": float(angle[1]) if angle else None, "group":run["setup"].get("refinement_group"),
                          "divisions":mesh.get("divisions"), "imbalance":summary.get("flux_imbalance_percent"),
                          "method": mesh.get("method", "tetra"), "quality": quality,
                          "pressure": summary["pressure_drop_pa"], "converged": summary.get("steady_converged")})
-        return sorted(rows, key=lambda row: row["cells"])
+        rows.sort(key=lambda row: row["cells"])
+        return {"rows": rows, "convergence": self.refinement_convergence(rows, source)}
+
+    @staticmethod
+    def refinement_convergence(rows, source):
+        """Grid convergence of the pressure drop for a three-level refinement group.
+
+        The group of the shown run is used when it is complete; otherwise the
+        most recently finished complete group with the same conditions.
+        """
+        groups = {}
+        for row in rows:
+            if row["group"]:
+                groups.setdefault(row["group"], []).append(row)
+        own = source["setup"].get("refinement_group")
+        complete = {group: members for group, members in groups.items()
+                    if len(members) == 3 and len({member["cells"] for member in members}) == 3}
+        if not complete:
+            return None
+        group = own if own in complete else max(
+            complete, key=lambda key: max(str(member.get("created_at") or "") for member in complete[key]))
+        members = complete[group]
+        result = flow_setup.grid_convergence((member["cells"], member["pressure"]) for member in members)
+        if result is None:
+            return None
+        return {**result, "group": group, "ids": [member["id"] for member in sorted(members, key=lambda m: -m["cells"])],
+                "all_converged": all(member["converged"] is not False for member in members),
+                "own_group": group == own}
+
+    def design_comparison(self, ids):
+        """One row per chosen run for the design comparison table, in the order given."""
+        rows = []
+        for run_id in ids:
+            run = self.get(run_id)
+            if (run is None or run["status"] != "complete" or run["mesh_only"]
+                    or run.get("result_source") == "sample"):
+                rows.append({"id": run_id, "error": "완료된 유동해석이 아니어서 비교할 수 없습니다."})
+                continue
+            setup = run["setup"]
+            case = self.directory / run_id / "case"
+            try:
+                summary, _ = cfd_case.read_results(case)
+                mesh = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                rows.append({"id": run_id, "error": f"저장된 결과를 읽을 수 없습니다. {error}"})
+                continue
+            area = (setup.get("inlet") or {}).get("area_mm2")
+            phi = summary.get("inlet_phi_m3_s")
+            # The flow actually through the inlet at the result time, so a
+            # transient run is compared at the rate it ended with.
+            if isinstance(phi, (int, float)):
+                flow = abs(phi) * 6e7
+            elif isinstance(area, (int, float)) and area > 0:
+                flow = setup["inlet_speed_m_s"] * area * 60
+            else:
+                flow = None
+            speed = flow / (60 * area) if flow is not None and area else None
+            reynolds = flow_setup.reynolds(dict(setup, mode="steady", inlet_speed_m_s=speed)) if speed else None
+            rows.append({
+                "id": run_id, "label": run.get("label") or "", "project_name": setup.get("project_name") or "",
+                "cad_revision": setup.get("cad_revision"), "created_at": run.get("created_at"),
+                "mode": setup["mode"], "flow_model": flow_setup.flow_model(setup),
+                "fluid": setup.get("fluid"), "rho": setup["rho"], "mu": setup["mu"],
+                "result_time_s": float(summary["time_directory"]) if setup["mode"] == "transient" else None,
+                "inlet_area_mm2": area, "hydraulic_diameter_mm": reynolds and reynolds["hydraulic_diameter_mm"],
+                # The shape a design study changes: inlet cross-section and fluid volume.
+                "inlet_sides_mm": flow_setup.rectangle_sides(setup.get("inlet") or {}),
+                "volume_mm3": mesh.get("volume_mm3"),
+                "flow_ml_min": flow, "mean_speed_m_s": speed,
+                "re": reynolds and reynolds["re"], "regime": reynolds and reynolds["regime"],
+                "mesh_method": mesh.get("method"), "mesh_mm": setup["mesh_mm"], "cells": summary["cells"],
+                "pressure_drop_pa": summary["pressure_drop_pa"], "max_speed_m_s": summary["max_speed_m_s"],
+                "flux_imbalance_percent": summary.get("flux_imbalance_percent"),
+                "converged": summary.get("steady_converged"),
+                "solver_profile": (run.get("solver_settings") or {}).get("profile"),
+                # False only for runs solved with settings that can change the result
+                # (before piso-simplec-v1, or v1 with too few non-orthogonal correctors).
+                "current_solver": cfd_case.same_solver_settings(run.get("solver_settings")),
+                "pressure_drop_band_percent": summary.get("pressure_drop_band_percent"),
+                # GDL porous layer: None when the run has none.
+                "gdl_thickness_mm": (setup.get("gdl") or {}).get("thickness_mm"),
+                "gdl_permeability_in_plane_m2": (setup.get("gdl") or {}).get("permeability_in_plane_m2"),
+                "gdl_permeability_through_m2": (setup.get("gdl") or {}).get("permeability_through_m2"),
+                "gdl_inflow_percent": summary.get("gdl_inflow_percent"),
+            })
+        return rows
 
     def __init__(self, directory, demo):
         super().__init__(directory, demo)
         self.inlets = {}
         self.inlet_lock = Lock()
         self.control_lock = Lock()
+        self.speed_cache = {}
+
+    def solver_stats(self, run):
+        """Cells, steps and solver seconds of a finished run, or None."""
+        if run["id"] in self.speed_cache:
+            return self.speed_cache[run["id"]]
+        stats = None
+        case = self.directory / run["id"] / "case"
+        try:
+            log = case / "log.foamRun"
+            if log.stat().st_size <= SPEED_LOG_LIMIT:
+                cells = json.loads((case / "mesh.json").read_text(encoding="utf-8"))["cells"]
+                steps, seconds = solver_log_stats(log)
+                stats = {"cells": cells, "steps": steps, "seconds": seconds,
+                         "backend": run["setup"].get("compute_backend") or "cpu", "mode": speed_mode(run["setup"])}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        self.speed_cache[run["id"]] = stats
+        return stats
+
+    def solver_speed(self):
+        """Seconds per solver step on this PC by backend and mode, learned from finished runs."""
+        points, iterations = {}, {}
+        for run in Runs.list(self):
+            if run.get("mesh_only") or run["status"] not in ("complete", "stopped") or run.get("result_source") == "sample":
+                continue
+            # Older runs used slower solver settings; learn only the current ones.
+            if not cfd_case.same_solver_settings(run.get("solver_settings")):
+                continue
+            stats = self.solver_stats(run)
+            if not stats or stats["steps"] < 20:
+                continue
+            if stats["mode"].startswith("steady") and run["status"] == "complete":
+                iterations.setdefault(stats["mode"], []).append(stats["steps"])
+            # ClockTime has one-second resolution; short runs say little.
+            if stats["seconds"] >= 5:
+                key = (stats["backend"], stats["mode"])
+                points.setdefault(key, []).append((stats["cells"], stats["seconds"] / stats["steps"], stats["seconds"]))
+        speed = {}
+        for (backend, mode), values in points.items():
+            speed.setdefault(backend, {})[mode] = fit_solver_speed(values)
+        typical = {mode: sorted(values)[len(values) // 2] for mode, values in iterations.items()}
+        # steady_iterations is the laminar median; other models by speed mode key.
+        return {"backends": speed, "steady_iterations": typical.get("steady"), "steady_iterations_by_mode": typical}
 
     def live_solve(self, run, case, command):
+        """Run a transient case that saves contours and accepts inlet flow changes.
+
+        One foamRun covers evenly spaced save times; OpenFOAM lands on each one
+        itself. The solver restarts only at scheduled inlet changes, where the
+        save spacing changes, or at the next save time after the inlet flow is
+        changed during the run. Restarting loses the GPU pressure cache and
+        repeats WSL and CUDA start-up, so restarts are kept to these points.
+        """
         setup = run["setup"]
+        same = flow_setup.same_time
+        number = cfd_case.foam_number
         mesh = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
         area = mesh["inlet_area_mm2"]
         rate = setup["inlet_speed_m_s"] * area * 60
-        end = setup["end_time_s"]
-        segments = min(20, max(1, math.ceil(end / setup["time_step_s"])))
-        interval = setup.get("save_interval_s", end / segments)
-        if setup.get("step_count") and "save_interval_s" not in setup:
-            interval = math.ceil(setup["step_count"] / segments) * setup["time_step_s"]
-        scheduled = {float(cfd_case.foam_number(row["time_s"])):row["ml_min"] for row in setup.get("flow_schedule",[])}
-        targets = sorted({float(cfd_case.foam_number(min(i*interval,end))) for i in range(1,math.ceil(end/interval)+1)} |
-                         {float(cfd_case.foam_number(end))} | {t for t in scheduled if t>0})
+        end = float(number(setup["end_time_s"]))
+        scheduled = {float(number(row["time_s"])): row["ml_min"] for row in setup.get("flow_schedule", [])}
+        changes = {t for t in scheduled if t > 0}
+        targets = sorted({float(number(time)) for time in flow_setup.contour_times(setup)} | {end} | changes)
+        # A flow typed during the run starts at the next save time, so the
+        # last save time before the end is the last point it can apply.
+        last_change = max((t for t in targets if t < end and not same(t, end)), default=0.0)
         control = case / "system/controlDict"
         template = control.read_text().replace("startFrom startTime;", "startFrom latestTime;")
-        if setup.get("step_count"):
-            template = template.replace("writeControl adjustableRunTime;", "writeControl timeStep;")
+        # Saved times are copied to live/ and earlier time folders removed below.
+        template = template.replace("purgeWrite 2;", "purgeWrite 0;")
+        template = re.sub(r"writeControl [^;]+;", "writeControl adjustableRunTime;", template)
         frames = case / "live"
         frames.mkdir()
         finish_marker = case.parent / "finish.request"
-        start = case / "0"
-        with self.inlet_lock:
-            self.inlets[run["id"]] = rate
-        try:
-            for index, finish in enumerate(targets):
-                if index and finish_marker.exists():
-                    break
+        segment_marker = case / "flowformSegment"
+        run_id = run["id"]
+
+        def time_folder(instant):
+            for folder in case.iterdir():
+                try:
+                    value = float(folder.name)
+                except ValueError:
+                    continue
+                if folder.is_dir() and same(value, instant):
+                    return folder
+            return None
+
+        def save_frame(instant, applied):
+            folder = time_folder(instant)
+            if folder is None or not all((folder / field).is_file() for field in ("p", "U")):
+                return
+            snapshot = frames / folder.name
+            if snapshot.is_dir():
+                return
+            snapshot.mkdir()
+            for field in ("p", "U"):
+                shutil.copyfile(folder / field, snapshot / field)
+            run.setdefault("inlet_history", []).append({"end_time_s": float(folder.name), "ml_min": applied})
+            progress = {"frame": folder.name, "frame_ml_min": applied}
+            if instant > last_change or same(instant, last_change):
                 with self.inlet_lock:
-                    at = targets[index-1] if index else 0.0
-                    rate = scheduled.get(at, self.inlets[run["id"]])
-                    self.inlets[run["id"]] = rate
-                    if index == len(targets)-1:
-                        del self.inlets[run["id"]]
-                self.update(run, stage="foamRun", inlet_open=index < len(targets)-1, applied_ml_min=rate)
-                velocity = " ".join(cfd_case.foam_number(-n * rate / (60 * area)) for n in setup["inlet"]["normal"])
+                    self.inlets.pop(run_id, None)
+                progress["inlet_open"] = False
+            self.update(run, **progress)
+            # The solver restarts from the latest time only.
+            for older in case.iterdir():
+                try:
+                    value = float(older.name)
+                except ValueError:
+                    continue
+                if older.is_dir() and 0 < value < instant and not same(value, instant):
+                    shutil.rmtree(older)
+
+        start, at = case / "0", 0.0
+        if last_change > 0:
+            with self.inlet_lock:
+                self.inlets[run_id] = rate
+        try:
+            while at < end and not same(at, end):
+                if at > 0 and finish_marker.exists():
+                    break
+                planned = next((value for time, value in scheduled.items() if same(time, at)), None)
+                with self.inlet_lock:
+                    if planned is not None:
+                        rate = planned
+                    elif run_id in self.inlets:
+                        rate = self.inlets[run_id]
+                    if run_id in self.inlets:
+                        self.inlets[run_id] = rate
+                    inlet_open = run_id in self.inlets
+                stop, interval, begin = flow_setup.segment_plan(at, targets, changes | {end})
+                self.update(run, stage="foamRun", inlet_open=inlet_open, applied_ml_min=rate)
+                velocity = " ".join(number(-n * rate / (60 * area)) for n in setup["inlet"]["normal"])
                 path = start / "U"
                 content, count = re.subn(r"(\binlet\s*\{[^{}]*?\bvalue\s+uniform\s*)\([^()]*\)",
                                          lambda m: m[1] + "(" + velocity + ")", path.read_text(), count=1)
                 if count != 1:
                     raise ValueError("입구 속도 경계조건을 갱신할 수 없습니다.")
                 path.write_text(content)
-                target = cfd_case.foam_number(finish)
-                # A fresh solver process starts the time-step index at zero.
-                writes = str(round((finish - at) / setup["time_step_s"])) if setup.get("step_count") else target
-                config = re.sub(r"endTime [^;]+;", f"endTime {target};", template)
-                control.write_text(re.sub(r"writeInterval [^;]+;", f"writeInterval {writes};", config))
-                self.run_command(run, case, "foamRun", command)
+                config = re.sub(r"endTime [^;]+;", f"endTime {number(stop)};", template)
+                config = re.sub(r"writeInterval [^;]+;", f"writeInterval {number(interval)};", config)
+                # beginTime anchors the write times, also after a restart.
+                control.write_text(config.replace("stopAt endTime;", f"beginTime {number(begin)};\nstopAt endTime;"))
+                segment_marker.unlink(missing_ok=True)
+                state = {"time": None, "signalled": False, "error": None}
+
+                def on_line(line, applied=rate, state=state):
+                    if state["error"] is not None:
+                        return
+                    try:
+                        step = SOLVER_TIME.match(line)
+                        if step:
+                            state["time"] = float(step[1])
+                            with self.inlet_lock:
+                                changed = self.inlets.get(run_id, applied) != applied
+                            if changed and not state["signalled"]:
+                                segment_marker.touch()
+                                state["signalled"] = True
+                        elif line.startswith("ExecutionTime") and state["time"] is not None:
+                            # foamRun prints this after writing the step's fields.
+                            if any(same(state["time"], t) for t in targets):
+                                save_frame(state["time"], applied)
+                    except (OSError, ValueError) as error:
+                        state["error"] = error
+
+                self.run_command(run, case, "foamRun", command, on_line=on_line)
+                if state["error"] is not None:
+                    raise ValueError(f"저장 시점의 결과를 보관하지 못했습니다. {state['error']}")
                 start = cfd_case.latest_time(case)
+                reached = float(start.name)
                 finishing = finish_marker.exists()
-                if not finishing and not math.isclose(float(start.name), float(target), rel_tol=1e-8):
+                stopped_at_save = (state["signalled"] and reached < stop
+                                   and any(same(reached, t) for t in targets))
+                if not (finishing or stopped_at_save or same(reached, stop)):
                     raise ValueError("솔버가 요청한 구간 끝에 도달하지 못했습니다.")
-                snapshot = frames / start.name
-                if finishing and snapshot.is_dir():
-                    break
-                snapshot.mkdir()
-                for field in ("p", "U"):
-                    shutil.copyfile(start / field, snapshot / field)
-                history = run.setdefault("inlet_history", [])
-                history.append({"end_time_s": float(start.name), "ml_min": rate})
-                self.update(run, frame=start.name, frame_ml_min=rate)
+                save_frame(reached, rate)
+                at = reached
                 if finishing:
                     break
         finally:
             with self.inlet_lock:
-                self.inlets.pop(run["id"], None)
+                self.inlets.pop(run_id, None)
+            segment_marker.unlink(missing_ok=True)
             self.update(run, inlet_open=False)
 
     def start(self, setup, step):
@@ -556,8 +836,14 @@ class FlowRuns(Runs):
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def has_mesh(self, run):
+        """A saved mesh: the Gmsh file, or the snappyHexMesh polyMesh kept by snappy_mesh."""
+        case = self.directory / run["id"] / "case"
+        return (case / "mesh.json").is_file() and (
+            (case / "domain.msh").is_file() or (case / cfd_case.SNAPPY_MESH / "polyMesh" / "faces").is_file())
+
     def can_reuse(self, run):
-        return (run["status"] in ("complete", "failed") and self.download(run, "domain.msh") is not None
+        return (run["status"] in ("complete", "failed") and self.has_mesh(run)
                 and self.saved_mesh_method(run) in flow_setup.MESH_METHODS)
 
     def start_from_mesh(self, source, setup):
@@ -595,14 +881,19 @@ class FlowRuns(Runs):
     def detail(self, run):
         detail = dict(run, summary=None, profile=None, mesh=None, mesh_reusable=self.can_reuse(run))
         detail["logs"] = [name for name in FLOW_LOGS.values() if self.log_path(run, name).is_file()]
+        if not run.get("mesh_only"):
+            applied = [row.get("ml_min") for row in run.get("inlet_history", [])] + [run.get("applied_ml_min")]
+            detail["reynolds"] = flow_setup.reynolds(run["setup"], applied)
         if run["status"] == "failed":
             log_name = FLOW_LOGS.get(run.get("stage"))
             log = self.log_path(run, log_name) if log_name in detail["logs"] else None
             detail["failure"] = flow_failure(run, log)
         detail["files"] = {
             key: self.download(run, action) is not None
-            for key, action in (("mesh", "domain.msh"), ("case", "case.zip"), ("csv", "profile.csv"))
+            for key, action in (("msh", "domain.msh"), ("case", "case.zip"), ("csv", "profile.csv"))
         }
+        # "mesh": any saved mesh (Gmsh or snappyHexMesh); "msh": the Gmsh file download.
+        detail["files"]["mesh"] = self.has_mesh(run)
         if self.download(run, "orthogonal-quality.csv") is not None:
             detail["files"]["quality"] = True
         case = self.directory / run["id"] / "case"
@@ -612,6 +903,7 @@ class FlowRuns(Runs):
             if run["status"] == "complete" and not run["mesh_only"]:
                 detail["summary"], detail["profile"] = cfd_case.read_results(case)
                 detail["contours"] = (case / "constant" / "polyMesh" / "faces").is_file()
+                detail["contour_fields"] = flow_contours.available_fields(case / detail["summary"]["time_directory"])
         except (OSError, ValueError, KeyError, TypeError) as error:
             detail["result_error"] = f"저장된 결과를 읽을 수 없습니다. {error}"
         return detail
@@ -625,16 +917,49 @@ class FlowRuns(Runs):
         cfd_case.prepare(case, setup)
         if source_id:
             source = self.directory / source_id / "case"
-            for name in ("domain.step", "domain.msh", "mesh.json"):
-                shutil.copyfile(source / name, case / name)
-            quality = source / "orthogonal-quality.csv"
-            if quality.is_file():
-                shutil.copyfile(quality, case / quality.name)
+            for name in ("domain.step", "domain.msh", "domain.stl", "mesh.json", "orthogonal-quality.csv"):
+                if (source / name).is_file():
+                    shutil.copyfile(source / name, case / name)
+            if (source / cfd_case.SNAPPY_MESH).is_dir():
+                shutil.copytree(source / cfd_case.SNAPPY_MESH, case / cfd_case.SNAPPY_MESH, dirs_exist_ok=True)
         else:
             shutil.move(case.parent / "domain.step", case / "domain.step")
             self.run_command(run, case, "mesh", [sys.executable, "-u", str(ROOT / "cfd_mesh.py"), str(case)])
+            if setup.get("mesh_method") == flow_setup.SNAPPY_METHOD:
+                self.snappy_mesh(run, case, setup)
         json.loads((case / "mesh.json").read_text(encoding="utf-8"))
         self.archive_case(case)
+
+    def snappy_mesh(self, run, case, setup):
+        """Hex-dominant mesh with boundary layers from the named STL (cfd_case.write_snappy)."""
+        env = flow_setup.environment(self.demo)
+        if not env["solver_ready"]:
+            raise RuntimeError("헥스 도미넌트 격자는 WSL의 OpenFOAM v14로 만듭니다. " + " ".join(env["solver_problems"]))
+        path = case / "mesh.json"
+        mesh = json.loads(path.read_text(encoding="utf-8"))
+        cfd_case.write_snappy(case, setup, mesh)
+        command = flow_setup.solver_command
+        # snappyHexMesh maps any fields in 0/ onto the new mesh; keep the app's own.
+        fields, parked = case / "0", case / "0.flowform"
+        fields.rename(parked)
+        try:
+            for stage, argv in SNAPPY_STEPS:
+                self.run_command(run, case, stage, command(env, case, *argv))
+        finally:
+            if fields.exists():
+                shutil.rmtree(fields)
+            parked.rename(fields)
+        check = self.log_path(run, FLOW_LOGS["checkMesh"]).read_text(encoding="utf-8", errors="replace")
+        snappy = self.log_path(run, FLOW_LOGS["snappy"]).read_text(encoding="utf-8", errors="replace")
+        if not any(line.strip() == "Mesh OK." for line in check.splitlines()):
+            raise RuntimeError("snappyHexMesh 격자가 checkMesh를 통과하지 못했습니다. 목표 격자 길이나 경계층 수를 바꿔 보세요.")
+        report = cfd_case.snappy_report(snappy, check)
+        if report.get("cells", 0) > MAX_MESH_CELLS:
+            raise ValueError(f"격자가 {report['cells']:,}셀로 너무 큽니다. 목표 셀 크기(mm)를 키우세요.")
+        shutil.copytree(case / "constant" / "polyMesh", case / cfd_case.SNAPPY_MESH / "polyMesh", dirs_exist_ok=True)
+        mesh.update(report, cells_estimated=False, boundary_layers=setup.get("boundary_layers"),
+                    layer_thickness_mm=setup.get("layer_thickness_mm"), first_layer_mm=flow_setup.first_layer_mm(setup))
+        path.write_text(json.dumps(mesh, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     def solve_case(self, run, case, setup):
         method = flow_setup.require_mesh_method(self.saved_mesh_method(run))
@@ -644,8 +969,17 @@ class FlowRuns(Runs):
         if setup.get("compute_backend") == "gpu-pressure" and not env.get("gpu_pressure_ready"):
             raise RuntimeError("GPU 압력 솔버를 사용할 수 없습니다. 실행 환경에서 CUDA 압력 가속을 확인하세요.")
         command = flow_setup.solver_command
-        self.run_command(run, case, "convert", command(env, case, "gmshToFoam", "domain.msh"))
+        if method == flow_setup.SNAPPY_METHOD:
+            # Start from the untouched snappyHexMesh mesh (a GDL run merges into constant/polyMesh).
+            target = case / "constant" / "polyMesh"
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(case / cfd_case.SNAPPY_MESH / "polyMesh", target)
+        else:
+            self.run_command(run, case, "convert", command(env, case, "gmshToFoam", "domain.msh"))
         cfd_case.set_wall_type(case)
+        if setup.get("gdl"):
+            self.add_gdl(run, case, env)
         check_log = self.run_command(run, case, "checkMesh", command(env, case, "checkMesh"))
         mesh_check = check_log.read_text(encoding="utf-8")
         if not any(line.strip() == "Mesh OK." for line in mesh_check.splitlines()):
@@ -653,6 +987,11 @@ class FlowRuns(Runs):
         tetrahedra = re.search(r"^\s*tetrahedra:\s*(\d+)\s*$", mesh_check, re.MULTILINE)
         if method in flow_setup.HEX_MESH_METHODS and tetrahedra and int(tetrahedra[1]) > 0:
             raise ValueError("선택한 헥스 격자에 사면체 셀이 포함되어 있습니다.")
+        tuned = cfd_case.set_non_orthogonal_correctors(case, mesh_check)
+        settings = {"profile": cfd_case.SOLVER_PROFILE}
+        if tuned:
+            settings.update(max_non_orthogonality_deg=tuned[0], non_orthogonal_correctors=tuned[1])
+        self.update(run, solver_settings=settings)
         if setup.get("live"):
             self.live_solve(run, case, command(env, case, "foamRun"))
         else:
@@ -672,17 +1011,50 @@ class FlowRuns(Runs):
             run, case, "postprocess", command(env, case, "foamPostProcess", "-latestTime", "-func", "writeCellCentres"),
         )
         cfd_case.analyse(case, analysis_setup)
+        self.write_derived_fields(run, case, env)
         summary, _ = cfd_case.read_results(case)
         mesh = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
         if summary["cells"] != mesh["cells"]:
             raise ValueError("OpenFOAM 계산 결과의 셀 수가 저장 격자의 셀 수와 다릅니다.")
         flow_contours.load(case, summary["time_directory"], setup["rho"], summary["cells"])
 
-    def run_command(self, run, case, stage, command):
+    def write_derived_fields(self, run, case, env):
+        """Vorticity, Q and wall shear stress at the final time for the contour view.
+
+        Optional: a failure is logged and the run keeps its results without them.
+        """
+        command = flow_setup.solver_command(env, case, "foamPostProcess", "-solver", "incompressibleFluid",
+                                            "-latestTime", "-funcs", DERIVED_FUNCTIONS)
+        try:
+            self.run_command(run, case, "fields", command)
+        except RuntimeError as error:
+            with self.log_path(run, FLOW_LOGS["fields"]).open("a", encoding="utf-8") as log:
+                log.write(f"\n와도·Q·벽 전단응력 컨투어를 만들지 못했습니다. 해석 결과는 그대로 사용할 수 있습니다. {error}\n")
+        self.update(run, stage="postprocess")
+
+    def add_gdl(self, run, case, env):
+        """Attach the porous GDL slab to the converted channel mesh (cfd_case.write_gdl)."""
+        for stage, argv in GDL_STEPS:
+            self.run_command(run, case, stage, flow_setup.solver_command(env, case, *argv))
+            if stage == "gdlPatch":
+                patches = cfd_case.boundary_patches(case / "constant" / "polyMesh" / "boundary")
+                if not patches.get("channelCouple", (0, 0))[1]:
+                    raise ValueError("GDL 접촉 면에서 유로 벽 격자 면을 찾지 못했습니다. 유로가 열린 면을 다시 선택하세요.")
+        block = flow_setup.gdl_block(run["setup"])
+        path = case / "mesh.json"
+        mesh = json.loads(path.read_text(encoding="utf-8"))
+        fluid = mesh.get("fluid_cells", mesh["cells"])
+        gdl_cells = math.prod(block["counts"])
+        mesh.update(fluid_cells=fluid, cells=fluid + gdl_cells,
+                    gdl={"cells": gdl_cells, "divisions": block["counts"], "lower_mm": block["lower"],
+                         "upper_mm": block["upper"]})
+        path.write_text(json.dumps(mesh, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def run_command(self, run, case, stage, command, on_line=None):
         self.check_stop(run)
         self.update(run, stage=stage)
         log = self.log_path(run, FLOW_LOGS[stage])
-        code = self.capture(command, case, log)
+        code = self.capture(command, case, log, **({"on_line": on_line} if on_line else {}))
         self.check_stop(run)
         if code:
             raise RuntimeError(f"{log.name} 단계가 종료 코드 {code}를 반환했습니다.")
@@ -691,8 +1063,9 @@ class FlowRuns(Runs):
     def archive_case(self, case):
         temporary = case.parent / "case.zip.tmp"
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as archive:
-            for name in ("domain.step", "domain.msh", "setup.json"):
-                archive.write(case / name, name)
+            for name in ("domain.step", "domain.msh", "domain.stl", "setup.json"):
+                if (case / name).is_file():
+                    archive.write(case / name, name)
             quality = case / "orthogonal-quality.csv"
             if quality.is_file():
                 archive.write(quality, quality.name)
@@ -778,7 +1151,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(environment(store.demo))
                 return
             if path == "/api/flow/environment":
-                self.send_json(flow_setup.environment(self.server.flow_runs.demo))
+                flow_runs = self.server.flow_runs
+                self.send_json({**flow_setup.environment(flow_runs.demo), "solver_speed": flow_runs.solver_speed()})
+                return
+            if path == "/api/flow/compare":
+                ids = (parse_qs(url.query).get("ids") or [""])[0].split(",")
+                if not 1 <= len(ids) <= COMPARE_LIMIT or len(set(ids)) != len(ids) or not all(
+                        re.fullmatch(r"[0-9a-f]{12}", run_id) for run_id in ids):
+                    self.send_json({"error": f"비교할 실행을 1~{COMPARE_LIMIT}개 고르세요."}, 400)
+                    return
+                self.send_json({"rows": self.server.flow_runs.design_comparison(ids)})
                 return
             if path == "/api/flow/runs" or path.startswith("/api/flow/runs/"):
                 self.send_flow_run(path, url.query)
@@ -880,21 +1262,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_mesh_preview(self, store, run, query):
         mesh_file = store.download(run, "domain.msh")
-        if mesh_file is None:
+        poly = store.directory / run["id"] / "case" / cfd_case.SNAPPY_MESH / "polyMesh"
+        if mesh_file is None and not (poly / "faces").is_file():
             self.send_json({"error": "이 실행에 표시할 격자가 없습니다."}, 404)
             return
         try:
-            params = parse_qs(query, keep_blank_values=True, max_num_fields=2)
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=3)
             axis = params.get("axis", [None])[0]
             fraction = float(params.get("fraction", ["0.5"])[0])
-            if (axis not in (None, "x", "y", "z") or not 0 <= fraction <= 1
-                    or set(params) - {"axis", "fraction"} or any(len(values) != 1 for values in params.values())):
+            clip = params.get("clip", ["0"])[0]
+            if (axis not in (None, "x", "y", "z") or not 0 <= fraction <= 1 or clip not in ("0", "1")
+                    or set(params) - {"axis", "fraction", "clip"} or any(len(values) != 1 for values in params.values())):
                 raise ValueError
+            clip = clip == "1"
         except ValueError:
             self.send_json({"error": "단면 축과 위치를 확인하세요."}, 400)
             return
         try:
-            result = mesh_preview.preview(mesh_file[0], axis, fraction)
+            result = (mesh_preview.preview(mesh_file[0], axis, fraction, clip) if mesh_file
+                      else mesh_preview.preview_polymesh(poly, axis, fraction, clip))
         except ValueError as error:
             self.send_json({"error": str(error)}, 422)
             return
@@ -937,7 +1323,8 @@ class Handler(BaseHTTPRequestHandler):
                 instant, rate = requested_time, rates[requested_time]
             mesh = flow_contours.load(case, instant, run["setup"]["rho"], cells, bool(live or requested_time))
             result = flow_contours.preview(mesh, field, axis, fraction)
-            if requested_time is not None:
+            if requested_time is not None and field in timeline["limits"]:
+                # One colour scale across saved times; derived quantities scale per frame.
                 result["minimum"], result["maximum"] = timeline["limits"][field]
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.send_json({"error": f"컨투어 결과를 읽을 수 없습니다. {error}"}, 422)
@@ -1159,6 +1546,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = cad_model.model(document)
             elif self.path == "/api/flow/domain":
                 result = cad_model.flow_domain(document)
+                if isinstance(document, dict) and "previousPorts" in document:
+                    result["ports"] = flow_setup.match_ports(document["previousPorts"], result["domain"]["faces"])
             elif self.path == "/api/flow/runs":
                 setup, refs = flow_setup.parse(document)
                 store = self.server.flow_runs
@@ -1167,7 +1556,15 @@ class Handler(BaseHTTPRequestHandler):
                     issues = env["mesh_problems"] + ([] if setup["mesh_only"] else env["problems"])
                     self.send_json({"error": " ".join(issues)}, 503)
                     return
-                step, (setup["inlet"], setup["outlet"]) = cad_model.flow_domain(document["document"], refs)
+                if setup["mesh_method"] == flow_setup.SNAPPY_METHOD and not env["solver_ready"]:
+                    self.send_json({"error": "헥스 도미넌트 격자는 WSL의 OpenFOAM v14로 만듭니다. "
+                                    + " ".join(env["solver_problems"])}, 503)
+                    return
+                step, faces = cad_model.flow_domain(document["document"], refs)
+                setup["inlet"], setup["outlet"] = faces[:2]
+                if setup.get("gdl"):
+                    setup["gdl"]["face"] = faces[2]
+                    flow_setup.gdl_block(setup)  # Rejects an unusable slab before queueing.
                 setup["cad_revision"] = cad_model.revision(document["document"])
                 setup["project_name"] = str(document["document"].get("projectName") or "CAD 프로젝트")[:80]
                 result = store.start(setup, step)

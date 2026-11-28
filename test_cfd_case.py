@@ -74,6 +74,231 @@ class CfdCaseTests(unittest.TestCase):
         self.assertIn("maxDeltaT 0.0001;", self.stored("system/controlDict"))
         self.assertIn("writeInterval 0.02;", self.stored("system/controlDict"))
 
+    def test_solver_settings_follow_mesh_non_orthogonality(self):
+        cfd_case.prepare(self.case, STEADY)
+        steady = self.stored("system/fvSolution")
+        self.assertIn("consistent yes;", steady)
+        self.assertIn("fields    { p 1; }", steady)
+        cfd_case.prepare(self.case, TRANSIENT)
+        self.assertIn("nOuterCorrectors 1;", self.stored("system/fvSolution"))
+        self.assertIn("nNonOrthogonalCorrectors 2;", self.stored("system/fvSolution"))
+        self.assertEqual([cfd_case.non_orthogonal_correctors(a) for a in (1.03, 20, 31, 62, 75)], [0, 0, 2, 2, 2])
+        # Hex runs of the previous profile used the same settings; 62° tetrahedra with one corrector did not.
+        same = cfd_case.same_solver_settings
+        self.assertTrue(same({"profile": cfd_case.SOLVER_PROFILE}))
+        self.assertTrue(same({"profile": "piso-simplec-v1", "max_non_orthogonality_deg": 11.3, "non_orthogonal_correctors": 0}))
+        self.assertFalse(same({"profile": "piso-simplec-v1", "max_non_orthogonality_deg": 62.3, "non_orthogonal_correctors": 1}))
+        self.assertFalse(same({"profile": "piso-simplec-v1"}))
+        self.assertFalse(same(None))
+        log = "    Mesh non-orthogonality Max: 11.3936762384 average: 1.24420932421\n"
+        self.assertEqual(cfd_case.set_non_orthogonal_correctors(self.case, log), (11.3936762384, 0))
+        self.assertIn("nNonOrthogonalCorrectors 0;", self.stored("system/fvSolution"))
+        self.assertIsNone(cfd_case.set_non_orthogonal_correctors(self.case, "Mesh OK."))
+
+    def test_k_omega_sst_case_follows_the_inlet_and_falls_back_to_laminar(self):
+        # 1 x 0.5 mm inlet: hydraulic diameter 2/3 mm, mixing length 0.07 of it.
+        turbulent = {**STEADY, "flow_model": "kOmegaSST", "inlet_speed_m_s": 10,
+                     "inlet": {"normal": [-1, 0, 0], "area_mm2": 0.5, "perimeter_mm": 3}}
+        k, omega, length = cfd_case.turbulence_inlet(turbulent)
+        self.assertAlmostEqual(k, 1.5 * 0.5 ** 2)
+        self.assertAlmostEqual(length, 0.07 * (2 / 3) / 1000)
+        self.assertAlmostEqual(omega, k ** 0.5 / (0.09 ** 0.25 * length))
+        cfd_case.prepare(self.case, turbulent)
+        self.assertIn("model kOmegaSST;", self.stored("constant/momentumTransport"))
+        self.assertIn("turbulentIntensityKineticEnergyInlet; intensity 0.05;", self.stored("0/k"))
+        self.assertIn("turbulentMixingLengthFrequencyInlet", self.stored("0/omega"))
+        self.assertIn("omegaWallFunction", self.stored("0/omega"))
+        self.assertIn("nutUSpaldingWallFunction", self.stored("0/nut"))
+        schemes = self.stored("system/fvSchemes")
+        self.assertIn("div(phi,omega) bounded Gauss upwind;", schemes)
+        self.assertIn("wallDist { method meshWave; }", schemes)
+        solution = self.stored("system/fvSolution")
+        for text in ('"(U|k|omega)"', '"(U|k|omega)Final"', '"(k|omega)" 1e-6;', '"(k|omega)" 0.7;'):
+            self.assertIn(text, solution)
+        cfd_case.prepare(self.case, {**turbulent, "mode": "transient", "time_step_s": 1e-4, "end_time_s": 0.01})
+        self.assertIn("div(phi,k) Gauss upwind;", self.stored("system/fvSchemes"))
+        self.assertIn('"(U|k|omega)Final"', self.stored("system/fvSolution"))
+        cfd_case.prepare(self.case, STEADY)
+        self.assertIn("simulationType laminar;", self.stored("constant/momentumTransport"))
+        self.assertFalse((self.case / "0" / "k").exists())
+        self.assertNotIn("wallDist", self.stored("system/fvSchemes"))
+        with self.assertRaisesRegex(ValueError, "수력직경"):
+            cfd_case.turbulence_inlet({**turbulent, "inlet": {"normal": [-1, 0, 0]}})
+        log = self.case / "log.foamRun"
+        log.write_text("Time = 1\nsmoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 1e-3\n"
+                       "smoothSolver:  Solving for omega, Initial residual = 0.02, Final residual = 1e-4\n"
+                       "smoothSolver:  Solving for k, Initial residual = 0.3, Final residual = 1e-4\n", encoding="utf-8")
+        row = cfd_case.residual_progress(log)["residuals"][0]
+        self.assertEqual((row["k"], row["omega"]), (0.3, 0.02))
+
+    def test_snappy_dictionaries_and_mesh_report(self):
+        (self.case / "domain.stl").write_text("solid inlet\nendsolid inlet\n", encoding="ascii")
+        cfd_case.prepare(self.case, STEADY)
+        mesh = {"bounds_mm": [0, 2, 2, 27, 5, 3], "inside_mm": [15, 2.6, 2.3]}
+        cfd_case.write_snappy(self.case, {**STEADY, "boundary_layers": 4}, mesh)
+        block = self.stored("system/blockMeshDict")
+        # 0.2 mm background cells with one cell of margin: 27.4 × 3.4 × 1.4 mm.
+        self.assertIn("(137 17 7)", block)
+        self.assertIn("(-0.0002 0.0018 0.0018)", block)
+        snappy = self.stored("system/snappyHexMeshDict")
+        self.assertIn("insidePoint (0.015 0.0026 0.0023);", snappy)
+        self.assertIn("walls { nSurfaceLayers 4; }", snappy)
+        self.assertIn("addLayers true;", snappy)
+        self.assertTrue((self.case / "constant" / "geometry" / "domain.stl").is_file())
+        self.assertIn("relativeSizes true;", snappy)
+        self.assertIn("finalLayerThickness 0.3;", snappy)
+        # A set total thickness: 0.1 mm over 4 layers growing 1.2× (first 0.1 / 5.3680 mm).
+        cfd_case.write_snappy(self.case, {**STEADY, "boundary_layers": 4, "layer_thickness_mm": 0.1}, mesh)
+        snappy = self.stored("system/snappyHexMeshDict")
+        self.assertIn("relativeSizes false;", snappy)
+        self.assertIn("thickness 0.0001;", snappy)
+        self.assertNotIn("finalLayerThickness", snappy)
+        import flow_setup
+        self.assertAlmostEqual(flow_setup.first_layer_mm({"boundary_layers": 4, "layer_thickness_mm": 0.1, "mesh_mm": 0.2}),
+                               0.1 * 0.2 / (1.2 ** 4 - 1))
+        self.assertAlmostEqual(flow_setup.first_layer_mm({"boundary_layers": 3, "mesh_mm": 0.2}), 0.3 * 0.2 / 1.44)
+        self.assertIsNone(flow_setup.first_layer_mm({"boundary_layers": 0, "mesh_mm": 0.2}))
+        cfd_case.write_snappy(self.case, {**STEADY, "boundary_layers": 0}, mesh)
+        self.assertIn("addLayers false;", self.stored("system/snappyHexMeshDict"))
+        log = ("patch faces    layers avg thickness[m]\nwalls 5500     3      1e-05\n"
+               "patch faces    layers   overall thickness\n                        [m]       [%]\n"
+               "walls 5500     1.78     6.18e-05  29.1\n")
+        check = ("    cells:            16671\n    hexahedra:     14461\n    prisms:        0\n"
+                 "    polyhedra:     2210\n    Mesh non-orthogonality Max: 25.7524 average: 6.8\n")
+        report = cfd_case.snappy_report(log, check)
+        self.assertEqual(report["cells"], 16671)
+        self.assertEqual(report["cell_types"], {"hexahedra": 14461, "prisms": 0, "polyhedra": 2210})
+        self.assertEqual(report["max_non_orthogonality_deg"], 25.7524)
+        self.assertEqual(report["layers"], {"average": 1.78, "thickness_m": 6.18e-05, "thickness_percent": 29.1})
+
+    def test_smooth_regions_split_at_sharp_edges(self):
+        import mesh_preview
+        # A unit cube's six faces as quads (two triangles on the top): 6 regions, the top one shared.
+        points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)]
+        faces = [(0, 3, 2, 1), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7), (4, 5, 6), (4, 6, 7)]
+        regions = mesh_preview.smooth_regions(faces, points)
+        self.assertEqual(len(set(regions)), 6)
+        self.assertEqual(regions[5], regions[6])
+
+    def test_polymesh_preview_matches_the_gmsh_preview_format(self):
+        import mesh_preview
+        self.fixture("5")
+        mesh = self.case / "constant" / "polyMesh"
+        surface = mesh_preview.preview_polymesh(mesh)
+        self.assertEqual(surface["patch_counts"], {"inlet": 2, "outlet": 1, "walls": 3})
+        self.assertEqual(surface["cell_counts"], {"tetrahedra": 2})
+        # Every shown boundary face carries a region number for picking and hiding.
+        self.assertEqual({name: len(regions) for name, regions in surface["patch_regions"].items()},
+                         {"inlet": 2, "outlet": 1, "walls": 3})
+        section = mesh_preview.preview_polymesh(mesh, "z", 0.5)
+        self.assertGreater(section["section_cells"], 0)
+        self.assertEqual(sum(map(len, section["patches"].values())), 0)
+        # Clip: the boundary faces wholly below the cut come with the section
+        # (a cut at the top keeps them all; at the bottom, none).
+        self.assertFalse(any(mesh_preview.preview_polymesh(mesh, "z", 0, clip=True)["patches"].values()))
+        clipped = mesh_preview.preview_polymesh(mesh, "z", 1, clip=True)
+        below = [face for faces in clipped["patches"].values() for face in faces]
+        self.assertTrue(below)
+        self.assertTrue(all(clipped["points_mm"][node][2] <= clipped["section_position_mm"] + 1e-9
+                            for face in below for node in face))
+        with self.assertRaisesRegex(ValueError, "단면 축"):
+            mesh_preview.preview_polymesh(mesh, "w")
+
+    def test_contour_quantities_beyond_pressure_and_speed(self):
+        import flow_contours
+        self.fixture("5")
+        time = self.case / "5"
+        self.assertEqual(flow_contours.available_fields(time),
+                         ["pressure", "total_pressure", "speed", "ux", "uy", "uz"])
+        mesh = flow_contours.load(self.case, "5", 2.0, 2)
+        # Total pressure p·ρ + ½ρ|U|²: (4·2 + 25) and (10·2 + 144) with ρ = 2.
+        self.assertEqual(flow_contours.field_data(mesh, "total_pressure")[0], [33.0, 164.0])
+        self.assertEqual(flow_contours.field_data(mesh, "uz")[0], [0.0, -12.0])
+        self.assertEqual(flow_contours.preview(mesh, "ux")["unit"], "m/s")
+        with self.assertRaisesRegex(ValueError, "저장되어 있지 않습니다"):
+            flow_contours.field_data(mesh, "vorticity")
+        (time / "vorticity").write_text("internalField nonuniform List<vector> 2((0 3 4)(0 0 2));", encoding="utf-8")
+        (time / "wallShearStress").write_text("internalField uniform (0 0 0);", encoding="utf-8")
+        self.assertIn("vorticity", flow_contours.available_fields(time))
+        surface = flow_contours.preview(mesh, "vorticity")
+        self.assertEqual((surface["minimum"], surface["maximum"], surface["unit"]), (2.0, 5.0, "1/s"))
+        self.assertFalse(surface["clipped"])  # Too few cells for a percentile scale.
+        with self.assertRaisesRegex(ValueError, "표면 보기"):
+            flow_contours.preview(mesh, "wall_shear", "x")
+
+    def test_steady_pressure_drop_is_monitored_and_its_spread_reported(self):
+        cfd_case.prepare(self.case, STEADY)
+        functions = self.stored("system/functions")
+        self.assertIn("flowformInletPressure", functions)
+        self.assertIn("patch outlet;", functions)
+        cfd_case.prepare(self.case, TRANSIENT)
+        self.assertNotIn("flowformInletPressure", self.stored("system/functions"))
+        for name, values in (("flowformInletPressure", [12, 11, 10.5, *[10.001] * 97, 10.002]),
+                             ("flowformOutletPressure", [0] * 101)):
+            folder = self.case / "postProcessing" / name / "0"
+            folder.mkdir(parents=True)
+            rows = "".join(f"{step}\t{value}\n" for step, value in enumerate(values, 1))
+            (folder / "surfaceFieldValue.dat").write_text("# Time areaAverage(p)\n" + rows, encoding="utf-8")
+        history = cfd_case.pressure_drop_history(self.case, 2)
+        self.assertEqual((len(history), history[1], history[101]), (101, 24, 20.004))
+        band, settled = cfd_case.pressure_drop_stability(history)
+        # The last 50 iterations spread 0.001 kinematic units on 10.002; it stays within 1e-4 from step 4.
+        self.assertAlmostEqual(band, 100 * 0.002 / 20.004)
+        self.assertEqual(settled, 4)
+        self.assertEqual(cfd_case.pressure_drop_stability({}), (None, None))
+
+    def test_gdl_slab_couples_to_the_channel_opening_plane(self):
+        # Channel opening on z = 3 mm facing +z; openings span x 0..30, y 4..6.
+        face = {"normal": [0, 0, 1], "center_mm": [15, 5, 3], "bounds_mm": [0, 4, 3, 30, 6, 3],
+                "plane_bounds_mm": [0, 2, 3, 30, 8, 3]}
+        gdl = {"ref": "top", "face": face, "thickness_mm": 0.2, "permeability_in_plane_m2": 1e-11,
+               "permeability_through_m2": 5e-12, "layers": 8}
+        cfd_case.prepare(self.case, {**STEADY, "gdl": gdl})
+        block = self.stored("system/gdl/blockMeshDict")
+        self.assertIn("(0 2 3)", block)
+        self.assertIn("(30 8 3.2)", block)
+        # 0.2 mm cells in plane (30 × 6 mm), 8 graded layers thinnest at the channel.
+        self.assertIn("gdl (150 30 8) simpleGrading (1 1 10)", block)
+        self.assertIn("gdlCouple { type wall; faces ( (0 3 2 1) ); }", block)
+        self.assertIn("box (-1000 -1000 0.002999999) (1000 1000 0.003000001)", self.stored("system/topoSetDict"))
+        models = self.stored("constant/fvModels")
+        self.assertIn("d (100000000000 100000000000 200000000000);", models)
+        self.assertIn("e1 (1 0 0); e2 (0 1 0);", models)
+        for name in ("U", "p"):
+            self.assertIn('#includeEtc "caseDicts/setConstraintTypes"', self.stored(f"0/{name}"))
+            self.assertIn('"(channelCouple|gdlCouple|gdlWalls)"', self.stored(f"0/{name}"))
+        # A GDL below a channel opening facing -y: slab on the low side, coupled on its top.
+        side = {**gdl, "face": {**face, "normal": [0, -1, 0], "center_mm": [15, 1, 2],
+                                "plane_bounds_mm": [0, 1, 0, 30, 1, 4]}}
+        cfd_case.prepare(self.case, {**STEADY, "gdl": side})
+        block = self.stored("system/gdl/blockMeshDict")
+        self.assertIn("(0 0.8 0)", block)
+        self.assertIn("simpleGrading (1 1 0.1)", block)
+        self.assertIn("gdlCouple { type wall; faces ( (4 5 6 7) ); }", block)
+        self.assertIn("e1 (0 0 1); e2 (1 0 0);", self.stored("constant/fvModels"))
+        with self.assertRaisesRegex(ValueError, "축"):
+            cfd_case.prepare(self.case, {**STEADY, "gdl": {**gdl, "face": {**face, "normal": [0, 0.6, 0.8]}}})
+        cfd_case.prepare(self.case, STEADY)
+        self.assertFalse((self.case / "constant" / "fvModels").exists())
+
+    def test_gdl_patches_are_accepted_and_the_channel_outflow_is_summed(self):
+        boundary = self.case / "boundary"
+        prefix = "FoamFile { format ascii; class IOList; }\n"
+        boundary.write_text(prefix + """5(
+          inlet { type patch; startFace 1; nFaces 1; } outlet { type patch; startFace 2; nFaces 1; }
+          walls { type wall; startFace 3; nFaces 1; } channelCouple { type wall; startFace 4; nFaces 1; }
+          nonConformalCyclic_on_channelCouple { type nonConformalCyclic; startFace 5; nFaces 0; }
+        )""", encoding="utf-8")
+        self.assertIn("channelCouple", cfd_case.boundary_patches(boundary))
+        boundary.write_text(boundary.read_text().replace("channelCouple {", "stray {"), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "할당되지 않은"):
+            cfd_case.boundary_patches(boundary)
+        time = self.case / "5"
+        time.mkdir()
+        (time / "phi").write_text("boundaryField { nonConformalCyclic_on_channelCouple { type nonConformalCyclic; "
+                                  "value nonuniform List<scalar> 3(2e-9 -1e-9 3e-9); } }", encoding="utf-8")
+        self.assertAlmostEqual(cfd_case.gdl_flux(self.case, time), 5e-9)
+
     def test_transient_diagnostics_keep_last_final_solve_and_skip_unfinished_steps(self):
         log = self.case / "log.foamRun"
         bad_step = ("Courant Number mean: 0.1 max: 0.8\nTime = {time}s\n"

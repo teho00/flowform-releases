@@ -123,7 +123,12 @@ def cut_polygon(nodes, edges, points, offsets, axis, position, epsilon):
     return ordered
 
 
-def read_elements(source, groups, points, bounds, axis, fraction):
+def read_elements(source, groups, points, bounds, axis, fraction, clip=False):
+    """Boundary faces (with their CAD surface tag as the region) and section cells.
+
+    With clip, a section also keeps the boundary faces wholly on the low side
+    of the cutting plane, so objects inside the fluid show behind the section.
+    """
     patch_samples = {name: PreviewSample(PATCH_LIMITS[name]) for name in PATCH_NAMES}
     section_sample = PreviewSample(SECTION_LIMIT)
     position = None
@@ -148,7 +153,12 @@ def read_elements(source, groups, points, bounds, axis, fraction):
                 or len(set(nodes)) != len(nodes) or any(node not in points for node in nodes)):
             raise ValueError("element nodes")
         if dimension == 2:
-            patch_samples[name].append(nodes if axis is None else None)
+            # Gmsh's second tag is the CAD surface the triangle came from.
+            region = row[4] if tag_count >= 2 else 0
+            if axis is None:
+                patch_samples[name].append((nodes, region))
+            elif clip and all(offsets[node] <= 0 for node in nodes):
+                patch_samples[name].append((nodes, region))
             continue
 
         key = {4: "tetrahedra", 5: "hexahedra", 6: "prisms"}[kind]
@@ -166,7 +176,7 @@ def read_elements(source, groups, points, bounds, axis, fraction):
             coplanar.add(keys)
         section_sample.append(polygon)
     expect(source, "$EndElements")
-    if not 0 < sum(cells.values()) <= MAX_CELLS or any(not sample.count for sample in patch_samples.values()):
+    if not 0 < sum(cells.values()) <= MAX_CELLS or (axis is None and any(not sample.count for sample in patch_samples.values())):
         raise ValueError("missing boundary or cells")
     return patch_samples, section_sample, position, cells
 
@@ -180,26 +190,146 @@ def compact(points, bounds, patches, section, position, cells):
             preview_points.append(point)
         return point_indices[key]
 
+    # Patch samples hold (face nodes, region): region tells faces of one CAD
+    # face (or one smooth wall area) apart so the viewer can hide them together.
     patch_polygons = {
-        name: [tuple(point_index(label, points[label]) for label in polygon) for polygon in sample.items]
-        if position is None else []
+        name: [tuple(point_index(label, points[label]) for label in polygon) for polygon, _ in sample.items]
         for name, sample in patches.items()
     }
+    patch_regions = {name: [region for _, region in sample.items] for name, sample in patches.items()}
     section_triangles, section_edges = [], set()
     for polygon in section.items:
         indices = [point_index(key, point) for key, point in polygon]
         section_triangles.extend((indices[0], a, b) for a, b in zip(indices[1:], indices[2:]))
         section_edges.update(tuple(sorted((a, b))) for a, b in zip(indices, indices[1:] + indices[:1]))
     return {
-        "bounds_mm": bounds, "points_mm": preview_points, "patches": patch_polygons, "cell_counts": cells,
+        "bounds_mm": bounds, "points_mm": preview_points, "patches": patch_polygons, "patch_regions": patch_regions,
+        "cell_counts": cells,
         "patch_counts": {name: sample.count for name, sample in patches.items()},
         "section": section_triangles, "section_edges": sorted(section_edges), "section_cells": section.count,
         "section_position_mm": position,
-        "truncated": any(sample.truncated for sample in patches.values()) if position is None else section.truncated,
+        "truncated": any(sample.truncated for sample in patches.values()) or (position is not None and section.truncated),
     }
 
 
-def preview(path, axis=None, fraction=0.5):
+def cell_kind(faces):
+    sides = sorted(len(face) for face in faces)
+    if sides == [4] * 6:
+        return "hexahedra"
+    if sides == [3, 3, 4, 4, 4]:
+        return "prisms"
+    if sides == [3] * 4:
+        return "tetrahedra"
+    return "polyhedra"
+
+
+REGION_ANGLE_COS = math.cos(math.radians(30))
+
+
+def smooth_regions(faces, points):
+    """Region number per boundary face: neighbours sharing an edge join when their
+    normals differ by less than 30°, so each flat wall or curved surface is one region."""
+    parent = list(range(len(faces)))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    normals = []
+    for face in faces:
+        origin = points[face[0]]
+        total = [0.0, 0.0, 0.0]
+        for a, b in zip(face[1:], face[2:]):
+            u = [p - q for p, q in zip(points[a], origin)]
+            v = [p - q for p, q in zip(points[b], origin)]
+            cross = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+            total = [t + c for t, c in zip(total, cross)]
+        length = math.sqrt(sum(value * value for value in total)) or 1.0
+        normals.append([value / length for value in total])
+    edges = {}
+    for index, face in enumerate(faces):
+        for a, b in zip(face, (*face[1:], face[0])):
+            edges.setdefault((a, b) if a < b else (b, a), []).append(index)
+    for shared in edges.values():
+        for other in shared[1:]:
+            first = shared[0]
+            if sum(x * y for x, y in zip(normals[first], normals[other])) >= REGION_ANGLE_COS:
+                parent[root(other)] = root(first)
+    numbers = {}
+    return [numbers.setdefault(root(index), len(numbers) + 1) for index in range(len(faces))]
+
+
+def preview_polymesh(mesh_dir, axis=None, fraction=0.5, clip=False):
+    """The same preview from an OpenFOAM polyMesh (snappyHexMesh meshes have no Gmsh file)."""
+    import cfd_case  # Local: cfd_case is not needed for Gmsh previews.
+    if axis is not None and axis not in ("x", "y", "z"):
+        raise ValueError("단면 축은 X, Y 또는 Z입니다.")
+    if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+        raise ValueError("단면 위치는 0부터 1 사이여야 합니다.")
+    mesh_dir = Path(mesh_dir)
+    try:
+        patches = cfd_case.boundary_patches(mesh_dir / "boundary")
+        owners, neighbours = (cfd_case.labels(mesh_dir / name) for name in ("owner", "neighbour"))
+        points = [tuple(1000 * value for value in point) for point in cfd_case.mesh_points(mesh_dir)]
+        faces = list(cfd_case.mesh_faces(mesh_dir, len(owners), len(points)))
+    except (ValueError, OSError) as error:
+        raise ValueError("저장된 OpenFOAM 격자를 읽을 수 없습니다.") from error
+    count = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
+    if not 0 < count <= MAX_CELLS:
+        raise ValueError("저장된 OpenFOAM 격자의 셀 수가 올바르지 않습니다.")
+    bounds = [min(axis_values) for axis_values in zip(*points)] + [max(axis_values) for axis_values in zip(*points)]
+    by_cell = [[] for _ in range(count)]
+    for index, cell in enumerate(owners):
+        by_cell[cell].append(faces[index])
+    for index, cell in enumerate(neighbours):
+        by_cell[cell].append(faces[index])
+    cells = {}
+    for cell_faces in by_cell:
+        kind = cell_kind(cell_faces)
+        cells[kind] = cells.get(kind, 0) + 1
+    section, position, offsets = PreviewSample(SECTION_LIMIT), None, None
+    if axis is not None:
+        index = "xyz".index(axis)
+        low, high = bounds[index], bounds[index + 3]
+        position = low + (high - low) * fraction
+        epsilon = max((high - low) * 1e-12, math.ulp(position) * 8)
+        offsets = [point[index] - position for point in points]
+        offsets = [offset if abs(offset) > epsilon else 0 for offset in offsets]
+    patch_samples = {name: PreviewSample(PATCH_LIMITS[name]) for name in PATCH_NAMES}
+    if axis is None or clip:
+        for name in PATCH_NAMES:
+            start, size = patches[name]
+            boundary = faces[start:start + size]
+            for face, region in zip(boundary, smooth_regions(boundary, points)):
+                if axis is None or all(offsets[node] <= 0 for node in face):
+                    patch_samples[name].append((face, region))
+    if axis is not None:
+        coplanar = set()
+        for cell_faces in by_cell:
+            nodes = {node for face in cell_faces for node in face}
+            if min(offsets[node] for node in nodes) > 0 or max(offsets[node] for node in nodes) < 0:
+                continue
+            labels, edges = {}, set()
+            for face in cell_faces:
+                for node in face:
+                    labels.setdefault(node, len(labels))
+                for a, b in zip(face, (*face[1:], face[0])):
+                    edges.add(tuple(sorted((labels[a], labels[b]))))
+            polygon = cut_polygon(tuple(labels), sorted(edges), points, offsets, index, position, epsilon)
+            if polygon is None:
+                continue
+            keys = tuple(sorted(key[0] for key, _ in polygon if key[0] == key[1]))
+            if len(keys) == len(polygon):
+                if keys in coplanar:
+                    continue
+                coplanar.add(keys)
+            section.append(polygon)
+    return compact(points, bounds, patch_samples, section, position, cells)
+
+
+def preview(path, axis=None, fraction=0.5, clip=False):
     """Return indexed boundary polygons and actual cell outlines in millimetres."""
     if axis is not None and axis not in ("x", "y", "z"):
         raise ValueError("단면 축은 X, Y 또는 Z입니다.")
@@ -214,7 +344,7 @@ def preview(path, axis=None, fraction=0.5):
             expect(source, "$EndMeshFormat")
             groups = read_groups(source)
             points, bounds = read_points(source)
-            patches, section, position, cells = read_elements(source, groups, points, bounds, axis_index, fraction)
+            patches, section, position, cells = read_elements(source, groups, points, bounds, axis_index, fraction, clip)
     except (ValueError, KeyError, IndexError, OverflowError) as error:
         raise ValueError("저장된 Gmsh 격자 파일을 읽을 수 없습니다.") from error
     return compact(points, bounds, patches, section, position, cells)

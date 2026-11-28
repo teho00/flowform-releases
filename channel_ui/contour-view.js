@@ -37,6 +37,11 @@ function contourModel(data, axis, wireframe) {
   return {domain: faces.length ? {faces, edges: [], bounds} : null, wireframe};
 }
 
+// Contour quantities written by foamPostProcess at the final time (app.DERIVED_FUNCTIONS);
+// wall shear stress exists on the boundary only (flow_contours.FIELDS).
+const FINAL_ONLY = new Set(['vorticity', 'q', 'wall_shear']);
+const SURFACE_ONLY = new Set(['wall_shear']);
+
 export function createContourPanel(request, wireframeForRun) {
   const panel = byId('results-contour');
   const controls = byId('contour-controls');
@@ -153,7 +158,8 @@ export function createContourPanel(request, wireframeForRun) {
     requestInFlight = controller;
     const currentAxis = axis.value;
     const parameters = new URLSearchParams({field: field.value});
-    if (frames.length) {
+    // Saved transient frames hold p and U only; derived fields exist at the final time.
+    if (frames.length && !FINAL_ONLY.has(field.value)) {
       parameters.set('time', frames[+slider.value].time);
       slider.setAttribute('aria-valuetext', format(Number(frames[+slider.value].time)) + ' s');
     }
@@ -191,8 +197,11 @@ export function createContourPanel(request, wireframeForRun) {
         (data.frame_ml_min == null ? '' : ' · 입구 ' + format(data.frame_ml_min) + ' mL/min') : '';
       legend.hidden = !model.domain;
       byId('contour-legend-label').textContent = title;
-      byId('contour-min').textContent = format(data.minimum) + ' ' + data.unit;
-      byId('contour-max').textContent = format(data.maximum) + ' ' + data.unit;
+      byId('contour-min').textContent = (data.clipped ? '≤ ' : '') + format(data.minimum) + ' ' + data.unit;
+      byId('contour-max').textContent = (data.clipped ? '≥ ' : '') + format(data.maximum) + ' ' + data.unit;
+      byId('contour-range').hidden = !data.clipped;
+      byId('contour-range').textContent = data.clipped ? '색 범위는 셀 값의 1–99 백분위입니다. 전체 범위 '
+        + format(data.range_minimum) + ' ~ ' + format(data.range_maximum) + ' ' + data.unit : '';
       colorsBar.style.background = data.minimum === data.maximum
         ? 'rgba(' + colorAt(0.5).slice(0, 3).map(component => Math.round(component * 255)).join(', ') + ', 1)'
         : gradient;
@@ -240,6 +249,13 @@ export function createContourPanel(request, wireframeForRun) {
     legend.hidden = true;
     if (!runId) return;
     byId('contour-sample').hidden = run.result_source !== 'sample';
+    // Older results lack the derived fields; offer only what this run has.
+    const available = new Set(run.contour_fields ?? ['pressure', 'speed']);
+    for (const option of field.options) {
+      option.disabled = !available.has(option.value);
+      option.title = option.disabled ? '이 기능을 넣은 뒤 계산한 실행에서 볼 수 있습니다.' : '';
+    }
+    if (field.selectedOptions[0]?.disabled) field.value = 'pressure';
     if (!viewport) {
       try {
         viewport = createViewport(canvas, {inspectMesh: true});
@@ -249,14 +265,25 @@ export function createContourPanel(request, wireframeForRun) {
         return;
       }
     }
-    axis.value = 'z';
+    const surface = SURFACE_ONLY.has(field.value);
+    axis.value = surface ? '' : 'z';
+    for (const option of axis.options) option.disabled = surface && option.value !== '';
     position.value = 500;
     updatePosition();
     if (location.hash === '#results-contour') panel.scrollIntoView();
     draw(true);
   }
 
-  field.onchange = () => { clearTimeout(timer); draw(false); };
+  field.onchange = () => {
+    clearTimeout(timer);
+    const surface = SURFACE_ONLY.has(field.value);
+    if (surface && axis.value) {
+      axis.value = '';
+      updatePosition();
+    }
+    for (const option of axis.options) option.disabled = surface && option.value !== '';
+    draw(surface);
+  };
   axis.onchange = () => { clearTimeout(timer); updatePosition(); draw(true); };
   position.oninput = () => {
     updatePosition();

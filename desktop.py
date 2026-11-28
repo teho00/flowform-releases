@@ -49,39 +49,6 @@ def ensure_server(url, port, runs_dir):
     raise RuntimeError(f"로컬 해석 서비스를 시작할 수 없습니다.\n{log_path}")
 
 
-def style_update_menu(native_window):
-    from System.Drawing import Color, SolidBrush
-    from System.Windows.Forms import MenuStrip, ToolStripProfessionalRenderer
-
-    menu = next((control for control in native_window.Controls if isinstance(control, MenuStrip)), None)
-    if menu is None:
-        return
-    background = Color.FromArgb(13, 24, 40)
-    hover = Color.FromArgb(31, 55, 77)
-    foreground = Color.FromArgb(222, 240, 248)
-    renderer = ToolStripProfessionalRenderer()
-    renderer.RoundedEdges = False
-
-    def paint_bar(_, event):
-        event.Graphics.Clear(background)
-
-    def paint_item(_, event):
-        color = hover if event.Item.Selected or event.Item.Pressed else background
-        brush = SolidBrush(color)
-        try:
-            event.Graphics.FillRectangle(brush, 0, 0, event.Item.Width, event.Item.Height)
-        finally:
-            brush.Dispose()
-
-    renderer.RenderToolStripBackground += paint_bar
-    renderer.RenderMenuItemBackground += paint_item
-    menu.BackColor = background
-    menu.ForeColor = foreground
-    for item in menu.Items:
-        item.ForeColor = foreground
-    menu.Renderer = renderer
-
-
 def main():
     import webview
 
@@ -98,6 +65,7 @@ def main():
 
     release_config = ROOT / "update-release.json"
     title = "FlowForm · CAD & CFD"
+    installed_version = None
     if release_config.is_file():
         try:
             installed_version = json.loads(release_config.read_text(encoding="utf-8-sig"))["current_version"]
@@ -109,38 +77,55 @@ def main():
 
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FlowForm.CadCfd")
     webview.settings["ALLOW_DOWNLOADS"] = True
+    api = AppApi(release_config, url, installed_version if release_config.is_file() else None)
     window = webview.create_window(
         title, url + "/" + args.page,
         width=1440, height=900, min_size=(800, 560), maximized=True,
-        background_color="#080d18", text_select=True, zoomable=True,
+        background_color="#080d18", text_select=True, zoomable=True, js_api=api,
     )
+    api.window = window
+
     def configure_native_window():
         from System.Drawing import Icon
 
         window.native.Icon = Icon(str(ROOT / "channel_ui" / "flowform.ico"))
-        if release_config.is_file():
-            style_update_menu(window.native)
 
     window.events.before_show += configure_native_window
     # Use a separate persistent profile for project autosave and workspace preferences.
-    menu = None
-    if release_config.is_file():
-        from webview.menu import MenuAction
+    webview.start(gui="edgechromium", private_mode=False, storage_path=str(PROFILE / "WebView2"))
+
+
+class AppApi:
+    """Functions the pages call as window.pywebview.api (channel_ui/app-shell.js).
+
+    The update check lives in the top bar next to the CAD / CFD switch; it is
+    offered only by installed builds, which carry update-release.json.
+    """
+
+    def __init__(self, release_config, url, version):
+        self._release_config = release_config
+        self._url = url
+        self._version = version
+        self.window = None
+
+    def app_info(self):
+        return {"version": self._version, "updates": self._release_config.is_file()}
+
+    def check_update(self):
+        if not self._release_config.is_file():
+            return False
         from update_client import check_for_update
 
         def message(text, flags):
             return ctypes.windll.user32.MessageBoxW(None, text, "FlowForm", flags | 0x10000)
 
-        def update_clicked():
-            check_for_update(
-                release_config, PROFILE, url,
-                lambda text: message(text, 0x40),
-                lambda text: message(text, 0x24) == 6,
-                window.destroy,
-            )
-
-        menu = [MenuAction("업데이트 확인", update_clicked)]
-    webview.start(gui="edgechromium", private_mode=False, storage_path=str(PROFILE / "WebView2"), menu=menu)
+        check_for_update(
+            self._release_config, PROFILE, self._url,
+            lambda text: message(text, 0x40),
+            lambda text: message(text, 0x24) == 6,
+            self.window.destroy,
+        )
+        return True
 
 
 if __name__ == "__main__":

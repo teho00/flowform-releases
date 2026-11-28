@@ -8,6 +8,7 @@
   <script type="module" src="/cad.js"></script>
   <link rel="icon" type="image/svg+xml" href="/flowform.svg">
   <link rel="stylesheet" href="/workspace.css">
+  <script type="module" src="/app-shell.js"></script>
 </head>
 <body class="cad-workspace">
   <header class="studio-head">
@@ -75,11 +76,16 @@
       </div>
       <div class="pane-section exports">
         <h2>Fluid Domain <small>(유체 체적)</small></h2>
-        <details id="port-extractor" hidden><summary>내부 공간 추출</summary>
+        <button type="button" id="port-extract-toggle" class="extract-toggle" aria-expanded="false" aria-controls="port-extractor" hidden>내부 공간 추출</button>
+        <div id="port-extractor" class="port-extractor" hidden>
           <p class="secondary">같은 유로의 개구부를 목록 또는 뷰포트에서 선택하세요.</p>
-          <div id="cap-list"></div><button type="button" id="extract-caps">선택한 공간 추출</button>
+          <div id="cap-list"></div>
+          <div class="extract-actions">
+            <button type="button" id="extract-caps">선택한 공간 추출</button>
+            <button type="button" id="extract-cancel" class="minor">취소</button>
+          </div>
           <p id="cap-warning" role="status"></p>
-        </details>
+        </div>
         <p class="secondary" id="domain-volume" hidden></p>
         <button type="button" id="open-flow" aria-describedby="domain-volume" disabled>유동해석 설정</button>
         <button type="button" id="clear-domain" class="minor" hidden>유체 체적 선택 해제</button>
@@ -102,11 +108,11 @@
           <button type="button" id="view-plan" title="현재 스케치 평면을 정면으로 보기 (V)" aria-keyshortcuts="V" aria-pressed="false">평면 보기</button>
           <button type="button" id="view-fit">맞춤</button>
           <button type="button" id="inspect-section" aria-pressed="false" aria-controls="section-controls">Section (단면 검사)</button>
-          <button type="button" id="snap-toggle" aria-pressed="true" title="스케치를 격자 교점과 원점에 맞춥니다.">Snap (스냅)</button>
+          <button type="button" id="snap-toggle" aria-pressed="true" title="그리기와 당기기 값을 끝점·중점·원점과 둥근 간격(오른쪽 위 스냅 값, 확대할수록 세밀)에 맞춥니다. Shift를 누르는 동안은 끕니다.">Snap (스냅)</button>
         </div>
       </div>
       <div class="viewport" id="viewport" data-mode="model">
-        <canvas id="cad-canvas" aria-label="3D 부품과 유체 체적. 가운데 버튼으로 회전합니다." tabindex="0"></canvas>
+        <canvas id="cad-canvas" aria-label="3D 부품과 유체 체적. 가운데 버튼 또는 Shift + 우클릭 드래그로 회전합니다." tabindex="0"></canvas>
         <div id="section-controls" class="review-tools" hidden>
           <label>절단축 <select id="cut-axis"><option>X</option><option>Y</option><option selected>Z</option></select></label>
           <input type="range" aria-label="CAD 단면 위치" id="cut-fraction" min="0" max="1000" value="500">
@@ -127,6 +133,9 @@
             <button type="button" data-sketch-plane="xz" aria-label="XZ 기준면" aria-pressed="false" disabled>XZ</button>
           </div>
         </div>
+        <div class="grid-rulers" id="grid-rulers" aria-hidden="true"></div>
+        <div class="select-box" id="select-box" aria-hidden="true" hidden></div>
+        <span class="grid-scale" id="grid-scale" role="status" hidden></span>
         <span class="origin-label" id="world-origin" hidden>(0, 0, 0)</span>
         <span class="snap-marker" id="snap-marker" aria-hidden="true" hidden></span>
         <span class="sketch-cursor-values" id="sketch-cursor-values" aria-hidden="true" hidden></span>
@@ -144,7 +153,7 @@
           <p>첫 스케치를 그리세요</p>
           <span>왼쪽 아래 삼축에서 기준면을 선택한 뒤 도형을 그립니다.</span>
         </div>
-        <p class="scene-note" id="scene-note">가운데 버튼 회전 · Shift + 가운데 버튼 이동 · 휠 확대</p>
+        <p class="scene-note" id="scene-note">회전: 가운데 버튼 또는 Shift + 우클릭 드래그 · 이동: 우클릭 드래그 · 휠 확대</p>
         <div class="view-overlays">
           <div class="view-overlay-actions">
             <label class="layer-picker" id="layer-picker" hidden>표시
@@ -154,6 +163,7 @@
                 <option value="domain">유체 체적</option>
               </select>
             </label>
+            <button type="button" id="show-hidden-faces" class="view-origin show-hidden" hidden title="숨긴 면을 모두 다시 표시">모두 보이기</button>
             <button type="button" id="view-origin" class="view-origin" title="원점을 뷰포트 가운데로 이동">원점 찾기</button>
           </div>
         </div>

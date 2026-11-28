@@ -77,6 +77,24 @@ class MeshTests(unittest.TestCase):
                 self.assertAlmostEqual(min(point[1] for point in port_points), 0)
                 self.assertAlmostEqual(max(point[1] for point in port_points), 0.001)
 
+    def test_snappy_surface_has_named_boundaries_and_an_inside_point(self):
+        with tempfile.TemporaryDirectory() as directory:
+            case = Path(directory)
+            result = self.generate(case, {**self.make_input(case), "mesh_method": "snappy-hex"})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["method"], "snappy-hex")
+            self.assertTrue(report["cells_estimated"])
+            self.assertFalse((case / "domain.msh").exists())
+            x, y, z = report["inside_mm"]
+            self.assertTrue(0 < x < 3 and 0 < y < 1 and 0 < z < 0.5)
+            stl = (case / "domain.stl").read_text(encoding="ascii")
+            self.assertEqual([line.split()[1] for line in stl.splitlines() if line.startswith("solid")],
+                             ["inlet", "outlet", "walls"])
+            # Written in metres for OpenFOAM.
+            xs = [float(line.split()[1]) for line in stl.splitlines() if line.strip().startswith("vertex")]
+            self.assertAlmostEqual(max(xs), 0.003)
+
     def test_explicit_tetrahedral_mesh_methods(self):
         with tempfile.TemporaryDirectory() as directory:
             case = Path(directory)

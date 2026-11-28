@@ -8,6 +8,16 @@ import re
 from pathlib import Path
 
 PATCHES = frozenset(("inlet", "outlet", "walls"))
+# Added for a GDL porous layer (flow_setup.GDL_PATCHES); the non-conformal
+# coupling also adds nonConformal* patches whose faces exist only at run time.
+GDL_PATCHES = frozenset(("channelCouple", "gdlCouple", "gdlWalls"))
+GDL_ZONE = "gdl"
+# surfaceFieldValue function objects of steady runs: name -> patch.
+PRESSURE_MONITORS = {"flowformInletPressure": "inlet", "flowformOutletPressure": "outlet"}
+# Share of the last iterations over which the pressure drop's spread is reported.
+BAND_WINDOW = 0.1
+BAND_MIN_ITERATIONS = 50
+SETTLE_TOLERANCE = 1e-4
 PROFILE_FIELDS = ("x_m", "y_m", "z_m", "ux_m_s", "uy_m_s", "uz_m_s", "speed_m_s", "pressure_pa")
 PROFILE_LIMIT = 700
 NUMERIC_SUMMARY_FIELDS = (
@@ -18,6 +28,15 @@ OPTIONAL_SUMMARY_FIELDS = ("inlet_phi_m3_s", "outlet_phi_m3_s", "flux_imbalance_
 FOAM_COMMENTS = re.compile(r"/\*.*?\*/|//[^\r\n]*", re.DOTALL)
 PATCH_BLOCK = re.compile(r"\b([A-Za-z_]\w*)\s*\{([^{}]*)\}")
 FACE = re.compile(r"(\d+)\s*\(([\d\s]+)\)")
+NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+# Written before the mesh is checked; solve_case lowers it from checkMesh.
+NON_ORTHOGONAL_DEFAULT = 2
+# Recorded on each solved run so solver speed is learned per configuration.
+# v2 (2026-11-28): two non-orthogonal correctors above 20° (v1: one up to 70°).
+# v1 runs whose corrector count matches the v2 rule used identical settings
+# (same_solver_settings).
+SOLVER_PROFILE = "piso-simplec-v2"
+LEGACY_PROFILES = ("piso-simplec-v1",)
 
 
 def foam_number(number):
@@ -74,9 +93,19 @@ boundaryField
     defaultFaces {{ type zeroGradient; }}
 }}
 """)
+    if setup.get("gdl"):
+        write_gdl(case, setup)
+    else:
+        (case / "constant" / "fvModels").unlink(missing_ok=True)
     foam_file(case, "constant", "physicalProperties", "dictionary",
               f"viscosityModel constant;\nnu [0 2 -1 0 0 0 0] {nu};\n")
-    foam_file(case, "constant", "momentumTransport", "dictionary", "simulationType laminar;\n")
+    turbulent = setup.get("flow_model", "laminar") == "kOmegaSST"  # flow_setup.FLOW_MODELS
+    if turbulent:
+        write_turbulence_fields(case, setup)
+    else:
+        foam_file(case, "constant", "momentumTransport", "dictionary", "simulationType laminar;\n")
+        for name in ("k", "omega", "nut"):
+            (case / "0" / name).unlink(missing_ok=True)
 
     transient = setup["mode"] == "transient"
     if transient:
@@ -87,28 +116,36 @@ boundaryField
         if setup.get("step_count"):
             time_controls = "adjustTimeStep no;\n"
             write_control, write_interval = "timeStep", setup["step_count"]
-        algorithm = """PIMPLE
-{
+        # PISO (one outer corrector) at Courant 0.5. Against two outer
+        # correctors it was 2.2-2.5x faster with pressure drops within
+        # 2e-5 relative over a developing run (2026-11-28 benchmarks).
+        algorithm = f"""PIMPLE
+{{
     momentumPredictor yes;
-    nOuterCorrectors 2;
+    nOuterCorrectors 1;
     nCorrectors 2;
-    nNonOrthogonalCorrectors 2;
-}
+    nNonOrthogonalCorrectors {NON_ORTHOGONAL_DEFAULT};
+}}
 """
     else:
         end, timestep = 2000, 1
         write_control, write_interval = "timeStep", 100
         time_controls = ""
-        algorithm = """SIMPLE
-{
-    nNonOrthogonalCorrectors 2;
-    residualControl { p 1e-7; U 1e-7; }
-}
+        # SIMPLEC with U relaxed by 0.8 needed fewer iterations than SIMPLE
+        # (p 0.3, U 0.7) on every mesh tried: 61→53, 108→67 and 280→175 on
+        # 2,784, 15,128 and 119,040 cells. The converged pressure drop moved
+        # by at most 1.6e-4 relative; 0.9 was faster on the largest mesh only.
+        algorithm = f"""SIMPLE
+{{
+    nNonOrthogonalCorrectors {NON_ORTHOGONAL_DEFAULT};
+    consistent yes;
+    residualControl {{ p 1e-7; U 1e-7; }}
+}}
 relaxationFactors
-{
-    fields    { p 0.3; }
-    equations { U 0.7; }
-}
+{{
+    fields    {{ p 1; }}
+    equations {{ U 0.8; }}
+}}
 """
     gpu_pressure = setup.get("compute_backend") == "gpu-pressure" and not setup.get("mesh_only")
     pressure_library = 'libs ("libflowformGpuPressure.so");\n' if gpu_pressure else ""
@@ -129,27 +166,55 @@ timeFormat general;
 timePrecision 14;
 runTimeModifiable no;
 {time_controls}{pressure_library}""")
+    # flowformStop ends the run now; flowformSegment ends it at the next
+    # write so a changed inlet flow can start from a saved time.
+    # Steady runs also log the inlet and outlet mean pressure every iteration,
+    # so a run whose residual stalls can still be judged by its pressure drop.
+    monitors = "" if transient else "".join(f"""{name}
+{{
+    type surfaceFieldValue;
+    libs ("libfieldFunctionObjects.so");
+    writeControl timeStep;
+    writeInterval 1;
+    log no;
+    writeFields no;
+    select patch;
+    patch {patch};
+    operation areaAverage;
+    fields (p);
+}}
+""" for name, patch in PRESSURE_MONITORS.items())
     foam_file(case, "system", "functions", "dictionary", """flowformStop
 {
     type stopAtFile;
     libs ("libutilityFunctionObjects.so");
     action writeNow;
 }
-""")
+flowformSegment
+{
+    type stopAtFile;
+    libs ("libutilityFunctionObjects.so");
+    action nextWrite;
+}
+""" + monitors)
     time_scheme = "Euler" if transient else "steadyState"
     convection = "Gauss upwind" if transient else "bounded Gauss upwind"
+    turbulence_schemes = wall_distance = ""
+    if turbulent:
+        turbulence_schemes = f"\n    div(phi,k) {convection};\n    div(phi,omega) {convection};"
+        wall_distance = "wallDist { method meshWave; }\n"
     foam_file(case, "system", "fvSchemes", "dictionary", f"""ddtSchemes {{ default {time_scheme}; }}
 gradSchemes {{ default Gauss linear; }}
 divSchemes
 {{
     default none;
     div(phi,U) {convection};
-    div((nuEff*dev2(T(grad(U))))) Gauss linear;
+    div((nuEff*dev2(T(grad(U))))) Gauss linear;{turbulence_schemes}
 }}
 laplacianSchemes {{ default Gauss linear limited corrected 0.5; }}
 interpolationSchemes {{ default linear; }}
 snGradSchemes {{ default limited corrected 0.5; }}
-""")
+{wall_distance}""")
     solution = """solvers
 {
     p
@@ -170,10 +235,403 @@ snGradSchemes {{ default limited corrected 0.5; }}
     UFinal { $U; relTol 0; }
 }
 """ + algorithm
+    if turbulent:
+        # k and omega use the velocity solver; SIMPLEC relaxes them like U.
+        solution = solution.replace("    U\n    {", '    "(U|k|omega)"\n    {', 1)
+        solution = solution.replace("UFinal { $U; relTol 0; }", '"(U|k|omega)Final" { $U; relTol 0; }', 1)
+        solution = solution.replace("residualControl { p 1e-7; U 1e-7; }",
+                                    'residualControl { p 1e-7; U 1e-7; "(k|omega)" 1e-6; }', 1)
+        solution = solution.replace("equations { U 0.8; }", 'equations { U 0.8; "(k|omega)" 0.7; }', 1)
     if gpu_pressure:
         solution = solution.replace("solver GAMG;\n        smoother GaussSeidel;", "solver FlowFormCuDSS;", 1)
     foam_file(case, "system", "fvSolution", "dictionary", solution)
     write_json(case / "setup.json", setup)
+
+
+TURBULENT_INTENSITY = 0.05
+MIXING_LENGTH_FACTOR = 0.07  # Mixing length as a fraction of the inlet hydraulic diameter.
+CMU = 0.09
+
+
+def turbulence_inlet(setup):
+    """Initial k (m²/s²) and omega (1/s) from the inlet speed and hydraulic diameter."""
+    # Imported here: the exported case runs this file alone (analyse, wall-type).
+    from flow_setup import hydraulic_diameter
+    diameter_mm, _ = hydraulic_diameter(setup["inlet"])
+    if diameter_mm is None:
+        raise ValueError("입구 면의 수력직경을 구할 수 없어 난류 조건을 만들 수 없습니다.")
+    length = MIXING_LENGTH_FACTOR * diameter_mm / 1000
+    k = max(1.5 * (TURBULENT_INTENSITY * setup["inlet_speed_m_s"]) ** 2, 1e-10)
+    return k, math.sqrt(k) / (CMU ** 0.25 * length), length
+
+
+def write_turbulence_fields(case, setup):
+    """k-omega SST with wall treatment that holds from y+ below 1 to the log layer.
+
+    The inlet k and omega patches follow the inlet velocity, so a flow change
+    during a transient run needs no extra edits (app.live_solve rewrites U only).
+    """
+    k, omega, length = turbulence_inlet(setup)
+    foam_file(case, "constant", "momentumTransport", "dictionary", """simulationType RAS;
+RAS
+{
+    model kOmegaSST;
+    turbulence on;
+    printCoeffs on;
+}
+""")
+    fields = (
+        ("k", "[0 2 -2 0 0 0 0]", k,
+         f"type turbulentIntensityKineticEnergyInlet; intensity {foam_number(TURBULENT_INTENSITY)}; value uniform {foam_number(k)};",
+         "type kqRWallFunction; value uniform 0;"),
+        ("omega", "[0 0 -1 0 0 0 0]", omega,
+         f"type turbulentMixingLengthFrequencyInlet; mixingLength {foam_number(length)}; value uniform {foam_number(omega)};",
+         f"type omegaWallFunction; value uniform {foam_number(omega)};"),
+    )
+    for name, dimensions, value, inlet, wall in fields:
+        foam_file(case, "0", name, "volScalarField", f"""dimensions {dimensions};
+internalField uniform {foam_number(value)};
+boundaryField
+{{
+    inlet  {{ {inlet} }}
+    outlet {{ type inletOutlet; inletValue uniform {foam_number(value)}; value uniform {foam_number(value)}; }}
+    walls  {{ {wall} }}
+    defaultFaces {{ type zeroGradient; }}
+}}
+""")
+    # Spalding's law covers the viscous, buffer and log layers in one fit.
+    foam_file(case, "0", "nut", "volScalarField", """dimensions [0 2 -1 0 0 0 0];
+internalField uniform 0;
+boundaryField
+{
+    inlet  { type calculated; value uniform 0; }
+    outlet { type calculated; value uniform 0; }
+    walls  { type nutUSpaldingWallFunction; value uniform 0; }
+    defaultFaces { type calculated; value uniform 0; }
+}
+""")
+
+
+def write_gdl(case, setup):
+    """Dictionaries that add a Darcy porous GDL slab next to the channels.
+
+    app.solve_case runs, after gmshToFoam: topoSet and createPatch (wall
+    faces on the contact plane become channelCouple), blockMesh -region gdl
+    (the slab, cellZone gdl), mergeMeshes -addRegions '(gdl)', and
+    createNonConformalCouples channelCouple gdlCouple. Where the channel
+    opening meets the slab the two meshes are coupled; the rest of both
+    patches (land under the ribs, channel walls) stays a no-slip wall.
+    """
+    from flow_setup import GDL_GRADING, gdl_block  # Lazy: the exported case runs this file alone.
+    block = gdl_block(setup)
+    gdl = setup["gdl"]
+    axis, sign = block["axis"], block["sign"]
+    # (u, v, n) is a right-handed cyclic order with n the plane normal.
+    u, v = (axis + 1) % 3, (axis + 2) % 3
+    lo, hi = block["lower"], block["upper"]
+
+    def point(a, b, c):
+        xyz = [0.0, 0.0, 0.0]
+        xyz[u], xyz[v], xyz[axis] = a, b, c
+        return "(" + " ".join(foam_number(value) for value in xyz) + ")"
+    corners = [(lo[u], lo[v]), (hi[u], lo[v]), (hi[u], hi[v]), (lo[u], hi[v])]
+    vertices = [point(a, b, lo[axis]) for a, b in corners] + [point(a, b, hi[axis]) for a, b in corners]
+    counts = block["counts"]
+    # The slab's channel side gets the thinnest layer.
+    if sign > 0:
+        couple, grading = "(0 3 2 1)", GDL_GRADING
+        others = "(4 5 6 7) (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5)"
+    else:
+        couple, grading = "(4 5 6 7)", 1 / GDL_GRADING
+        others = "(0 3 2 1) (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5)"
+    (case / "system" / "gdl").mkdir(parents=True, exist_ok=True)
+    vertex_list = "\n    ".join(vertices)
+    foam_file(case, "system/gdl", "blockMeshDict", "dictionary", f"""convertToMeters 0.001;
+vertices
+(
+    {vertex_list}
+);
+blocks ( hex (0 1 2 3 4 5 6 7) {GDL_ZONE} ({counts[u]} {counts[v]} {counts[axis]}) simpleGrading (1 1 {foam_number(grading)}) );
+boundary
+(
+    gdlCouple {{ type wall; faces ( {couple} ); }}
+    gdlWalls  {{ type wall; faces ( {others} ); }}
+);
+""")
+    plane = block["plane"] / 1000
+    tolerance = max(1e-9, 1e-6 * gdl["thickness_mm"] / 1000)
+    box_lo, box_hi = [-1e3] * 3, [1e3] * 3
+    box_lo[axis], box_hi[axis] = plane - tolerance, plane + tolerance
+    box = " ".join("(" + " ".join(foam_number(x) for x in corner) + ")" for corner in (box_lo, box_hi))
+    foam_file(case, "system", "topoSetDict", "dictionary", f"""actions
+(
+    {{ name channelCouple; type faceSet; action new; source patchToFace; patch walls; }}
+    {{ name channelCouple; type faceSet; action subset; source boxToFace; box {box}; }}
+);
+""")
+    foam_file(case, "system", "createPatchDict", "dictionary", """patches
+(
+    { name channelCouple; patchInfo { type wall; } constructFrom set; set channelCouple; }
+);
+""")
+    e1, e2 = [0, 0, 0], [0, 0, 0]
+    e1[u], e2[v] = 1, 1
+    vector = lambda values: "(" + " ".join(foam_number(x) for x in values) + ")"
+    resistance = (1 / gdl["permeability_in_plane_m2"], 1 / gdl["permeability_in_plane_m2"],
+                  1 / gdl["permeability_through_m2"])
+    foam_file(case, "constant", "fvModels", "dictionary", f"""// Darcy resistance d = 1/K in the slab's (in-plane, in-plane, through-plane) axes.
+gdl
+{{
+    type porosityForce;
+    porosityForce
+    {{
+        cellZone {GDL_ZONE};
+        type DarcyForchheimer;
+        d {vector(resistance)};
+        f (0 0 0);
+        coordinateSystem
+        {{
+            type cartesian;
+            origin (0 0 0);
+            coordinateRotation {{ type axesRotation; e1 {vector(e1)}; e2 {vector(e2)}; }}
+        }}
+    }}
+}}
+""")
+    # Both coupled patches and the slab's outer faces are no-slip walls
+    # wherever the meshes do not overlap.
+    for name, wall in (("U", "type noSlip;"), ("p", "type zeroGradient;")):
+        path = case / "0" / name
+        text = path.read_text(encoding="utf-8")
+        entry = f'    #includeEtc "caseDicts/setConstraintTypes"\n    "({"|".join(sorted(GDL_PATCHES))})" {{ {wall} }}\n'
+        path.write_text(text.replace("boundaryField\n{\n", "boundaryField\n{\n" + entry, 1), encoding="utf-8")
+
+
+def pressure_drop_history(case, rho):
+    """Pressure drop (Pa) per steady iteration from the monitors, or {}."""
+    series = []
+    for name in PRESSURE_MONITORS:
+        files = sorted((case / "postProcessing" / name).glob("*/surfaceFieldValue.dat"))
+        values = {}
+        for path in files:  # A restarted run continues in a later time folder.
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and not line.startswith("#"):
+                    try:
+                        step, value = int(float(parts[0])), float(parts[1])
+                    except ValueError:
+                        continue
+                    if math.isfinite(value):
+                        values[step] = value
+        series.append(values)
+    inlet, outlet = series
+    return {step: (inlet[step] - outlet[step]) * rho for step in sorted(inlet.keys() & outlet.keys())}
+
+
+def pressure_drop_stability(history):
+    """How settled the pressure drop is at the end of a steady run.
+
+    band: spread (max - min) over the last 10 % of iterations (at least 50),
+    as a percentage of the final value. settled: the first iteration after
+    which it stays within 1e-4 of the final value.
+    """
+    if len(history) < 2:
+        return None, None
+    steps = sorted(history)
+    final = history[steps[-1]]
+    if final == 0:
+        return None, None
+    window = steps[-max(BAND_MIN_ITERATIONS, math.ceil(BAND_WINDOW * len(steps))):]
+    band = 100 * (max(history[s] for s in window) - min(history[s] for s in window)) / abs(final)
+    settled = steps[-1]
+    for step in reversed(steps):
+        if abs(history[step] - final) > SETTLE_TOLERANCE * abs(final):
+            break
+        settled = step
+    return band, settled
+
+
+SNAPPY_MESH = "snappyMesh"  # Untouched copy of the snappyHexMesh polyMesh, reused by later runs.
+
+
+def write_snappy(case, setup, mesh):
+    """Dictionaries for a snappyHexMesh mesh of the named STL from cfd_mesh.snappy_surface.
+
+    Background hexahedra of the target length cover the fluid with one cell
+    of margin; snapping keeps sharp edges (surfaceFeatures, 150°). Boundary
+    layers grow on the walls (relative sizes: final layer 0.3 of the local
+    cell, expansion 1.2). In narrow channels snappyHexMesh thins or drops
+    layers near 90° corners: the achieved coverage is read from its log.
+    """
+    size = setup["mesh_mm"] / 1000
+    low = [value / 1000 - size for value in mesh["bounds_mm"][:3]]
+    high = [value / 1000 + size for value in mesh["bounds_mm"][3:]]
+    counts = [max(1, math.ceil(round((b - a) / size, 8))) for a, b in zip(low, high)]
+    high = [a + n * size for a, n in zip(low, counts)]
+    corners = [(low[0], low[1]), (high[0], low[1]), (high[0], high[1]), (low[0], high[1])]
+    vertices = " ".join(f"({foam_number(x)} {foam_number(y)} {foam_number(z)})"
+                        for z in (low[2], high[2]) for x, y in corners)
+    foam_file(case, "system", "blockMeshDict", "dictionary", f"""convertToMeters 1;
+vertices ( {vertices} );
+blocks ( hex (0 1 2 3 4 5 6 7) ({counts[0]} {counts[1]} {counts[2]}) simpleGrading (1 1 1) );
+boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5) ); }} );
+""")
+    foam_file(case, "system", "surfaceFeaturesDict", "dictionary",
+              'surfaces ("domain.stl");\nincludedAngle 150;\n')
+    layers = int(setup.get("boundary_layers", 3))
+    inside = " ".join(foam_number(value / 1000) for value in mesh["inside_mm"])
+    from flow_setup import LAYER_EXPANSION, LAYER_FINAL_RELATIVE, first_layer_mm  # Lazy, as in write_gdl.
+    if setup.get("layer_thickness_mm") is not None and layers:
+        # A set total thickness (absolute, metres); layers thinner than a tenth
+        # of the first one are dropped.
+        sizing = (f"relativeSizes false;\n    expansionRatio {foam_number(LAYER_EXPANSION)};\n"
+                  f"    thickness {foam_number(setup['layer_thickness_mm'] / 1000)};\n"
+                  f"    minThickness {foam_number(first_layer_mm(setup) / 10000)};")
+    else:
+        sizing = (f"relativeSizes true;\n    expansionRatio {foam_number(LAYER_EXPANSION)};\n"
+                  f"    finalLayerThickness {foam_number(LAYER_FINAL_RELATIVE)};\n    minThickness 0.05;")
+    foam_file(case, "system", "snappyHexMeshDict", "dictionary", f"""castellatedMesh true;
+snap true;
+addLayers {"true" if layers else "false"};
+geometry
+{{
+    domain {{ type triSurface; file "domain.stl";
+        regions {{ inlet {{ name inlet; }} outlet {{ name outlet; }} walls {{ name walls; }} }} }}
+}};
+castellatedMeshControls
+{{
+    maxLocalCells 2000000;
+    maxGlobalCells 4000000;
+    minRefinementCells 0;
+    maxLoadUnbalance 0.1;
+    nCellsBetweenLevels 2;
+    features ( {{ file "domain.eMesh"; level 0; }} );
+    refinementSurfaces
+    {{
+        domain
+        {{
+            level (0 0);
+            regions
+            {{
+                inlet {{ level (0 0); patchInfo {{ type patch; }} }}
+                outlet {{ level (0 0); patchInfo {{ type patch; }} }}
+                walls {{ level (0 0); patchInfo {{ type wall; }} }}
+            }}
+        }}
+    }}
+    resolveFeatureAngle 30;
+    refinementRegions {{}}
+    insidePoint ({inside});
+    allowFreeStandingZoneFaces false;
+}}
+snapControls
+{{
+    nSmoothPatch 3;
+    tolerance 2.0;
+    nSolveIter 50;
+    nRelaxIter 5;
+    nFeatureSnapIter 10;
+    explicitFeatureSnap true;
+    implicitFeatureSnap false;
+}}
+addLayersControls
+{{
+    layers {{ walls {{ nSurfaceLayers {layers}; }} }}
+    {sizing}
+    nGrow 0;
+    featureAngle 60;
+    slipFeatureAngle 30;
+    nRelaxIter 5;
+    nSmoothSurfaceNormals 1;
+    nSmoothNormals 3;
+    nSmoothThickness 10;
+    maxFaceThicknessRatio 0.5;
+    maxThicknessToMedialRatio 0.6;
+    minMedianAxisAngle 90;
+    nBufferCellsNoExtrude 0;
+    nLayerIter 50;
+    nRelaxedIter 20;
+}}
+meshQualityControls {{ #includeEtc "caseDicts/mesh/generation/meshQualityDict.cfg" }}
+mergeTolerance 1e-6;
+""")
+    geometry = case / "constant" / "geometry"
+    geometry.mkdir(parents=True, exist_ok=True)
+    source = case / "domain.stl"
+    if source.is_file():
+        (geometry / "domain.stl").write_bytes(source.read_bytes())
+
+
+def snappy_report(snappy_log, check_log):
+    """Cells, cell types, worst non-orthogonality and layer coverage of a snappyHexMesh mesh."""
+    report = {}
+    cells = re.search(r"^\s*cells:\s*(\d+)", check_log, re.MULTILINE)
+    if cells:
+        report["cells"] = int(cells[1])
+    types = {name: int(count) for name, count in
+             re.findall(r"^\s*(hexahedra|prisms|wedges|pyramids|tet wedges|tetrahedra|polyhedra):\s*(\d+)", check_log, re.MULTILINE)}
+    if types:
+        report["cell_types"] = types
+    angle = re.search(r"Mesh non-orthogonality Max:\s*(" + NUMBER + ")", check_log)
+    if angle:
+        report["max_non_orthogonality_deg"] = float(angle[1])
+    # The log lists the requested layers first and the achieved ones last.
+    tables = snappy_log.split("overall thickness")
+    layer = re.search(r"^walls\s+\d+\s+(" + NUMBER + r")\s+(" + NUMBER + r")\s+(" + NUMBER + ")",
+                      tables[-1], re.MULTILINE) if len(tables) > 1 else None
+    if layer:
+        report["layers"] = {"average": float(layer[1]), "thickness_m": float(layer[2]), "thickness_percent": float(layer[3])}
+    return report
+
+
+def gdl_flux(case, time):
+    """Flow (m³/s) from the channels into the GDL across the coupled faces, or None."""
+    phi = time / "phi"
+    if not phi.is_file():
+        return None
+    entries = patch_content(foam_text(phi), "nonConformalCyclic_on_channelCouple")
+    values = re.search(r"\bvalue\s+nonuniform\s+List<scalar>\s+\d+\s*\((.*?)\)", entries, re.DOTALL)
+    if values is None:
+        return 0.0 if re.search(r"\bvalue\s+(uniform\s+0|nonuniform\s+0\s*\(\s*\))", entries) else None
+    # phi on the channel side is positive out of the channel cells.
+    return math.fsum(value for value in map(float, values[1].split()) if value > 0)
+
+
+def non_orthogonal_correctors(max_angle):
+    """Pressure non-orthogonal correctors for a mesh's largest non-orthogonality (degrees).
+
+    Each corrector is a full extra pressure solve. Near-orthogonal meshes gain
+    nothing from them: at 1° and 11° the pressure drop was identical to nine
+    digits with none. On a 62° tetrahedral mesh (35,256 cells, 2026-11-28)
+    one corrector left the steady pressure residual stuck at 2.6e-6, so the
+    run used all 2,000 iterations (58 s); two converged in 84 (3 s) to the
+    same pressure drop within 1.4e-7.
+    """
+    return 0 if max_angle <= 20 else 2
+
+
+def same_solver_settings(settings):
+    """Whether a run's recorded solver settings are the current profile's."""
+    settings = settings or {}
+    profile = settings.get("profile")
+    if profile == SOLVER_PROFILE:
+        return True
+    angle, correctors = settings.get("max_non_orthogonality_deg"), settings.get("non_orthogonal_correctors")
+    return (profile in LEGACY_PROFILES and isinstance(angle, (int, float))
+            and correctors == non_orthogonal_correctors(angle))
+
+
+def set_non_orthogonal_correctors(case, check_mesh_log):
+    """Tune fvSolution from checkMesh; return (max non-orthogonality, correctors) or None."""
+    found = re.search(r"Mesh non-orthogonality Max:\s*(" + NUMBER + ")", check_mesh_log)
+    if not found:
+        return None
+    angle = float(found[1])
+    correctors = non_orthogonal_correctors(angle)
+    path = case / "system" / "fvSolution"
+    path.write_text(re.sub(r"nNonOrthogonalCorrectors \d+;", f"nNonOrthogonalCorrectors {correctors};",
+                           path.read_text(encoding="utf-8")), encoding="utf-8")
+    return angle, correctors
 
 
 def foam_text(path):
@@ -200,7 +658,9 @@ def boundary_patches(path):
         patches[name] = (int(start[1]), int(size[1]))
     if opening != "(" or count != len(patches) or any(not patches.get(name, (0, 0))[1] for name in PATCHES):
         raise ValueError("격자에서 입구, 출구 또는 벽 패치를 찾을 수 없습니다.")
-    if set(patches) - PATCHES - {"defaultFaces"} or patches.get("defaultFaces", (0, 0))[1]:
+    extra = {name for name in set(patches) - PATCHES - {"defaultFaces"}
+             if name not in GDL_PATCHES and not name.startswith("nonConformal")}
+    if extra or patches.get("defaultFaces", (0, 0))[1]:
         raise ValueError("입구, 출구, 벽 이외에 할당되지 않은 격자 경계가 있습니다.")
     return patches
 
@@ -409,6 +869,14 @@ def analyse(case, setup):
         "inlet_phi_m3_s": q_in, "outlet_phi_m3_s": q_out, "flux_imbalance_percent": imbalance,
         "steady_converged": converged,
     }
+    if setup["mode"] == "steady":
+        band, settled = pressure_drop_stability(pressure_drop_history(case, rho))
+        summary["pressure_drop_band_percent"] = band
+        summary["pressure_drop_settled_iteration"] = settled
+    if setup.get("gdl"):
+        inflow = gdl_flux(case, time)
+        summary["gdl_inflow_m3_s"] = inflow
+        summary["gdl_inflow_percent"] = 100 * inflow / abs(q_in) if inflow is not None and q_in else None
     write_json(analysis / "profile.json", profile)
     write_json(analysis / "summary.json", summary)
     return summary, profile
@@ -459,7 +927,7 @@ def residual_progress(log, transient=False):
     number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
     time_pattern = re.compile(rf"^Time\s*=\s*({number})")
     field_pattern = re.compile(
-        r"Solving for (Ux|Uy|Uz|p), Initial residual = ([^,\s]+)"
+        r"Solving for (Ux|Uy|Uz|p|k|omega), Initial residual = ([^,\s]+)"
         r"(?:,\s*Final residual = ([^,\s]+))?",
     )
     courant_pattern = re.compile(rf"^Courant Number[^\n]*\bmax:\s*({number}|[+-]?(?:inf|nan))(?=\s|$)", re.IGNORECASE)

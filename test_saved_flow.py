@@ -1,7 +1,9 @@
 """Exercise the saved-mesh HTTP workflow with stand-ins for OpenFOAM commands."""
 
 import json
+import math
 import os
+import re
 import threading
 import time
 import unittest
@@ -12,6 +14,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import app
+import cfd_case
 import flow_setup
 from test_app import get_json
 
@@ -170,6 +173,70 @@ class FakeSolver:
         return 0
 
 
+class FoamRunEmulator(FakeSolver):
+    """Write time folders the way foamRun does for the controlDict it is given.
+
+    Each write interval has one intermediate step, like a real run that takes
+    several steps between saves. `after_write(time)` runs after each write.
+    """
+
+    def __init__(self, after_write=None):
+        super().__init__()
+        self.after_write = after_write
+        self.runs = []
+
+    def capture(self, store, command, case, log, on_line=None):
+        if command[0] != "foamRun":
+            return super().capture(store, command, case, log)
+        self.steps.append(("running", "foamRun", command))
+        control = (case / "system" / "controlDict").read_text(encoding="utf-8")
+        value = lambda key: float(re.search(rf"^{key} ([^;]+);", control, re.MULTILINE)[1])
+        end, interval, begin = value("endTime"), value("writeInterval"), value("beginTime")
+        start = max((float(folder.name), folder) for folder in case.iterdir()
+                    if re.fullmatch(r"[0-9.e-]+", folder.name) and (folder / "U").is_file())
+        velocity = re.search(r"inlet\s*\{[^{}]*value uniform \(([^()]*)\)", (start[1] / "U").read_text())[1]
+        writes = []
+        index = math.floor((start[0] - begin) / interval + 1e-9) + 1
+        while begin + index * interval < end - 1e-12:
+            writes.append(begin + index * interval)
+            index += 1
+        writes.append(end)
+        self.runs.append({"start": start[0], "end": end, "velocity": velocity, "writes": []})
+        segment = case / "flowformSegment"
+        segment.unlink(missing_ok=True)
+        previous, stopping, output = start[0], False, []
+
+        def emit(line):
+            output.append(line)
+            if on_line is not None:
+                on_line(line + "\n")
+
+        for instant in writes:
+            # stopAtFile is checked at the start of each step.
+            emit(f"Time = {cfd_case.foam_number((previous + instant) / 2)}s")
+            emit("ExecutionTime = 1 s  ClockTime = 1 s")
+            stopping = stopping or segment.exists()
+            emit(f"Time = {cfd_case.foam_number(instant)}s")
+            folder = case / cfd_case.foam_number(instant)
+            folder.mkdir()
+            (folder / "U").write_text(
+                f"internalField uniform (1.25 0 0);\nboundaryField {{ inlet {{ type fixedValue; value uniform ({velocity}); }} }}\n",
+                encoding="utf-8",
+            )
+            (folder / "p").write_text(
+                "internalField uniform 5; boundaryField { outlet { value uniform 1; } }", encoding="utf-8",
+            )
+            emit("ExecutionTime = 1 s  ClockTime = 1 s")
+            self.runs[-1]["writes"].append(folder.name)
+            previous = instant
+            if self.after_write:
+                self.after_write(instant)
+            if stopping:
+                break
+        log.write_text("\n".join(output) + "\nEnd\n", encoding="utf-8")
+        return 0
+
+
 class SavedMeshFlowTest(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -237,6 +304,8 @@ class SavedMeshFlowTest(unittest.TestCase):
                 ("running", "checkMesh", ["checkMesh"]),
                 ("running", "foamRun", ["foamRun"]),
                 ("running", "postprocess", ["foamPostProcess", "-latestTime", "-func", "writeCellCentres"]),
+                ("running", "fields", ["foamPostProcess", "-solver", "incompressibleFluid", "-latestTime",
+                                       "-funcs", app.DERIVED_FUNCTIONS]),
             ],
         )
         case = self.source.parent / accepted["id"] / "case"
@@ -244,6 +313,168 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertIn("value uniform (1.25 0 0)", (case / "0" / "U").read_text(encoding="utf-8"))
         self.assertIn("maxDeltaT 0.002;", (case / "system" / "controlDict").read_text(encoding="utf-8"))
         self.assertEqual({path: path.read_bytes() for path in self.source.rglob("*") if path.is_file()}, originals)
+
+    def live_case(self, run_id):
+        case = self.source.parent / run_id / "case"
+        times = sorted(folder.name for folder in case.iterdir() if re.fullmatch(r"[0-9.e-]+", folder.name))
+        frames = sorted(folder.name for folder in (case / "live").iterdir())
+        return case, times, frames
+
+    def test_even_save_times_share_one_solver_run(self):
+        solver = FoamRunEmulator()
+        with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, accepted = self.start(url, save_count=4)
+            self.assertEqual(status, 202, accepted)
+            detail = self.wait_for_run(url, accepted["id"])
+        self.assertEqual(detail["status"], "complete", detail)
+        self.assertEqual([run["writes"] for run in solver.runs], [["0.01", "0.02", "0.03", "0.04"]])
+        case, times, frames = self.live_case(accepted["id"])
+        self.assertEqual(frames, ["0.01", "0.02", "0.03", "0.04"])
+        # Earlier time folders are removed once their fields are saved.
+        self.assertEqual(times, ["0", "0.04"])
+        self.assertEqual([row["ml_min"] for row in detail["inlet_history"]], [37.5] * 4)
+        control = (case / "system" / "controlDict").read_text(encoding="utf-8")
+        for line in ("beginTime 0;", "writeControl adjustableRunTime;", "writeInterval 0.01;", "purgeWrite 0;"):
+            self.assertIn(line, control)
+        self.assertFalse(detail["inlet_open"])
+
+    def test_scheduled_inlet_change_restarts_only_at_the_change(self):
+        solver = FoamRunEmulator()
+        with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, accepted = self.start(url, save_count=4, flow_schedule=[{"time_s": 0.025, "ml_min": 45}])
+            self.assertEqual(status, 202, accepted)
+            detail = self.wait_for_run(url, accepted["id"])
+        self.assertEqual(detail["status"], "complete", detail)
+        self.assertEqual(
+            [(run["start"], run["writes"], run["velocity"]) for run in solver.runs],
+            [(0, ["0.01", "0.02"], "1.25 0 0"), (0.02, ["0.025"], "1.25 0 0"), (0.025, ["0.03", "0.04"], "1.5 0 0")],
+        )
+        self.assertEqual(self.live_case(accepted["id"])[2], ["0.01", "0.02", "0.025", "0.03", "0.04"])
+        self.assertEqual(
+            [(row["end_time_s"], row["ml_min"]) for row in detail["inlet_history"]],
+            [(0.01, 37.5), (0.02, 37.5), (0.025, 37.5), (0.03, 45), (0.04, 45)],
+        )
+
+    def test_inlet_change_during_run_applies_from_the_next_save_time(self):
+        started, changed = threading.Event(), {}
+
+        def after_write(instant):
+            if instant == 0.01:
+                self.assertTrue(started.wait(5))
+                changed["response"] = get_json(changed["url"], changed["path"] + "/inlet", data=b'{"ml_min": 60}')
+
+        solver = FoamRunEmulator(after_write)
+        with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, accepted = self.start(url, save_count=4)
+            self.assertEqual(status, 202, accepted)
+            changed.update(url=url, path=f"{RUNS_PATH}/{accepted['id']}")
+            started.set()
+            detail = self.wait_for_run(url, accepted["id"])
+        self.assertEqual(changed["response"], (202, {"ml_min": 60}))
+        self.assertEqual(detail["status"], "complete", detail)
+        # The solver stops at the next save time and continues with the new flow.
+        self.assertEqual(
+            [(run["start"], run["writes"], run["velocity"]) for run in solver.runs],
+            [(0, ["0.01", "0.02"], "1.25 0 0"), (0.02, ["0.03", "0.04"], "2 0 0")],
+        )
+        self.assertEqual([row["ml_min"] for row in detail["inlet_history"]], [37.5, 37.5, 60, 60])
+        self.assertEqual(self.live_case(accepted["id"])[1], ["0", "0.04"])
+
+    def test_design_comparison_lists_chosen_runs_at_their_final_flow(self):
+        inlet = {"area_mm2": 0.6, "perimeter_mm": 3.4}
+        point = dict.fromkeys(cfd_case.PROFILE_FIELDS, 0.0)
+        for run_id, mode, phi, drop in (("aaaaaaaaaaaa", "steady", -1e-6, 24.1),
+                                        ("bbbbbbbbbbbb", "transient", -2e-6, 50.5)):
+            case = self.runs_dir / "flow" / run_id / "case"
+            (case / "analysis").mkdir(parents=True)
+            (case / "mesh.json").write_text(json.dumps({"cells": 2, "method": "hex-dominant"}), encoding="utf-8")
+            summary = {"mode": mode, "time_directory": "0.02" if mode == "transient" else "53", "cells": 2,
+                       "inlet_pressure_pa": drop, "outlet_pressure_pa": 0, "pressure_drop_pa": drop,
+                       "max_speed_m_s": 4.0, "mean_speed_m_s": 1.0, "inlet_mesh_area_m2": 6e-7, "outlet_mesh_area_m2": 6e-7,
+                       "inlet_phi_m3_s": phi, "outlet_phi_m3_s": -phi, "flux_imbalance_percent": 1e-7,
+                       "steady_converged": mode == "steady" or None}
+            if mode == "transient":
+                summary["gdl_inflow_percent"] = 3.5
+            (case / "analysis" / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            (case / "analysis" / "profile.json").write_text(json.dumps([point, point]), encoding="utf-8")
+            (case / "analysis" / "profile.csv").write_text("x\n", encoding="utf-8")
+            record = {"id": run_id, "mesh_only": False, "status": "complete", "stage": "postprocess",
+                      "created_at": "2026-11-28T00:00:00+00:00",
+                      "setup": {"mode": mode, "fluid": "water", "rho": 998, "mu": 0.001, "inlet_speed_m_s": 0.5,
+                                "mesh_mm": 0.2, "inlet": inlet, "project_name": "U턴 " + run_id[0],
+                                "cad_revision": "abc123"}}
+            if mode == "transient":
+                record["setup"]["gdl"] = {"thickness_mm": 0.2, "permeability_in_plane_m2": 1e-11,
+                                          "permeability_through_m2": 5e-12, "layers": 8}
+            (case.parent / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        with local_server(self.runs_dir, solver_available=True, capture=FakeSolver().capture) as url:
+            status, data = get_json(url, "/api/flow/compare?ids=bbbbbbbbbbbb,aaaaaaaaaaaa,ffffffffffff")
+            self.assertEqual(status, 200, data)
+            for bad in ("", "?ids=", "?ids=aaaaaaaaaaaa,aaaaaaaaaaaa", "?ids=../etc", "?ids=" + ",".join(["a" * 12] * 21)):
+                self.assertEqual(get_json(url, "/api/flow/compare" + bad)[0], 400, bad)
+        transient, steady, missing = data["rows"]
+        # 1e-6 m³/s through the inlet is 60 mL/min, i.e. 1/0.6 m/s on 0.6 mm².
+        self.assertAlmostEqual(steady["flow_ml_min"], 60)
+        self.assertAlmostEqual(steady["mean_speed_m_s"], 1 / 0.6)
+        self.assertAlmostEqual(steady["re"], 998 * (1 / 0.6) * (4 * 0.6 / 3.4) / 1000 / 0.001)
+        self.assertEqual((steady["pressure_drop_pa"], steady["cells"], steady["mesh_method"]), (24.1, 2, "hex-dominant"))
+        self.assertIsNone(steady["result_time_s"])
+        self.assertEqual([round(side, 9) for side in steady["inlet_sides_mm"]], [1.2, 0.5])
+        self.assertIsNone(steady["gdl_thickness_mm"])
+        # No recorded solver settings: an older run, flagged in the comparison notes.
+        self.assertFalse(steady["current_solver"])
+        self.assertEqual((transient["gdl_thickness_mm"], transient["gdl_permeability_through_m2"],
+                          transient["gdl_inflow_percent"]), (0.2, 5e-12, 3.5))
+        # The transient run is compared at the flow it ended with, not its initial speed.
+        self.assertAlmostEqual(transient["flow_ml_min"], 120)
+        self.assertEqual((transient["result_time_s"], transient["project_name"]), (0.02, "U턴 b"))
+        self.assertIn("error", missing)
+
+    def test_solver_speed_is_learned_from_finished_runs(self):
+        log = self.runs_dir / "log.foamRun"
+        # Two solver processes: ClockTime restarts at zero in the second.
+        log.write_text("".join(f"ExecutionTime = {i} s  ClockTime = {i} s\n" for i in (1, 2, 3))
+                       + "ExecutionTime = 1 s  ClockTime = 2 s\n", encoding="utf-8")
+        self.assertEqual(app.solver_log_stats(log), (4, 5.0))
+        # 1 ms + 4 µs per cell, measured on 10,000 and 100,000 cells.
+        fit = app.fit_solver_speed([(10_000, 0.041, 50), (100_000, 0.401, 400)])
+        self.assertAlmostEqual(fit["per_cell_s"], 4e-6)
+        self.assertAlmostEqual(fit["intercept_s"], 0.001)
+        self.assertEqual(app.fit_solver_speed([(5_000, 0.05, 10)])["per_cell_s"], 1e-5)
+
+        for run_id, cells, steps, clock, mode in (("aaaaaaaaaaaa", 15_000, 1_000, 65, "transient"),
+                                                   ("bbbbbbbbbbbb", 120_000, 300, 150, "transient"),
+                                                   ("cccccccccccc", 120_000, 90, 20, "steady")):
+            case = self.runs_dir / "flow" / run_id / "case"
+            case.mkdir(parents=True)
+            (case / "mesh.json").write_text(json.dumps({"cells": cells}), encoding="utf-8")
+            (case / "log.foamRun").write_text(
+                "".join(f"ExecutionTime = 1 s  ClockTime = {round(clock * (i + 1) / steps)} s\n" for i in range(steps)),
+                encoding="utf-8")
+            record = {"id": run_id, "setup": {"mode": mode, "compute_backend": "gpu-pressure"}, "mesh_only": False,
+                      "status": "complete", "stage": "postprocess", "created_at": "2026-11-28T00:00:00+00:00",
+                      "solver_settings": {"profile": cfd_case.SOLVER_PROFILE}}
+            (case.parent / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        # A run with the previous solver settings is not learned from.
+        older = self.runs_dir / "flow" / "aaaaaaaaaaaa" / "run.json"
+        old_case = older.parent.with_name("dddddddddddd")
+        old_case.mkdir()
+        (old_case / "case").mkdir()
+        for name in ("mesh.json", "log.foamRun"):
+            (old_case / "case" / name).write_bytes((older.parent / "case" / name).read_bytes())
+        record = json.loads(older.read_text(encoding="utf-8"))
+        del record["solver_settings"]
+        (old_case / "run.json").write_text(json.dumps({**record, "id": "dddddddddddd"}), encoding="utf-8")
+        with local_server(self.runs_dir, solver_available=True, capture=FakeSolver().capture) as url:
+            status, environment = get_json(url, "/api/flow/environment")
+        self.assertEqual(status, 200)
+        speed = environment["solver_speed"]
+        transient = speed["backends"]["gpu-pressure"]["transient"]
+        self.assertEqual((transient["runs"], transient["max_cells"]), (2, 120_000))
+        self.assertAlmostEqual(transient["per_cell_s"], (0.5 - 0.065) / 105_000)
+        self.assertAlmostEqual(speed["backends"]["gpu-pressure"]["steady"]["per_cell_s"], 20 / 90 / 120_000)
+        self.assertEqual(speed["steady_iterations"], 90)
+        self.assertNotIn("cpu", speed["backends"])
 
     def test_check_mesh_failure_stops_before_foam_run(self):
         solver = FakeSolver(mesh_ok=False)
@@ -350,6 +581,25 @@ class SavedMeshFlowTest(unittest.TestCase):
         with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
             self.assertEqual(self.start(url, mode="steady", refine=True, mesh_method="unknown")[0], 400)
         self.assertEqual(solver.steps, [])
+
+    def test_refinement_group_gives_the_grid_convergence_of_pressure_drop(self):
+        def row(run_id, group, cells, pressure, created, converged=True):
+            return {"id": run_id, "group": group, "cells": cells, "pressure": pressure,
+                    "created_at": created, "converged": converged}
+        older = [row("a1", "old", 27000, 100.0, "2026-11-01"), row("a2", "old", 8000, 104.0, "2026-11-01"),
+                 row("a3", "old", 1000, 120.0, "2026-11-01")]
+        newer = [row("b1", "new", 27000, 50.0, "2026-11-02"), row("b2", "new", 8000, 51.0, "2026-11-02"),
+                 row("b3", "new", 1000, 55.0, "2026-11-02", converged=False)]
+        lone = [row("c1", None, 5000, 70.0, "2026-11-03")]
+        rows = older + newer + lone
+        own = app.FlowRuns.refinement_convergence(rows, {"setup": {"refinement_group": "old"}})
+        self.assertEqual((own["group"], own["own_group"], own["ids"]), ("old", True, ["a1", "a2", "a3"]))
+        self.assertTrue(own["all_converged"])
+        self.assertEqual(own["status"], "monotonic")
+        latest = app.FlowRuns.refinement_convergence(rows, {"setup": {}})
+        self.assertEqual((latest["group"], latest["own_group"], latest["all_converged"]), ("new", False, False))
+        # A group with a failed level is not used.
+        self.assertIsNone(app.FlowRuns.refinement_convergence(older[:2] + lone, {"setup": {}}))
 
     def test_tetrahedral_cells_stop_the_solver_even_with_hex_metadata(self):
         solver = FakeSolver(tetrahedra=1)

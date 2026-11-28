@@ -419,11 +419,31 @@ function uploadMesh(gl, mesh) {
   };
 }
 
-function gridSpacing(scale) {
-  const target = scale / 9;
+// Smallest 1-2-5 step (…, 0.5, 1, 2, 5, 10, …) at or above `target`.
+export function niceStep(target) {
   const magnitude = 10 ** Math.floor(Math.log10(target));
   const candidates = [1, 2, 5, 10];
-  return magnitude * candidates.find((factor) => target <= factor * magnitude);
+  return magnitude * candidates.find((factor) => target <= factor * magnitude * (1 + 1e-9));
+}
+
+function gridSpacing(scale) {
+  return niceStep(scale / 9);
+}
+
+// Drawing and dragging land on round values: the step is about
+// SNAP_INCREMENT_PX on screen, so zooming in gives finer increments.
+const SNAP_INCREMENT_PX = 8;
+const MAJOR_EVERY = 5;
+export function snapIncrement(pixelsPerMm) {
+  return pixelsPerMm > 0 ? niceStep(SNAP_INCREMENT_PX / pixelsPerMm) : 0;
+}
+
+export function roundToIncrement(value, increment) {
+  if (!(increment > 0)) return value;
+  // Rounding through the step's own decimals avoids 0.30000000000000004.
+  const decimals = Math.max(0, -Math.floor(Math.log10(increment)) + 1);
+  const rounded = Number((Math.round(value / increment) * increment).toFixed(decimals));
+  return rounded === 0 ? 0 : rounded;
 }
 
 function circularOutline(x, y, z, radius) {
@@ -446,7 +466,7 @@ function wireCoordinates(mesh, bodyId) {
 
 export function createViewport(canvas, {
   onPick, onSketch, onChange, onDepthChange, onDepthCommit, onDepthCancel, onSnapChange,
-  onSketchCreate, onSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onFillet, onDirectPreview, onDirectCommit, onDimensionPick,
+  onSketchCreate, onSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany, onFillet, onDirectPreview, onDirectCommit, onDimensionPick,
   onSketchToolPick, previewSketchEdit, inspectMesh = false,
 } = {}) {
   const gl = canvas.getContext('webgl', {alpha: true, antialias: true});
@@ -480,6 +500,8 @@ export function createViewport(canvas, {
   let focus = 'part';
   let selection = null;
   let faceHighlights = [];
+  // 'layer:faceId' keys not drawn or picked (CAD "숨기기"); cleared with setHiddenFaces([]).
+  let hiddenFaces = new Set();
   let bodySelection = null;
   let previewCount = 0;
   let hovered = null;
@@ -489,6 +511,7 @@ export function createViewport(canvas, {
   let depthDrag = null;
   let snapEnabled = true;
   let snapTarget = null;
+  let gridInfo = null;
   let frame = null;
   let workspace = {sketches: [], activeId: null, activeRegion: null, tool: 'select', pullMode: 'auto', selectedEntity: null};
   let alignedPlane = null;
@@ -537,6 +560,9 @@ export function createViewport(canvas, {
   const worldOrigin = overlay('world-origin');
   const snapMarker = overlay('snap-marker');
   const cursorValues = overlay('sketch-cursor-values');
+  const gridScale = overlay('grid-scale');
+  const gridRulers = overlay('grid-rulers');
+  const selectBox = overlay('select-box');
   const precisionForm = document.createElement('form');
   precisionForm.className = 'sketch-precision';
   precisionForm.id = 'sketch-precision';
@@ -648,6 +674,14 @@ export function createViewport(canvas, {
     return gridSpacing(Math.max(view.span[0], view.span[1]));
   }
 
+  function pixelsPerMm(view) {
+    return view.width / (2 * view.span[0]);
+  }
+
+  function drawIncrement(view) {
+    return snapIncrement(pixelsPerMm(view));
+  }
+
   function drawGrid(view) {
     const step = gridStep(view);
     const reach = Math.max(...view.span.slice(0, 2)) * 1.65;
@@ -661,12 +695,13 @@ export function createViewport(canvas, {
     const major = [], minor = [];
     for (let i = xmin; i <= xmax; i++) {
       if (i === 0) continue;
-      (i % 5 === 0 ? major : minor).push(...worldPoint(plane, [i * step, ymin * step]), ...worldPoint(plane, [i * step, ymax * step]));
+      (i % MAJOR_EVERY === 0 ? major : minor).push(...worldPoint(plane, [i * step, ymin * step]), ...worldPoint(plane, [i * step, ymax * step]));
     }
     for (let i = ymin; i <= ymax; i++) {
       if (i === 0) continue;
-      (i % 5 === 0 ? major : minor).push(...worldPoint(plane, [xmin * step, i * step]), ...worldPoint(plane, [xmax * step, i * step]));
+      (i % MAJOR_EVERY === 0 ? major : minor).push(...worldPoint(plane, [xmin * step, i * step]), ...worldPoint(plane, [xmax * step, i * step]));
     }
+    gridInfo = {plane, step, range: [xmin, xmax, ymin, ymax]};
     lines(minor, [0.16, 0.23, 0.33, 0.66], 0.0002);
     lines(major, [0.25, 0.34, 0.47, 0.73], 0.0002);
     if (ymin <= 0 && ymax >= 0) lines([...worldPoint(plane, [xmin * step, 0]), ...worldPoint(plane, [xmax * step, 0])], [0.69, 0.32, 0.37, 0.67], 0.0002);
@@ -680,13 +715,22 @@ export function createViewport(canvas, {
       for (const face of shape.mesh.faces) {
         paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, face.color);
       }
+      const picked = shape.ranges.get(selection);
+      if (picked) paint(shape.faces, ...picked, gl.TRIANGLES, [1, 0.74, 0.39, 0.9], -0.00012);
       paint(shape.edges, 0, shape.edgeCount, gl.LINES, [0.05, 0.12, 0.19, 0.92], -0.00028);
       return;
     }
     const domain = layer === 'domain';
     const baseColor = domain ? [0.19, 0.75, 0.65, 1] : [0.40, 0.63, 0.88, ghost ? 0.18 : 1];
     gl.depthMask(!ghost);
-    paint(shape.faces, 0, shape.faceCount, gl.TRIANGLES, baseColor);
+    if (hiddenFaces.size) {
+      // Hidden faces (H in CAD) are simply not drawn; their edges stay as outlines.
+      for (const face of shape.mesh.faces) {
+        if (!hiddenFaces.has(layer + ':' + face.id)) paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, baseColor);
+      }
+    } else {
+      paint(shape.faces, 0, shape.faceCount, gl.TRIANGLES, baseColor);
+    }
     if (layer === 'part' && bodySelection) {
       for (const face of shape.mesh.faces) {
         if (face.body_id === bodySelection) {
@@ -816,6 +860,8 @@ export function createViewport(canvas, {
     for (const entry of current ? [current] : workspace.sketches) {
       const active = entry === current;
       const selected = workspace.selectedEntity?.sketchId === entry.id ? workspace.selectedEntity.entityId : null;
+      const selectedIds = new Set((workspace.selectedEntities ?? [])
+        .filter((item) => item.sketchId === entry.id).map((item) => item.entityId));
       const hidden = new Set(entry.hiddenEntityIds ?? []);
       const hotRegion = gestureHover?.kind === 'work-pull' && gestureHover.entry === entry ? gestureHover.region : null;
       const moving = drag?.kind === 'work-move' && drag.entry === entry ? drag : null;
@@ -859,7 +905,7 @@ export function createViewport(canvas, {
           workspace.toolTarget?.entityId === entity.id && !workspace.toolTarget.curve;
         const tint = inChannel ? [0.55, 0.91, 0.75, 1] : entity.construction ? [0.64, 0.73, 0.84, 0.8] : color;
         drawEntity(inMove ? movingPlane : entry.plane, entity,
-          hot || selected === entity.id || inSelected || inMove ? [1, 0.77, 0.40, 1] : tint);
+          hot || selected === entity.id || selectedIds.has(entity.id) || inSelected || inMove ? [1, 0.77, 0.40, 1] : tint);
       }
       if (active && !drag && (isSketchSelectionTool(workspace.tool) || CURVE_TOOLS.has(workspace.tool))) {
         for (const [x, y] of entry.openPoints ?? []) {
@@ -954,18 +1000,23 @@ export function createViewport(canvas, {
   }
 
   function showDraftValues(event, gesture) {
+    const snapLabels = {horizontal: '수평', vertical: '수직', intersection: '교차점', endpoint: '끝점',
+      midpoint: '중점', center: '중심', origin: '원점', grid: '격자', curve: '곡선'};
+    const snap = snapLabels[snapTarget?.kind];
+    // Where the pointer is on the sketch plane, before and while drawing.
+    const at = gesture.point
+      ? (snap ? snap + ' · ' : '') + 'X ' + formatDisplayNumber(gesture.point[0]) + ' · Y ' + formatDisplayNumber(gesture.point[1]) + ' mm'
+      : '';
     if (gesture.entity && drawable(gesture.entity)) {
-      const snapLabels = {horizontal: '수평', vertical: '수직', intersection: '교차점', endpoint: '끝점',
-        midpoint: '중점', center: '중심', origin: '원점', grid: '격자', curve: '곡선'};
-      const snap = snapLabels[snapTarget?.kind];
-      showCursorValues(event, (snap ? snap + ' · ' : '') + sketchDimensions(gesture.entity));
+      const dimensions = gesture.entity.kind === 'point' ? '' : sketchDimensions(gesture.entity);
+      showCursorValues(event, [at, dimensions, '숫자·Space: 치수 입력'].filter(Boolean).join('\n'));
     } else if (gesture.kind === 'work-arc') {
       const hint = workspace.tool === 'tangent-arc' ?
         (tangentStart ? '호의 끝점 선택' : '접선이 이어질 선·호 끝점 선택')
         : ['호의 시작점 선택', '호가 지나갈 점 선택', '호의 끝점 선택'][arcAnchors.length];
-      showCursorValues(event, hint);
+      showCursorValues(event, [at, hint].filter(Boolean).join('\n'));
     } else {
-      showCursorValues(event, sketchDimensions(gesture.entity));
+      showCursorValues(event, at || sketchDimensions(gesture.entity));
     }
   }
 
@@ -997,6 +1048,8 @@ export function createViewport(canvas, {
   }
 
   function closePrecision(restoreFocus = false) {
+    // Leaving a typed 3D value without applying it drops the gesture's preview.
+    if (precision?.mode === 'gesture' && !precision.committed) clearDirectPreview(precision.gesture);
     precision = null;
     precisionForm.hidden = true;
     precisionForm.replaceChildren();
@@ -1008,22 +1061,18 @@ export function createViewport(canvas, {
     if (!precision) return;
     const {gesture, fields} = precision;
     const valid = fields.every((field) => field.validity.valid && Number.isFinite(field.valueAsNumber));
+    if (precision.mode === 'gesture') {
+      if (valid) previewOperation(applyGestureValues(gesture, fields.map((field) => field.valueAsNumber)), gesture);
+      precision.valid = valid;
+      schedule();
+      return;
+    }
     precision.entity = valid ? preciseEntity(gesture, fields.map((field) => field.valueAsNumber)) : null;
     schedule();
   }
 
-  function precisionDraft() {
-    const entry = activeSketch();
-    if (!entry || CURVE_TOOLS.has(workspace.tool) || isSketchSelectionTool(workspace.tool) || !lastDraftPointer) return null;
-    const draft = drag?.kind === 'work-create' || drag?.kind === 'work-arc' ? drag
-      : draftGesture(lastDraftPointer, entry);
-    if (!draft?.entity || draft.kind === 'work-create' && !drag && !draft.anchored && draft.entity.kind !== 'point') return null;
-    return draft;
-  }
-
-  function openPrecision(event, draft = precisionDraft()) {
-    if (!draft || precision) return false;
-    const fields = precisionDimensions(draft.entity).map(({label, value, min, max}) => {
+  function fillPrecisionForm(specs) {
+    const fields = specs.map(({label, value, min, max}) => {
       const group = document.createElement('label');
       group.textContent = label;
       const field = document.createElement('input');
@@ -1037,7 +1086,7 @@ export function createViewport(canvas, {
       precisionForm.append(group);
       return field;
     });
-    if (!fields.length) return false;
+    if (!fields.length) return fields;
     const actions = document.createElement('div');
     actions.className = 'sketch-precision-actions';
     const submit = document.createElement('button'), cancel = document.createElement('button');
@@ -1048,6 +1097,52 @@ export function createViewport(canvas, {
     cancel.addEventListener('click', () => closePrecision(true));
     actions.append(submit, cancel);
     precisionForm.append(actions);
+    return fields;
+  }
+
+  function showPrecision(event, state) {
+    precision = state;
+    precisionForm.hidden = false;
+    positionNearPointer(precisionForm, lastDraftPointer ?? event);
+    const [first] = state.fields;
+    if (/^[0-9]$/.test(event.key)) first.value = event.key;
+    first.focus({preventScroll: true});
+    if (event.key === ' ') first.select();
+    updatePrecision();
+  }
+
+  // Space or a digit during a 3D drag: type the drag's value instead.
+  function openGestureValue(event) {
+    if (!drag || !VALUE_GESTURES.has(drag.kind) || precision) return false;
+    if (drag.kind === 'work-move' && !drag.offset) return false;
+    const gesture = drag;
+    const fields = fillPrecisionForm(gestureValueFields(gesture));
+    if (!fields.length) return false;
+    drag = null;
+    if (canvas.hasPointerCapture(gesture.id)) canvas.releasePointerCapture(gesture.id);
+    canvas.style.cursor = '';
+    setSnapTarget(null);
+    showCursorValues(null);
+    lastDraftPointer = event.clientX === undefined ? {clientX: gesture.x, clientY: gesture.y} : event;
+    showPrecision(event, {mode: 'gesture', gesture, fields, valid: true});
+    precisionForm.setAttribute('aria-label', '드래그 작업 값 입력');
+    return true;
+  }
+
+  function precisionDraft() {
+    const entry = activeSketch();
+    if (!entry || CURVE_TOOLS.has(workspace.tool) || isSketchSelectionTool(workspace.tool) || !lastDraftPointer) return null;
+    const draft = drag?.kind === 'work-create' || drag?.kind === 'work-arc' ? drag
+      : draftGesture(lastDraftPointer, entry);
+    if (!draft?.entity || draft.kind === 'work-create' && !drag && !draft.anchored && draft.entity.kind !== 'point') return null;
+    return draft;
+  }
+
+  function openPrecision(event, draft = precisionDraft()) {
+    if (!draft || precision) return false;
+    const fields = fillPrecisionForm(precisionDimensions(draft.entity));
+    if (!fields.length) return false;
+    precisionForm.setAttribute('aria-label', '그리는 중 치수 입력');
     const captured = drag?.id;
     if (captured !== undefined) {
       if (draft.kind === 'work-create' && draft.entity.kind !== 'point') {
@@ -1060,13 +1155,7 @@ export function createViewport(canvas, {
     draftHover = null;
     setSnapTarget(null);
     showCursorValues(null);
-    precision = {gesture: draft, fields, entity: draft.entity};
-    precisionForm.hidden = false;
-    positionNearPointer(precisionForm, lastDraftPointer);
-    if (/^[0-9]$/.test(event.key)) fields[0].value = event.key;
-    fields[0].focus({preventScroll: true});
-    if (event.key === ' ') fields[0].select();
-    updatePrecision();
+    showPrecision(event, {gesture: draft, fields, entity: draft.entity});
     return true;
   }
 
@@ -1105,6 +1194,15 @@ export function createViewport(canvas, {
   precisionForm.addEventListener('submit', (event) => {
     event.preventDefault();
     updatePrecision();
+    if (precision?.mode === 'gesture') {
+      if (!precision.valid) return;
+      const gesture = precision.gesture;
+      precision.committed = true;
+      clearDirectPreview(gesture);
+      closePrecision(true);
+      commitGestureValues(gesture);
+      return;
+    }
     const entity = precision?.entity;
     if (!drawable(entity)) return;
     closePrecision(true);
@@ -1178,7 +1276,53 @@ export function createViewport(canvas, {
       -sign * view.up[2] * view.height / (2 * view.span[1])];
   }
 
+  // Distances from the origin on the bold grid lines, plus the grid and snap
+  // steps, so sizes are readable before anything is drawn.
+  function drawRulers(view) {
+    if (!gridRulers || !gridInfo) return;
+    const {plane, step, range: [xmin, xmax, ymin, ymax]} = gridInfo;
+    const major = step * MAJOR_EVERY;
+    const labels = [];
+    const axisLabels = (axis, low, high, every) => {
+      const placed = [];
+      let previous = null;
+      for (let i = Math.ceil(low / every); i <= Math.floor(high / every); i++) {
+        if (i === 0) continue;
+        const value = roundToIncrement(i * every * step, step);
+        const screen = project(view, worldPoint(plane, axis === 'x' ? [value, 0] : [0, value]));
+        if (!visible(view, screen, 16)) continue;
+        // Skip labels that would touch the previous one on an oblique view.
+        if (previous && Math.hypot(screen[0] - previous[0], screen[1] - previous[1]) < 34) continue;
+        previous = screen;
+        placed.push({axis, screen, text: formatDisplayNumber(value)});
+      }
+      return placed;
+    };
+    for (const [axis, low, high] of [['x', xmin, xmax], ['y', ymin, ymax]]) {
+      const bold = axisLabels(axis, low, high, MAJOR_EVERY);
+      // Few bold lines in view (a small part): number every grid line instead.
+      labels.push(...(bold.length < 3 ? axisLabels(axis, low, high, 1) : bold));
+    }
+    while (gridRulers.children.length < labels.length) gridRulers.append(document.createElement('span'));
+    [...gridRulers.children].forEach((element, index) => {
+      const label = labels[index];
+      element.hidden = !label;
+      if (!label) return;
+      if (element.textContent !== label.text) element.textContent = label.text;
+      element.dataset.axis = label.axis;
+      element.style.left = `${label.screen[0]}px`;
+      element.style.top = `${label.screen[1]}px`;
+    });
+    if (gridScale) {
+      const text = '격자 ' + formatDisplayNumber(step) + ' mm · 굵은 선 ' + formatDisplayNumber(major) + ' mm · '
+        + (snapEnabled ? '스냅 ' + formatDisplayNumber(drawIncrement(view)) + ' mm' : '스냅 꺼짐');
+      if (gridScale.textContent !== text) gridScale.textContent = text;
+      gridScale.hidden = false;
+    }
+  }
+
   function drawOverlays(view) {
+    if (!inspectMesh) drawRulers(view);
     const origin = project(view, [0, 0, 0]);
     if (worldOrigin) worldOrigin.dataset.side = view.width - origin[0] < 92 ? 'left' : 'right';
     positionOverlay(worldOrigin, visible(view, origin, 8) ? origin : null);
@@ -1220,14 +1364,15 @@ export function createViewport(canvas, {
       setSnapTarget({point: origin, kind: 'origin'});
       return origin;
     }
+    const rounded = point.map((value) => roundToIncrement(value, drawIncrement(view)));
+    setSnapTarget(onGridLine(view, rounded) && near(rounded) ? {point: rounded, kind: 'grid'} : null);
+    return rounded;
+  }
+
+  // A point on a grid intersection (both coordinates multiples of the grid step).
+  function onGridLine(view, point) {
     const step = gridStep(view);
-    const intersection = point.map((value) => Math.round(value / step) * step);
-    if (near(intersection)) {
-      setSnapTarget({point: intersection, kind: 'grid'});
-      return intersection;
-    }
-    setSnapTarget(null);
-    return point;
+    return point.every((value) => Math.abs(value / step - Math.round(value / step)) < 1e-6);
   }
 
   function updateDepth(event) {
@@ -1441,8 +1586,11 @@ export function createViewport(canvas, {
     }
     consider([0, 0], 'origin');
     if (!target && anchor) {
-      consider([local[0], anchor[1]], 'horizontal');
-      consider([anchor[0], local[1]], 'vertical');
+      // Lengths along the locked direction stay round too.
+      const increment = drawIncrement(view);
+      const along = (value, from) => from + roundToIncrement(value - from, increment);
+      consider([along(local[0], anchor[0]), anchor[1]], 'horizontal');
+      consider([anchor[0], along(local[1], anchor[1])], 'vertical');
     }
     if (!target) {
       for (const entity of entities) {
@@ -1451,11 +1599,14 @@ export function createViewport(canvas, {
       }
     }
     if (!target) {
-      const step = gridStep(view);
-      consider(local.map((value) => Math.round(value / step) * step), 'grid');
+      // No geometry nearby: land on round coordinates, marked when on a grid intersection.
+      const rounded = local.map((value) => roundToIncrement(value, drawIncrement(view)));
+      if (onGridLine(view, rounded)) consider(rounded, 'grid');
+      setSnapTarget(target);
+      return target?.point ?? rounded;
     }
     setSnapTarget(target);
-    return target?.point ?? local;
+    return target.point;
   }
 
   function triangleHit(points, view, worldX, worldY) {
@@ -1487,6 +1638,7 @@ export function createViewport(canvas, {
     let nearestDepth = -Infinity;
     let nearestFace = null;
     for (const face of shape.mesh.faces) {
+      if (hiddenFaces.has(layer + ':' + face.id)) continue;
       const depth = triangleHit(face.positions, view, worldX, worldY);
       if (depth > nearestDepth) {
         nearestDepth = depth;
@@ -1826,13 +1978,73 @@ export function createViewport(canvas, {
     return snapped;
   }
 
-  function previewOperation(operation) {
-    if (!operation && !drag.operation) return;
-    if (operation && drag.operation && operation.type === drag.operation.type &&
-        operation.radius === drag.operation.radius && operation.distance === drag.operation.distance) return;
-    drag.operation = operation;
+  function previewOperation(operation, gesture = drag) {
+    if (!operation && !gesture.operation) return;
+    if (operation && gesture.operation && operation.type === gesture.operation.type &&
+        operation.radius === gesture.operation.radius && operation.distance === gesture.operation.distance) return;
+    gesture.operation = operation;
     if (!operation) setPreview(null);
     onDirectPreview?.(operation);
+  }
+
+  // Space or a digit during a 3D drag types the value instead (gestureValueFields).
+  const VALUE_GESTURES = new Set(['work-pull', 'work-face', 'work-fillet', 'work-move']);
+
+  function gestureValueFields(gesture) {
+    if (gesture.kind === 'work-pull') {
+      const label = gesture.mode === 'cut' ? '절삭' : gesture.mode === 'join' ? '결합' : '돌출';
+      return [{label: label + ' 거리 (mm) · 음수는 반대 방향', value: gesture.value ?? 0}];
+    }
+    if (gesture.kind === 'work-face') {
+      const surface = gesture.face.surface;
+      if (surface?.kind === 'cylinder') {
+        const radius = surface.radius + (gesture.value ?? 0) * (surface.sense ?? 1);
+        return [{label: '반지름 R (mm)', value: roundMm(radius), min: 0.001}];
+      }
+      return [{label: '면 이동 거리 (mm) · 바깥쪽 +', value: gesture.value ?? 0}];
+    }
+    if (gesture.kind === 'work-fillet') {
+      return [{label: '필렛 반지름 R (mm)', value: gesture.value ?? gesture.edge.radius ?? 0, min: 0}];
+    }
+    const [dx, dy] = gesture.offset ?? [0, 0];
+    return [{label: '이동 ΔX (mm)', value: roundMm(dx)}, {label: '이동 ΔY (mm)', value: roundMm(dy)}];
+  }
+
+  // Apply typed values to a 3D gesture; returns the operation to preview, if any.
+  function applyGestureValues(gesture, values) {
+    if (gesture.kind === 'work-move') {
+      gesture.offset = values.slice(0, 2);
+      return null;
+    }
+    const [value] = values;
+    if (gesture.kind === 'work-pull') {
+      gesture.value = value;
+      return value ? {type: 'pull', sketch: gesture.entry.id, region: gesture.region.id, distance: value,
+        body: gesture.body, mode: gesture.mode} : null;
+    }
+    if (gesture.kind === 'work-face') {
+      const {face} = gesture;
+      const surface = face.surface;
+      gesture.value = surface?.kind === 'cylinder' ? roundMm((value - surface.radius) * (surface.sense ?? 1)) : value;
+      return gesture.value ? {type: 'face_edit', body: face.body_id, face: face.ref, distance: gesture.value} : null;
+    }
+    gesture.value = value;
+    const index = Number.isInteger(gesture.edge.fillet_index) ? gesture.edge.fillet_index : undefined;
+    return value !== (gesture.edge.radius ?? 0) && (value > 0 || index !== undefined)
+      ? {type: 'fillet', body: gesture.edge.body_id, edge: gesture.edge.ref, radius: value, index} : null;
+  }
+
+  function commitGestureValues(gesture) {
+    const {kind, entry, region, value} = gesture;
+    if (kind === 'work-move') {
+      onSketchSelect?.({kind: 'region', sketch: entry.id, region: region.id});
+      if (gesture.offset.some(Boolean)) onSketchMove?.(entry.id, region.id, ...gesture.offset);
+    } else if (kind === 'work-pull') {
+      if (value) onSketchPull?.(entry.id, region.id, value, gesture.body, gesture.mode);
+    } else if (gesture.operation) {
+      if (onDirectCommit) onDirectCommit(gesture.operation);
+      else if (kind === 'work-fillet' && value > 0) onFillet?.(gesture.edge.ref, value);
+    }
   }
 
   function clearDirectPreview(gesture) {
@@ -1915,7 +2127,7 @@ export function createViewport(canvas, {
       drag.offset = snapped.map((value, axis) => value - drag.anchor[axis]);
       if (drag.translate) drag.entity = translatedSketch(drag.hit.entity, drag.offset);
         const [dx, dy] = drag.offset.map((value) => `${value > 0 ? '+' : ''}${formatDisplayNumber(value)}`);
-      showCursorValues(event, `이동 ΔX ${dx} · ΔY ${dy} mm`);
+      showCursorValues(event, `이동 ΔX ${dx} · ΔY ${dy} mm\nSpace: 수치 입력`);
     } else if (drag.kind === 'work-edit' && drag.start) {
       const point = localPoint(event, drag.entry, drag.hit.entity.id, !drag.channel);
       if (!point) return;
@@ -1926,23 +2138,26 @@ export function createViewport(canvas, {
       const direction = dragDirection(drag, sketchNormal(drag.entry.plane), drag.anchor, motion);
       const distance = clamp(movementAlong(direction, motion), -1_000_000, 1_000_000);
       const snapped = snapPullDistance(drag, distance, direction);
-      drag.value = snapped ?? roundMm(distance);
+      drag.value = snapped ?? (snapEnabled && !bypassSketchSnap(event)
+        ? roundToIncrement(distance, snapIncrement(Math.hypot(...direction))) : roundMm(distance));
       previewOperation(Math.hypot(...motion) >= DEPTH_DRAG_THRESHOLD && drag.value ?
         {type: 'pull', sketch: drag.entry.id, region: drag.region.id, distance: drag.value, body: drag.body, mode: drag.mode} : null);
       const label = drag.mode === 'cut' || (drag.mode === 'auto' && drag.value < 0 && shapes.part) ? '절삭 '
         : drag.mode === 'join' ? '결합 ' : '돌출 ';
-        showCursorValues(event, (snapped === null ? '' : '면 스냅 · ') + label + formatDisplayNumber(Math.abs(drag.value)) + ' mm');
+        showCursorValues(event, (snapped === null ? '' : '면 스냅 · ') + label + formatDisplayNumber(Math.abs(drag.value)) + ' mm\nSpace: 수치 입력');
     } else if (drag.kind === 'work-face') {
       const {face, normalDirection, anchor} = drag;
       const direction = dragDirection(drag, normalDirection, anchor, motion);
-      let distance = roundMm(clamp(movementAlong(direction, motion), -1_000_000, 1_000_000));
+      const raw = clamp(movementAlong(direction, motion), -1_000_000, 1_000_000);
+      let distance = snapEnabled && !bypassSketchSnap(event)
+        ? roundToIncrement(raw, snapIncrement(Math.hypot(...direction))) : roundMm(raw);
       if (face.surface?.kind === 'cylinder') {
         const {radius: previous, sense = 1} = face.surface;
         const next = roundMm(clamp(previous + distance * sense, 0.001, 1_000_000));
         distance = roundMm((next - previous) * sense);
-          showCursorValues(event, '반지름 R ' + formatDisplayNumber(next) + ' mm');
+          showCursorValues(event, '반지름 R ' + formatDisplayNumber(next) + ' mm\nSpace: 수치 입력');
       } else {
-          showCursorValues(event, '면 이동 ' + (distance > 0 ? '+' : '') + formatDisplayNumber(distance) + ' mm');
+          showCursorValues(event, '면 이동 ' + (distance > 0 ? '+' : '') + formatDisplayNumber(distance) + ' mm\nSpace: 수치 입력');
       }
       drag.value = distance;
       previewOperation(Math.hypot(...motion) >= DEPTH_DRAG_THRESHOLD && distance ?
@@ -1956,7 +2171,7 @@ export function createViewport(canvas, {
       previewOperation(Math.hypot(...motion) >= DEPTH_DRAG_THRESHOLD && drag.value !== start &&
         (drag.value > 0 || index !== undefined) ?
         {type: 'fillet', body: edge.body_id, edge: edge.ref, radius: drag.value, index} : null);
-        showCursorValues(event, '필렛 R ' + formatDisplayNumber(drag.value) + ' mm');
+        showCursorValues(event, '필렛 R ' + formatDisplayNumber(drag.value) + ' mm\nSpace: 수치 입력');
     }
     schedule();
   }
@@ -2004,14 +2219,78 @@ export function createViewport(canvas, {
       const selection = {sketchId: entry.id, entityId: hit.entity.id};
       const overlapRegion = internalOverlap(entry, hit);
       if (overlapRegion) selection.overlapRegion = overlapRegion;
-      onSketchSelect?.(selection);
+      onSketchSelect?.(selection, {toggle: addsToSelection(event) && !overlapRegion});
     } else {
-      onSketchSelect?.(null);
+      if (!addsToSelection(event)) onSketchSelect?.(null);
       onPick?.(pick(event));
     }
   }
 
+  function addsToSelection(event) {
+    return event.ctrlKey || event.metaKey || event.shiftKey;
+  }
+
+  // Curves joined end to end with `start`: a polyline, a channel centreline or a closed loop.
+  function connectedChain(entry, start) {
+    const tolerance = 1e-6 * Math.max(1, radius);
+    const openCurve = (entity) => entity.kind === 'line' || OPEN_ARCS.has(entity.kind);
+    const hidden = new Set(entry.hiddenEntityIds ?? []);
+    const curves = (entry.entities ?? []).filter((entity) => openCurve(entity) && !hidden.has(entity.id));
+    if (!openCurve(start)) return [start.id];
+    const ends = new Map(curves.map((entity) => [entity.id, curveEnds(entity)]));
+    const touches = (a, b) => ends.get(a.id).some((p) => ends.get(b.id).some((q) => Math.hypot(p[0] - q[0], p[1] - q[1]) <= tolerance));
+    const chain = new Set([start.id]);
+    const queue = [start];
+    while (queue.length) {
+      const current = queue.pop();
+      for (const other of curves) {
+        if (chain.has(other.id) || other.construction !== current.construction || !touches(current, other)) continue;
+        chain.add(other.id);
+        queue.push(other);
+      }
+    }
+    return [...chain];
+  }
+
+  // Box selection on empty sketch space, as in SpaceClaim: dragging to the
+  // right takes curves fully inside, to the left anything the box touches.
+  function boxSelectable() {
+    return Boolean(activeSketch()) && workspace.tool === 'select' && !sketch;
+  }
+
+  function showSelectBox(rect) {
+    if (!selectBox) return;
+    selectBox.hidden = !rect;
+    if (!rect) return;
+    const [x0, y0, x1, y1] = rect;
+    Object.assign(selectBox.style, {left: `${Math.min(x0, x1)}px`, top: `${Math.min(y0, y1)}px`,
+      width: `${Math.abs(x1 - x0)}px`, height: `${Math.abs(y1 - y0)}px`});
+    selectBox.dataset.mode = x1 >= x0 ? 'window' : 'crossing';
+  }
+
+  function boxSelection(entry, rect) {
+    const view = camera();
+    const [x0, y0, x1, y1] = rect;
+    const [left, right, top, bottom] = [Math.min(x0, x1), Math.max(x0, x1), Math.min(y0, y1), Math.max(y0, y1)];
+    const fullyInside = x1 >= x0;
+    const inside = ([x, y]) => x >= left && x <= right && y >= top && y <= bottom;
+    const hidden = new Set(entry.hiddenEntityIds ?? []);
+    return (entry.entities ?? []).filter((entity) => !hidden.has(entity.id)).filter((entity) => {
+      const samples = entityScreenSamples(entry, entity, view);
+      return samples.length && (fullyInside ? samples.every(inside) : samples.some(inside));
+    }).map((entity) => entity.id);
+  }
+
+  function entityScreenSamples(entry, entity, view) {
+    let local;
+    if (entity.kind === 'line') local = [[entity.x1, entity.y1], [entity.x2, entity.y2]];
+    else if (OPEN_ARCS.has(entity.kind)) local = Array.from({length: 9}, (_, i) => arcPoint(entity, i / 8));
+    else local = sketchOutline(entity);
+    return local.map((point) => project(view, worldPoint(entry.plane, point)));
+  }
+
   function cancelCanvasGesture() {
+    showSelectBox(null);
     const captured = drag?.id;
     clearDirectPreview(drag);
     drag = null;
@@ -2076,12 +2355,16 @@ export function createViewport(canvas, {
       return;
     }
     if (sectionAxis >= 0 && event.button === 0) return;
-    if (drag || depthDrag || (event.button !== 0 && event.button !== 1)) return;
-    if (event.button === 1 || inspectMesh) event.preventDefault();
+    if (drag || depthDrag || ![0, 1, 2].includes(event.button)) return;
+    if (event.button !== 0 || inspectMesh) event.preventDefault();
     if (precision) closePrecision();
     const point = sketch && event.button === 0 ? sketchPoint(event) : null;
-    const kind = inspectMesh ? (event.shiftKey ? 'pan' : 'orbit') : event.button === 1
-      ? (event.shiftKey || sketch || activeSketch() ? 'pan' : 'orbit') : point ? 'sketch' : 'pick';
+    // Middle drag rotates (Shift: pans); right drag pans (Shift: rotates).
+    // A 2D sketch only pans. Mesh and contour views also rotate with the left button.
+    const flat = sketch || activeSketch();
+    const kind = event.button === 2 ? (event.shiftKey && !flat ? 'orbit' : 'pan')
+      : inspectMesh ? (event.shiftKey ? 'pan' : 'orbit') : event.button === 1
+        ? (event.shiftKey || flat ? 'pan' : 'orbit') : point ? 'sketch' : 'pick';
     const workspaceGesture = !inspectMesh && event.button === 0 && !sketch ? beginWorkspaceGesture(event) : null;
     drag = {kind, id: event.pointerId, x: event.clientX, y: event.clientY, distance: 0, start: point, end: point,
       downX: event.clientX, downY: event.clientY, ...workspaceGesture};
@@ -2114,6 +2397,10 @@ export function createViewport(canvas, {
       } else if (drag.kind.startsWith('work-')) {
         if (!drag.locked && !['work-create', 'work-arc', 'work-tool'].includes(drag.kind)) canvas.style.cursor = 'grabbing';
         moveWorkspaceGesture(event);
+      } else if (drag.kind === 'pick' && boxSelectable() && drag.distance >= 4) {
+        const [x, y] = viewPoint(event);
+        const [sx, sy] = viewPoint({clientX: drag.downX, clientY: drag.downY});
+        showSelectBox([sx, sy, x, y]);
       }
       return;
     }
@@ -2175,13 +2462,23 @@ export function createViewport(canvas, {
       schedule();
       return;
     }
+    const drag0 = drag;
     const {kind, start, distance} = drag;
     drag = null;
     showCursorValues(null);
     canvas.style.cursor = sketch ? 'crosshair' : '';
-    if (kind === 'pick' && distance < 4) {
-      onSketchSelect?.(null);
+    if (inspectMesh && kind === 'orbit' && distance < 4 && event.button === 0) {
+      // A click (no drag) in a mesh or contour view picks a boundary face.
+      onPick?.(pick(event));
+    } else if (kind === 'pick' && distance < 4) {
+      if (!addsToSelection(event)) onSketchSelect?.(null);
       if (!activeSketch()) onPick?.(pick(event));
+    } else if (kind === 'pick' && boxSelectable()) {
+      const [x, y] = viewPoint(event);
+      const [sx, sy] = viewPoint({clientX: drag0.downX, clientY: drag0.downY});
+      showSelectBox(null);
+      const entry = activeSketch();
+      onSketchSelectMany?.(entry.id, boxSelection(entry, [sx, sy, x, y]), addsToSelection(event));
     } else if (kind === 'sketch' && distance >= 4) {
       const end = sketchPoint(event);
       if (!end) return;
@@ -2205,13 +2502,25 @@ export function createViewport(canvas, {
   }
   canvas.addEventListener('dblclick', (event) => {
     if (inspectMesh || sectionAxis >= 0) return;
+    // Double-click a curve: take the whole connected chain or loop (SpaceClaim's
+    // loop selection). A lone curve or a channel wall still opens its dimensions.
+    const entry = activeSketch();
+    if (entry && workspace.tool === 'select' && !sketch) {
+      const hit = sketchEdgeHit(entry, camera(), viewPoint(event));
+      if (hit && !channelForOutline(entry, [hit.entity.id])) {
+        const chain = connectedChain(entry, hit.entity);
+        if (chain.length > 1) {
+          onSketchSelectMany?.(entry.id, chain, addsToSelection(event));
+          return;
+        }
+      }
+    }
     const target = dimensionTarget(event);
     if (target) onDimensionPick?.(target);
   });
   window.addEventListener('keydown', (event) => {
     if (inspectMesh) return;
-    if (event.key === 'Escape' && (drag?.kind.startsWith('work-') || lineAnchor || shapeAnchor ||
-      arcAnchors.length || tangentStart)) cancelCanvasGesture();
+    // Escape is handled one step at a time by the page (cancelInteraction first).
     if (event.defaultPrevented || event.isComposing ||
       event.target instanceof HTMLElement && event.target.closest('button, input, select, textarea, [contenteditable]')) return;
     if (event.key === 'Shift' && (activeSketch() || sketch)) setSnapTarget(null);
@@ -2229,8 +2538,12 @@ export function createViewport(canvas, {
       return;
     }
     if (event.ctrlKey || event.metaKey || event.altKey) return;
-    if ((event.key === ' ' || /^[0-9]$/.test(event.key)) && openPrecision(event)) event.preventDefault();
+    if ((event.key === ' ' || /^[0-9]$/.test(event.key))
+        && (openGestureValue(event) || openPrecision(event))) event.preventDefault();
   });
+
+  // Right drag navigates the view; the browser's own menu would interrupt it.
+  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 
   canvas.addEventListener('pointerleave', () => {
     lastHitEvent=null; hitIndex=0;
@@ -2263,8 +2576,22 @@ export function createViewport(canvas, {
   new ResizeObserver(schedule).observe(canvas);
   schedule();
 
+  // One Escape step inside the view: a value being typed, a drag, or a
+  // half-drawn curve. Returns whether anything was cancelled.
+  function cancelInteraction() {
+    if (precision) {
+      closePrecision(true);
+      return true;
+    }
+    if (drag?.kind.startsWith('work-') || lineAnchor || shapeAnchor || arcAnchors.length || tangentStart) {
+      cancelCanvasGesture();
+      return true;
+    }
+    return false;
+  }
+
   return {
-    fit, goToOrigin, setView, setPreview, viewSketchPlane, setSection,
+    fit, goToOrigin, setView, setPreview, viewSketchPlane, setSection, cancelInteraction,
     setPortPicker(caps, marked, pick) {portCaps = caps; markedPorts = marked; onPortPick = pick; schedule();},
     setModel(model) {
       hovered = null;
@@ -2304,6 +2631,11 @@ export function createViewport(canvas, {
     },
     setFaceHighlights(highlights) {
       faceHighlights = highlights;
+      schedule();
+    },
+    setHiddenFaces(ids) {
+      hiddenFaces = new Set(ids);
+      hovered = null;
       schedule();
     },
     setBodySelection(bodyId) {

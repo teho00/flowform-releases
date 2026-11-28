@@ -54,6 +54,9 @@ let gridShift = null;
 let sketchTool = 'select';
 let pullMode = 'auto';
 let selectedSketchEntity = null;
+// Every selected sketch curve ({sketchId, entityId}); selectedSketchEntity is
+// the last one, used by tools that act on a single curve.
+let selectedSketchEntities = [];
 let activeSketchRegion = null;
 let channelSelection = null;
 let sketchToolTarget = null;
@@ -582,7 +585,8 @@ function syncSketchViewport() {
   });
   if (draftSketch) sketches.push(draftSketch);
   viewport.setSketchWorkspace({sketches, activeId: activeSketchId, activeRegion: activeSketchRegion,
-    tool: sketchTool, pullMode, selectedEntity: selectedSketchEntity, toolTarget: sketchToolTarget, channelSelection});
+    tool: sketchTool, pullMode, selectedEntity: selectedSketchEntity, selectedEntities: selectedSketchEntities,
+    toolTarget: sketchToolTarget, channelSelection});
 }
 
 function syncProfileSelection() {
@@ -709,6 +713,7 @@ function setSketchInteraction(id, nextTool = 'select', draft = null) {
   if (id !== activeSketchId || nextTool !== sketchTool) sketchToolTarget = null;
   if (id !== activeSketchId || !['select', 'move'].includes(nextTool)) {
     selectedSketchEntity = null;
+    selectedSketchEntities = [];
     activeSketchRegion = null;
   }
   selectedTreeNode = null;
@@ -1059,12 +1064,25 @@ function onSketchEdit(sketchId, entityId, change) {
   }
 }
 
-function onSketchSelect(target) {
+// Ctrl/Shift+click (options.toggle) adds or removes one curve; a plain click
+// replaces the selection, and clicking empty space with Ctrl/Shift keeps it.
+function onSketchSelect(target, options = {}) {
   if (busy || !ready) return;
   selectedTreeNode = null;
   const isRegion = target?.kind === 'region';
+  if (options.toggle && !target) return;
   activeSketchRegion = isRegion && target.sketch === activeSketchId ? target.region : null;
-  selectedSketchEntity = isRegion ? null : target;
+  if (isRegion || !target) {
+    selectedSketchEntities = [];
+  } else if (options.toggle) {
+    const same = (item) => item.sketchId === target.sketchId && item.entityId === target.entityId;
+    const kept = selectedSketchEntities.filter((item) => item.sketchId === target.sketchId && !item.overlapRegion);
+    selectedSketchEntities = kept.some(same) ? kept.filter((item) => !same(item)) : [...kept, target];
+  } else {
+    selectedSketchEntities = [target];
+  }
+  selectedSketchEntity = isRegion ? null : selectedSketchEntities.at(-1) ?? null;
+  updateSelectionHint();
   const geometry = currentSketch();
   const operation = documentState.operations[sketchOperationIndex(geometry?.id)];
   const profile = geometry?.profiles?.find((item) => item.id === activeSketchRegion);
@@ -1074,6 +1092,30 @@ function onSketchSelect(target) {
   syncTreeSelection();
   selectChannel(channel?.id ?? null);
   enableModelTools();
+}
+
+// Box selection and double-click chains hand over several curves at once.
+function onSketchSelectMany(sketchId, entityIds, additive = false) {
+  if (busy || !ready || sketchId !== activeSketchId) return;
+  selectedTreeNode = null;
+  activeSketchRegion = null;
+  const picked = entityIds.map((entityId) => ({sketchId, entityId}));
+  const kept = additive ? selectedSketchEntities.filter((item) => item.sketchId === sketchId && !item.overlapRegion
+    && !entityIds.includes(item.entityId)) : [];
+  selectedSketchEntities = [...kept, ...picked];
+  selectedSketchEntity = selectedSketchEntities.at(-1) ?? null;
+  updateSelectionHint();
+  syncProfileSelection();
+  syncTreeSelection();
+  selectChannel(null);
+  enableModelTools();
+}
+
+function updateSelectionHint() {
+  const count = selectedSketchEntities.length;
+  byId('sketch-instructions').textContent = count > 1
+    ? `곡선 ${count}개 선택 · Delete로 삭제 · Ctrl/Shift+클릭으로 추가·제외 · 빈 곳 클릭으로 해제`
+    : sketchHint();
 }
 
 function onSketchMove(sketchId, regionId, dx, dy) {
@@ -1160,7 +1202,8 @@ function deleteSketchGeometry() {
   if (index < 0) return false;
   const operations = documentState.operations.slice();
   const command = operations[index];
-  const selected = new Set(profile?.entityIds ?? [entityId]);
+  const many = selectedSketchEntities.filter((item) => item.sketchId === sketchId).map((item) => item.entityId);
+  const selected = new Set(profile?.entityIds ?? (many.length > 1 ? many : [entityId]));
   const channels = editableChannels(command);
   const touched = channels.filter((channel) => [...selected].some((id) => channelMember(channel, id)));
   if (touched.some((channel) => !channel.outlineIds.every((id) => selected.has(id)))) {
@@ -1502,8 +1545,8 @@ function renderGestureControls() {
   const cut = tool === 'cut';
   byId('drag-depth').setAttribute('aria-pressed', String(depthActive));
   byId('drag-depth').textContent = depthActive ? '드래그 종료' : cut ? '깊이 드래그' : '높이 드래그';
-  let note = '가운데 버튼 회전 · Shift + 가운데 버튼 이동 · 휠 확대';
-  if (activeSketchId) note = '가운데 버튼 이동 · 휠 확대 · Ctrl + ←/→ 작업 평면 이동';
+  let note = '회전: 가운데 버튼 또는 Shift + 우클릭 드래그 · 이동: 우클릭 드래그 · 휠 확대';
+  if (activeSketchId) note = '이동: 우클릭 또는 가운데 버튼 드래그 · 휠 확대 · Ctrl + ←/→ 작업 평면 이동';
   if (drawing) note = '왼쪽 버튼을 누르고 끌어서 스케치를 그리세요.';
   if (depthActive) note = cut ? '핸들을 끌어 절삭 깊이를 정하고 놓으면 적용됩니다.' : '핸들을 끌어 돌출 높이를 정하고 놓으면 적용됩니다.';
   byId('scene-note').textContent = note;
@@ -1720,17 +1763,22 @@ function restoreModel(state, geometry, interaction) {
   byId('project-name').value = state.projectName || '';
   invalidFeatureIndex = null;
   selectedSketchEntity = null;
+  selectedSketchEntities = [];
   if (interaction) {
     setSketchInteraction(interaction.id, interaction.tool);
     if (Object.hasOwn(interaction, 'region')) activeSketchRegion = interaction.region;
     if (Object.hasOwn(interaction, 'channel')) channelSelection = interaction.channel;
-    if (interaction.entity) selectedSketchEntity = interaction.entity;
+    if (interaction.entity) {
+      selectedSketchEntity = interaction.entity;
+      selectedSketchEntities = [interaction.entity];
+    }
   } else if (!draftSketch && !geometry.sketches?.some((sketch) => sketch.id === activeSketchId)) {
     setSketchInteraction(null);
   }
   directEditIndex = null;
   byId('direct-form').hidden = true;
   viewport?.setModel(model);
+  applyHiddenFaces();
   renderCaps();
   updateSection();
   if (firstPart) {
@@ -1963,10 +2011,22 @@ byId('make-direct-domain').onclick = async () => {
   const index = directEditIndex;
   if (index !== null && await changeDocument({...documentState, domainPorts:null, domainCut: index}, 'edit', {id: null})) editFeature(index);
 };
+// Internal space extraction: a button opens the opening list and 3D port picking.
+function extractorOpen() {
+  return !byId('port-extractor').hidden;
+}
+function setExtractor(open) {
+  const show = Boolean(open && model.part);
+  byId('port-extractor').hidden = !show;
+  byId('port-extract-toggle').setAttribute('aria-expanded', String(show));
+  byId('port-extract-toggle').classList.toggle('active', show);
+  syncCaps();
+}
 function renderCaps() {
-  const panel = byId('port-extractor'), list = byId('cap-list');
+  const list = byId('cap-list');
   const caps = model.openings || [];
-  panel.hidden = !model.part;
+  byId('port-extract-toggle').hidden = !model.part;
+  if (!model.part) byId('port-extractor').hidden = true;
   list.replaceChildren();
   for (const [i, cap] of caps.entries()) {
     const label = document.createElement('label'), input = document.createElement('input');
@@ -1982,16 +2042,17 @@ function renderCaps() {
 function syncCaps() {
   const choices = Array.from(byId('cap-list').querySelectorAll('input'));
   byId('extract-caps').disabled = !choices.some(x => x.checked);
-  viewport?.setPortPicker(byId('port-extractor').open ? model.openings || [] : [], choices.filter(x => x.checked).map(x => x.value), ref => {
+  viewport?.setPortPicker(extractorOpen() ? model.openings || [] : [], choices.filter(x => x.checked).map(x => x.value), ref => {
     const item = choices.find(x => x.value === ref);
     if (item) {item.checked = !item.checked; syncCaps();}
   });
 }
-byId('port-extractor').ontoggle = syncCaps;
+byId('port-extract-toggle').onclick = () => setExtractor(!extractorOpen());
+byId('extract-cancel').onclick = () => setExtractor(false);
 byId('cap-list').onchange = syncCaps;
 byId('extract-caps').onclick = async () => {
   const domainPorts = Array.from(byId('cap-list').querySelectorAll('input:checked'), item => item.value);
-  if (await changeDocument({...documentState, domainCut:null, domainPorts})) byId('port-extractor').open = false;
+  if (await changeDocument({...documentState, domainCut:null, domainPorts})) setExtractor(false);
 };
 byId('clear-domain').onclick = () => changeDocument({...documentState, domainPorts:null, domainCut: null});
 byId('project-name').onchange = event => changeDocument({...documentState,projectName:event.target.value.trim()});
@@ -2046,7 +2107,38 @@ for (const button of document.querySelectorAll('[data-view]')) {
   };
 }
 
+// Hidden faces (H): kept by layer and face reference so they stay hidden when
+// the model is rebuilt; faces that no longer exist simply drop out.
+const hiddenFaceRefs = new Set();
+
+function applyHiddenFaces() {
+  const keys = [];
+  for (const layer of ['part', 'domain']) {
+    for (const face of model?.[layer]?.faces ?? []) {
+      if (face.ref && hiddenFaceRefs.has(layer + ':' + face.ref)) keys.push(layer + ':' + face.id);
+    }
+  }
+  viewport?.setHiddenFaces(keys);
+  const button = byId('show-hidden-faces');
+  button.hidden = !keys.length;
+  button.textContent = '모두 보이기 · 숨긴 면 ' + keys.length + '개';
+}
+
+function hideSelectedFace() {
+  if (!selectedFace?.ref || activeSketchId) return false;
+  hiddenFaceRefs.add((selectedFace.layer ?? 'part') + ':' + selectedFace.ref);
+  onPick(null);
+  applyHiddenFaces();
+  return true;
+}
+
+byId('show-hidden-faces').onclick = () => {
+  hiddenFaceRefs.clear();
+  applyHiddenFaces();
+};
+
 const sketchShortcuts = {
+  KeyH: () => hideSelectedFace(),
   KeyL: () => openSketchFromShortcut('line'),
   KeyR: () => openSketchFromShortcut('rectangle'),
   KeyC: () => openSketchFromShortcut('circle'),
@@ -2059,21 +2151,60 @@ const sketchShortcuts = {
   KeyM: activateMove,
 };
 
+// Escape goes back one step per press, innermost first: dimension editor →
+// leave a text field → typed value / drag / half-drawn curve → legacy draw or
+// depth mode → sketch tool back to Select → clear the selection → leave the
+// 2D sketch for 3D modeling → close an open side panel. Returns whether it acted.
+function escapeStep(target, input) {
+  if (dimensionEdit) {
+    closeDimensionEditor(true);
+    return true;
+  }
+  if (input) {
+    target.blur();
+    byId('cad-canvas').focus({preventScroll: true});
+    return true;
+  }
+  if (viewport?.cancelInteraction()) return true;
+  if (drawing) {
+    changeDrawing(false);
+    return true;
+  }
+  if (depthActive) {
+    changeDepth(false);
+    return true;
+  }
+  if (activeSketchId && sketchTool !== 'select') {
+    chooseSketchTool('select');
+    return true;
+  }
+  if (selectedSketchEntity || selectedSketchEntities.length || activeSketchRegion || selectedTreeNode || selectedFace) {
+    onSketchSelect(null);
+    if (selectedFace) onPick(null);
+    return true;
+  }
+  if (activeSketchId) {
+    returnToModeling();
+    return true;
+  }
+  if (extractorOpen()) {
+    setExtractor(false);
+    return true;
+  }
+  const panel = document.querySelector('#legacy-operations[open], details.export-menu[open]');
+  if (panel) {
+    panel.open = false;
+    return true;
+  }
+  return false;
+}
+
 window.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.isComposing || event.key === 'Process') return;
   const input = event.target instanceof HTMLElement &&
     (event.target.matches('input, textarea, select') || event.target.isContentEditable);
   if (event.key === 'Escape') {
-    if (dimensionEdit) {
-      event.preventDefault();
-      closeDimensionEditor(true);
-      return;
-    }
-    if (input) return;
-    if (drawing) changeDrawing(false);
-    if (depthActive) changeDepth(false);
-    if (sketchTool !== 'select') chooseSketchTool('select');
-    if (selectedSketchEntity || activeSketchRegion || selectedTreeNode) onSketchSelect(null);
+    if (escapeStep(event.target, input)) event.preventDefault();
     return;
   }
   if (input) return;
@@ -2112,7 +2243,8 @@ async function initialize() {
   try {
     viewport = createViewport(byId('cad-canvas'), {
       onPick, onSketch, onDepthChange, onDepthCancel, onDepthCommit,
-      onSketchCreate, onSketchEdit, previewSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchToolPick, onFillet,
+      onSketchCreate, onSketchEdit, previewSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany,
+      onSketchToolPick, onFillet,
       onDirectPreview, onDirectCommit, onDimensionPick,
       onChange: ({view}) => setActiveView(view),
     });

@@ -9,11 +9,40 @@ from functools import lru_cache
 from pathlib import Path
 
 
-COMMANDS = ("gmshToFoam", "checkMesh", "foamRun", "foamPostProcess")
+COMMANDS = ("gmshToFoam", "checkMesh", "foamRun", "foamPostProcess",
+            "topoSet", "createPatch", "blockMesh", "mergeMeshes", "createNonConformalCouples",
+            "surfaceFeatures", "snappyHexMesh")
+# Swept structured hexahedra; "hex-dominant" is the earlier sweep with one
+# prism column (shown as "Hex Sweep + 프리즘 (이전 방식)", kept for saved runs).
 HEX_MESH_METHODS = ("hex-sweep", "hex-dominant")
-MESH_METHODS = (*HEX_MESH_METHODS, "gmsh-tetra", "tetra-hxt")
+# snappyHexMesh: hexahedra-dominant for any shape, optional boundary layers.
+# Shown as "Hex Dominant"; meshed in OpenFOAM (WSL), not Gmsh.
+SNAPPY_METHOD = "snappy-hex"
+MESH_METHODS = (*HEX_MESH_METHODS, SNAPPY_METHOD, "gmsh-tetra", "tetra-hxt")
+# API default when a request names no method (the setup screen always does).
 DEFAULT_MESH_METHOD = "hex-dominant"
-FLUIDS = ("air", "water", "hydrogen", "custom")
+BOUNDARY_LAYERS_DEFAULT = 3
+# Boundary layer growth: each layer 1.2× the one below. Without a set total
+# thickness the outermost layer is 0.3 of the local cell (relative sizes).
+LAYER_EXPANSION = 1.2
+LAYER_FINAL_RELATIVE = 0.3
+
+
+def first_layer_mm(setup):
+    """First (wall) layer thickness in mm for a snappyHexMesh setup, or None without layers.
+
+    channel_ui/flow.js firstLayerMm uses the same rule.
+    """
+    layers = setup.get("boundary_layers", 0)
+    if not layers:
+        return None
+    ratio = LAYER_EXPANSION
+    total = setup.get("layer_thickness_mm")
+    if total is None:
+        return LAYER_FINAL_RELATIVE * setup["mesh_mm"] / ratio ** (layers - 1)
+    return total * (ratio - 1) / (ratio ** layers - 1)
+# Fluid presets (channel_ui/fluid-properties.js FLUIDS) and direct input.
+FLUIDS = ("air", "water", "hydrogen", "oxygen", "nitrogen", "helium", "carbon_dioxide", "custom")
 GPU_BIN_DIR = "/opt/openfoam14/platforms/linux64GccDPInt32Opt/bin"
 FOAM_BASHRC = "/opt/openfoam14/etc/bashrc"
 _wsl_environment = None
@@ -123,7 +152,7 @@ def environment(demo):
         "solver_backend": backend, "solver_problems": solver_problems,
         "ready": backend is not None and not mesh_problems, "problems": solver_problems,
         "mesh_ready": not mesh_problems, "mesh_problems": mesh_problems,
-        "gpu_pressure_ready": gpu_ready,
+        "gpu_pressure_ready": gpu_ready, "contour_save_count": True,
     }
 
 
@@ -173,6 +202,10 @@ def parse_conditions(body):
         setup["compute_backend"] = compute
     if "outlet_mode" in body:
         setup["outlet_mode"] = outlet_mode
+    if "flow_model" in body:
+        if body["flow_model"] not in FLOW_MODELS:
+            raise ValueError("유동 모델은 Laminar(층류) 또는 k-ω SST(난류)를 선택하세요.")
+        setup["flow_model"] = body["flow_model"]
     for key, label, minimum in (
         ("temperature_c", "기준 온도 (°C)", -273.149),
         ("reference_pressure_kpa", "기준 절대압 (kPa)", 1e-9),
@@ -206,6 +239,17 @@ def parse_conditions(body):
             raise ValueError("비정상 해석은 최대 100,000 시간 단계까지 설정할 수 있습니다.")
         setup["time_step_mode"] = step_mode
         fixed_steps = step_mode == "fixed"
+        save_count = body.get("save_count")
+        if save_count is not None:
+            if type(save_count) is not int or not 1 <= save_count <= 200:
+                raise ValueError("컨투어 저장 개수는 1~200 사이의 정수로 입력하세요.")
+            if fixed_steps and save_count > count:
+                raise ValueError("컨투어 저장 개수는 고정 솔버 스텝 수 이하여야 합니다.")
+            if end / save_count < 1e-9:
+                raise ValueError("컨투어 저장 시점 사이의 간격은 1 ns 이상이어야 합니다.")
+            if body.get("save_interval_s") is not None:
+                raise ValueError("컨투어 저장 개수와 저장 간격 중 하나를 지정하세요.")
+            setup["save_count"] = save_count
         if body.get("save_interval_s") is not None:
             interval = number(body,"save_interval_s","결과 저장 간격 (s)",minimum=1e-9,maximum=end)
             if end/interval > 200:
@@ -226,7 +270,7 @@ def parse_conditions(body):
                 raise ValueError("유량 변경 시각을 계산 시간 간격의 정수배로 입력하세요.")
             last = t
         if schedule: setup["flow_schedule"] = schedule
-        if schedule or setup.get("save_interval_s"): setup["live"] = True
+        if schedule or save_count or setup.get("save_interval_s"): setup["live"] = True
         setup.update(end_time_s=end, time_step_s=step)
     return setup
 
@@ -235,6 +279,21 @@ def require_mesh_method(method):
     if method not in MESH_METHODS:
         raise ValueError("지원하지 않는 격자 방식입니다.")
     return method
+
+
+def contour_times(setup):
+    end, dt = setup["end_time_s"], setup["time_step_s"]
+    steps, count = setup.get("step_count"), setup.get("save_count")
+    if count:
+        # Fixed time stepping can only store at an actual solver step.
+        times = [round(i * steps / count) * dt if steps else (i / count) * end for i in range(1, count)]
+        return [*times, end]
+
+    segments = min(20, max(1, math.ceil(end / dt)))
+    interval = setup.get("save_interval_s", end / segments)
+    if steps and "save_interval_s" not in setup:
+        interval = math.ceil(steps / segments) * dt
+    return [min(i * interval, end) for i in range(1, math.ceil(end / interval) + 1)]
 
 
 def parse(body):
@@ -248,6 +307,14 @@ def parse(body):
         raise ValueError("실행 방식이 올바르지 않습니다.")
     setup = parse_conditions(body)
     setup["mesh_method"] = require_mesh_method(body.get("mesh_method", DEFAULT_MESH_METHOD))
+    if setup["mesh_method"] == SNAPPY_METHOD:
+        layers = body.get("boundary_layers", BOUNDARY_LAYERS_DEFAULT)
+        if type(layers) is not int or not 0 <= layers <= 10:
+            raise ValueError("경계층 수는 0~10 사이의 정수로 입력하세요.")
+        setup["boundary_layers"] = layers
+        if body.get("layer_thickness_mm") is not None:
+            setup["layer_thickness_mm"] = number(body, "layer_thickness_mm", "경계층 전체 두께 (mm)",
+                                                 minimum=0.0001, maximum=10)
     if setup["mesh_method"] in HEX_MESH_METHODS:
         for key in ("width_cells", "height_cells"):
             if body.get(key) is not None:
@@ -256,7 +323,194 @@ def parse(body):
                     raise ValueError("단면 분할 수는 2~512 정수로 입력하세요.")
                 setup[key] = count
     setup.update(mesh_only=mesh_only, mesh_mm=number(body, "mesh_mm", "목표 격자 크기 (mm)", minimum=0.0001))
-    return setup, (inlet, outlet)
+    gdl = parse_gdl(body.get("gdl"))
+    if gdl is None:
+        return setup, (inlet, outlet)
+    if gdl["ref"] in (inlet, outlet):
+        raise ValueError("GDL 접촉 면은 입구·출구와 다른 면을 선택하세요.")
+    setup["gdl"] = gdl
+    check_gdl(setup)
+    return setup, (inlet, outlet, gdl["ref"])
+
+
+# Gas diffusion layer as a Darcy porous slab on one side of the channels.
+# Defaults: a compressed carbon-paper GDL (typical literature values).
+GDL_DEFAULTS = {"thickness_mm": 0.2, "permeability_in_plane_m2": 1e-11,
+                "permeability_through_m2": 5e-12, "layers": 8}
+# Layers are graded towards the channel: the first cell is this many times
+# thinner than the last. Measured 2026-11-28 on a 2 × 1 mm duct: uniform
+# layers moved the wall half a cell into the GDL (pressure drop −5 %), this
+# grading left −0.7 % for an impermeable GDL.
+GDL_GRADING = 10
+GDL_CELL_LIMIT = 300_000
+GDL_PATCHES = ("channelCouple", "gdlCouple", "gdlWalls")
+
+
+def parse_gdl(value):
+    """GDL request from the setup form, or None when the layer is off."""
+    if value is None or value is False:
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("ref"), str) or not value["ref"]:
+        raise ValueError("GDL을 넣으려면 유로가 GDL과 맞닿는 면을 선택하세요.")
+    layers = value.get("layers", GDL_DEFAULTS["layers"])
+    if type(layers) is not int or not 3 <= layers <= 40:
+        raise ValueError("GDL 두께 방향 셀 수는 3~40 사이의 정수로 입력하세요.")
+    return {
+        "ref": value["ref"][:64],
+        "thickness_mm": number(value, "thickness_mm", "GDL 두께 (mm)", minimum=0.01, maximum=5),
+        "permeability_in_plane_m2": number(value, "permeability_in_plane_m2", "GDL 면 방향 투과도 (m²)",
+                                           minimum=1e-16, maximum=1e-6),
+        "permeability_through_m2": number(value, "permeability_through_m2", "GDL 두께 방향 투과도 (m²)",
+                                          minimum=1e-16, maximum=1e-6),
+        "layers": layers,
+    }
+
+
+def check_gdl(setup):
+    """Conditions the porous GDL coupling supports."""
+    if not setup.get("gdl"):
+        return
+    if flow_model(setup) != "laminar":
+        raise ValueError("GDL 다공층은 층류 해석에서만 계산할 수 있습니다. 유동 모델을 Laminar로 바꾸세요.")
+    if setup.get("compute_backend") == "gpu-pressure":
+        raise ValueError("GDL 다공층은 CPU 계산 장치로 실행하세요. GPU 압력 모듈은 비정합 연결을 지원하지 않습니다.")
+
+
+AXES = "xyz"
+
+
+def gdl_block(setup):
+    """Axis-aligned GDL slab on the selected channel face's plane.
+
+    The slab covers the in-plane bounds of every fluid face on that plane
+    (all channel openings, so the lands between them too) and extends
+    outward from the fluid by the GDL thickness. Returns the blockMesh
+    geometry in mm: (normal axis, outward sign, plane, lower, upper corners,
+    cell counts).
+    """
+    gdl = setup["gdl"]
+    face = gdl.get("face") or {}
+    normal = face.get("normal")
+    if not (isinstance(normal, list) and len(normal) == 3):
+        raise ValueError("GDL 접촉 면의 방향을 읽을 수 없습니다. 면을 다시 선택하세요.")
+    axis = max(range(3), key=lambda i: abs(normal[i]))
+    if abs(abs(normal[axis]) - 1) > 1e-6:
+        raise ValueError("GDL 접촉 면은 X, Y, Z 축 중 하나에 수직인 평면이어야 합니다.")
+    sign = 1 if normal[axis] > 0 else -1
+    bounds = face.get("plane_bounds_mm") or face.get("bounds_mm")
+    if not (isinstance(bounds, list) and len(bounds) == 6):
+        raise ValueError("GDL 접촉 면의 범위를 읽을 수 없습니다. 면을 다시 선택하세요.")
+    plane = face["center_mm"][axis]
+    thickness = gdl["thickness_mm"]
+    lower, upper = list(bounds[:3]), list(bounds[3:])
+    lower[axis], upper[axis] = (plane, plane + thickness) if sign > 0 else (plane - thickness, plane)
+    size = setup["mesh_mm"]
+    counts = [gdl["layers"] if i == axis else max(1, math.ceil(round((upper[i] - lower[i]) / size, 8)))
+              for i in range(3)]
+    if any(upper[i] - lower[i] <= 0 for i in range(3) if i != axis):
+        raise ValueError("GDL 접촉 면이 평면 영역을 이루지 않습니다.")
+    if math.prod(counts) > GDL_CELL_LIMIT:
+        raise ValueError(f"GDL 격자가 {math.prod(counts):,}셀로 너무 큽니다. 목표 격자 길이를 키우거나 GDL 셀 수를 줄이세요.")
+    return {"axis": axis, "sign": sign, "plane": plane, "lower": lower, "upper": upper, "counts": counts}
+
+
+PORT_ROLES = ("inlet", "outlet")
+PORT_PARALLEL = 0.999
+PORT_CLEAR_RATIO = 2.0
+PORT_MAX_SHIFT = 0.25
+
+
+def port_face(value):
+    """A saved inlet or outlet face, or None when the record is unusable."""
+    if not isinstance(value, dict):
+        return None
+    ref, center, normal = value.get("ref"), value.get("center_mm"), value.get("normal")
+    vectors = (center, normal)
+    if not isinstance(ref, str) or len(ref) > 64 or not all(
+        isinstance(v, list) and len(v) == 3 and all(type(x) in (int, float) and math.isfinite(x) for x in v)
+        for v in vectors
+    ):
+        return None
+    length = math.sqrt(sum(x * x for x in normal))
+    if length < 1e-9:
+        return None
+    return {"ref": ref, "center_mm": center, "normal": [x / length for x in normal]}
+
+
+def match_ports(previous, faces):
+    """Find last time's inlet and outlet on a rebuilt fluid volume.
+
+    A face keeps its CAD reference while its edges stay put. After a
+    dimension change the reference changes, so the face is looked up by
+    geometry: it must face the same way, and faces on the same plane
+    (e.g. the block side the channel opens through) are preferred. The
+    nearest such face is taken only when it is clearly nearer than the
+    next one and has not drifted far; otherwise the user picks again.
+    Returns {role: {"ref", "match": "same" | "moved"}} for found roles.
+    """
+    if not isinstance(previous, dict):
+        return {}
+    planar = [face for face in faces if isinstance(face.get("ref"), str) and port_face(face) and face.get("area_mm2", 0) > 0]
+    refs = {face["ref"] for face in planar}
+    if not planar:
+        return {}
+    centers = [face["center_mm"] for face in planar]
+    scale = math.dist([min(c[i] for c in centers) for i in range(3)], [max(c[i] for c in centers) for i in range(3)]) or 1
+    found = {}
+    for role in PORT_ROLES:
+        saved = port_face(previous.get(role))
+        if saved is None:
+            continue
+        if saved["ref"] in refs:
+            found[role] = {"ref": saved["ref"], "match": "same"}
+            continue
+        normal = saved["normal"]
+        offset = sum(a * b for a, b in zip(saved["center_mm"], normal))
+        parallel = []
+        for face in planar:
+            unit = port_face(face)["normal"]
+            if sum(a * b for a, b in zip(unit, normal)) >= PORT_PARALLEL:
+                plane = abs(sum(a * b for a, b in zip(face["center_mm"], normal)) - offset) <= 1e-3 * scale
+                parallel.append((plane, math.dist(face["center_mm"], saved["center_mm"]), face["ref"]))
+        candidates = [item for item in parallel if item[0]] or parallel
+        candidates.sort(key=lambda item: item[1])
+        if not candidates or candidates[0][1] > PORT_MAX_SHIFT * scale:
+            continue
+        if len(candidates) > 1 and candidates[1][1] < PORT_CLEAR_RATIO * candidates[0][1] + 1e-9 * scale:
+            continue
+        found[role] = {"ref": candidates[0][2], "match": "moved"}
+    if len(found) == 2 and found["inlet"]["ref"] == found["outlet"]["ref"]:
+        kept = {role: item for role, item in found.items() if item["match"] == "same"}
+        found = kept if len(kept) == 1 else {}
+    return found
+
+
+def same_time(a, b):
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-15)
+
+
+def segment_plan(start, targets, boundaries):
+    """Plan one foamRun from `start`: (end time, write interval, beginTime).
+
+    OpenFOAM writes at beginTime + k * writeInterval and adjusts Δt to land on
+    those instants, so evenly spaced save times share one solver process. The
+    run ends at the next boundary (an inlet change or the end time) or where
+    the spacing changes; a single save time becomes a run of its own.
+    """
+    upcoming = [t for t in targets if t > start and not same_time(t, start)]
+    last = next(i for i, t in enumerate(upcoming) if any(same_time(t, b) for b in boundaries))
+    window = upcoming[:last + 1]
+    first = window[0]
+    if len(window) > 1:
+        spacing = window[1] - first
+        # The first save must be the first write after the restart time.
+        if first - start <= spacing * (1 + 1e-9):
+            count = 1
+            while count < len(window) and same_time(window[count], first + count * spacing):
+                count += 1
+            if count > 1:
+                return window[count - 1], spacing, first - spacing
+    return first, first - start, start
 
 
 def apply_conditions(saved, changes):
@@ -266,5 +520,157 @@ def apply_conditions(saved, changes):
     if "step_count" not in changes and "time_step_s" not in changes and "requested_step_count" in saved:
         conditions["step_count"] = saved["requested_step_count"]
     setup = parse_conditions(conditions)
-    transient_keys = ("live", "flow_schedule", "save_interval_s", "step_count", "requested_step_count", "time_step_mode")
-    return {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group")}, **setup, "mesh_only": False}
+    transient_keys = ("live", "flow_schedule", "save_interval_s", "save_count", "step_count", "requested_step_count", "time_step_mode")
+    result = {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group")}, **setup, "mesh_only": False}
+    check_gdl(result)
+    return result
+
+
+# Internal-flow transition range for the laminar model the app solves.
+LAMINAR_RE, TURBULENT_RE = 2000, 4000
+# Runs saved without flow_model were solved laminar.
+FLOW_MODELS = ("laminar", "kOmegaSST")
+
+
+def flow_model(setup):
+    return setup.get("flow_model", "laminar")
+
+
+def recommended_flow_model(re_value):
+    """Model suggested for an inlet Reynolds number (flow.js recommendedModel).
+
+    The transitional band stays laminar: no RANS model in OpenFOAM v14 is
+    reliable there for internal flows, so the app warns instead.
+    """
+    return "kOmegaSST" if re_value is not None and re_value >= TURBULENT_RE else "laminar"
+
+
+# Second-order schemes: an observed order above this is not trusted for the
+# error band, which would otherwise come out unrealistically small.
+GCI_MAX_ORDER = 2.0
+GCI_SAFETY = 1.25
+
+
+def grid_convergence(levels):
+    """Three-grid convergence index for one result (Celik et al. 2008, J. Fluids Eng. 130 078001).
+
+    levels: three (cells, value) pairs on the same geometry. The grid spacing
+    ratio is the cube root of the cell-count ratio, so the volume cancels.
+    Returns None when the three grids cannot be compared. Percentages are of
+    the fine (gci_fine) and medium (gci_medium) grid values.
+    """
+    try:
+        points = sorted(((float(cells), float(value)) for cells, value in levels), key=lambda item: -item[0])
+    except (TypeError, ValueError):
+        return None
+    if (len(points) != 3 or not all(math.isfinite(v) for point in points for v in point)
+            or points[2][0] <= 0 or not points[0][0] > points[1][0] > points[2][0]):
+        return None
+    (n1, f1), (n2, f2), (n3, f3) = points
+    scale = max(abs(f1), abs(f2), abs(f3))
+    if scale == 0 or f1 == 0 or f2 == 0:
+        return None
+    r21, r32 = (n1 / n2) ** (1 / 3), (n2 / n3) ** (1 / 3)
+    e21, e32 = f2 - f1, f3 - f2
+    result = {"cells": [n1, n2, n3], "values": [f1, f2, f3], "ratios": [r21, r32],
+              "change_fine_percent": 100 * abs(e21 / f1), "change_medium_percent": 100 * abs(e32 / f2),
+              "order": None, "order_used": None, "extrapolated": None, "gci_fine": None, "gci_medium": None}
+    tiny = 1e-9 * scale
+    if abs(e21) <= tiny and abs(e32) <= tiny:
+        return {**result, "status": "converged", "gci_fine": 0.0, "gci_medium": 0.0, "extrapolated": f1}
+    if abs(e21) <= tiny or abs(e32) <= tiny:
+        return {**result, "status": "diverging"}
+    if e21 * e32 < 0:
+        # Oscillating results: half the spread is the usual uncertainty band.
+        spread = 50 * (max(f1, f2, f3) - min(f1, f2, f3))
+        return {**result, "status": "oscillatory", "gci_fine": spread / abs(f1), "gci_medium": spread / abs(f2)}
+    # Celik's fixed point without the absolute value, so that a change that
+    # does not shrink with refinement gives a non-positive order (diverging).
+    # Unequal ratios matter: a larger last step may change the result as much
+    # as the previous one and still converge.
+    order = None
+    q = 0.0
+    for _ in range(200):
+        p = (math.log(abs(e32 / e21)) + q) / math.log(r21)
+        try:
+            q_next = math.log((r21 ** p - 1) / (r32 ** p - 1))
+        except (ValueError, ZeroDivisionError, OverflowError):
+            break
+        if abs(q_next - q) < 1e-10:
+            order = p
+            break
+        q = q_next
+    if order is None or not math.isfinite(order) or order <= 0:
+        return {**result, "status": "diverging"}
+    used = min(order, GCI_MAX_ORDER)
+    g21, g32 = r21 ** used - 1, r32 ** used - 1
+    return {**result, "status": "monotonic", "order": order, "order_used": used,
+            "extrapolated": f1 + (f1 - f2) / g21,
+            "gci_fine": 100 * GCI_SAFETY * abs(e21 / f1) / g21,
+            "gci_medium": 100 * GCI_SAFETY * abs(e32 / f2) / g32}
+
+
+def hydraulic_diameter(face):
+    """Return the inlet hydraulic diameter (mm) and how it was obtained."""
+    area = face.get("area_mm2")
+    if not (isinstance(area, (int, float)) and area > 0):
+        return None, None
+    perimeter = face.get("perimeter_mm")
+    if isinstance(perimeter, (int, float)) and perimeter > 0:
+        return 4 * area / perimeter, "perimeter"
+    # Runs saved before the perimeter was recorded: an axis-aligned
+    # rectangle is recognised from its bounding box.
+    bounds = face.get("bounds_mm")
+    if isinstance(bounds, list) and len(bounds) == 6:
+        sides = sorted((abs(bounds[i + 3] - bounds[i]) for i in range(3)), reverse=True)
+        if sides[1] > 0 and math.isclose(sides[0] * sides[1], area, rel_tol=1e-3):
+            return 2 * sides[0] * sides[1] / (sides[0] + sides[1]), "rectangle"
+    return math.sqrt(4 * area / math.pi), "circle"
+
+
+def rectangle_sides(face):
+    """Sides (mm, long first) of a rectangular inlet, or None (run-estimate.js rectangleSides)."""
+    area = face.get("area_mm2")
+    if not (isinstance(area, (int, float)) and area > 0):
+        return None
+    if isinstance(face.get("rectangle_mm"), list) and len(face["rectangle_mm"]) == 2:
+        return sorted(face["rectangle_mm"], reverse=True)
+    perimeter = face.get("perimeter_mm")
+    if isinstance(perimeter, (int, float)) and perimeter > 0:
+        half = perimeter / 2
+        discriminant = half * half - 4 * area
+        # A rectangle with this area and perimeter exists only for a non-negative discriminant;
+        # a circle or rounded inlet has none.
+        if discriminant < -1e-9 * half * half:
+            return None
+        root = math.sqrt(max(0.0, discriminant))
+        return [(half + root) / 2, (half - root) / 2]
+    bounds = face.get("bounds_mm")
+    if isinstance(bounds, list) and len(bounds) == 6:
+        sides = sorted((abs(bounds[i + 3] - bounds[i]) for i in range(3)), reverse=True)
+        if sides[1] > 0 and math.isclose(sides[0] * sides[1], area, rel_tol=1e-3):
+            return sides[:2]
+    return None
+
+
+def reynolds(setup, rates_ml_min=()):
+    """Reynolds number at the largest inlet flow the run requests or applied."""
+    face = setup.get("inlet") or {}
+    diameter, basis = hydraulic_diameter(face)
+    rho, mu, speed = setup.get("rho"), setup.get("mu"), setup.get("inlet_speed_m_s")
+    if diameter is None or not all(isinstance(v, (int, float)) and v > 0 for v in (rho, mu)):
+        return None
+    area = face["area_mm2"]
+    rates = list(rates_ml_min)
+    if setup.get("mode") == "transient":
+        rates += [row["ml_min"] for row in setup.get("flow_schedule", [])]
+    speeds = [speed] if isinstance(speed, (int, float)) else []
+    speeds += [rate / (60 * area) for rate in rates if isinstance(rate, (int, float))]
+    if not speeds:
+        return None
+    peak = max(speeds)
+    value = rho * peak * diameter / 1000 / mu
+    regime = "laminar" if value < LAMINAR_RE else "transitional" if value < TURBULENT_RE else "turbulent"
+    return {"re": value, "hydraulic_diameter_mm": diameter, "diameter_basis": basis,
+            "speed_m_s": peak, "regime": regime, "limits": [LAMINAR_RE, TURBULENT_RE],
+            "flow_model": flow_model(setup), "recommended_model": recommended_flow_model(value)}

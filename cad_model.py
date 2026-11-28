@@ -168,13 +168,15 @@ def flow_domain(document, boundary_refs=None):
                 props = GProp_GProps()
                 BRepGProp.SurfaceProperties_s(face, props)
                 center = coordinates(props.CentreOfMass())
+                edges = GProp_GProps()
+                BRepGProp.LinearProperties_s(face, edges)
                 curves = [curve for _,curve in model_edges(face)]
                 if len(curves)==4 and all(c.GetType()==GeomAbs_Line for c in curves):
                     lengths=sorted(c.LastParameter()-c.FirstParameter() for c in curves)
                     if abs(lengths[0]*lengths[3]-props.Mass())<max(1e-8,1e-5*props.Mass()):
                         rectangles[reference]=[lengths[3],lengths[0]]
                 boundaries.setdefault(reference, []).append({
-                    "ref": reference, "center_mm": center, "area_mm2": props.Mass(),
+                    "ref": reference, "center_mm": center, "area_mm2": props.Mass(), "perimeter_mm": edges.Mass(),
                     "bounds_mm": bounds_of(face), "normal": outward_normal(face, center),
                 })
             unique_faces = {ref: faces[0] for ref, faces in boundaries.items() if len(faces) == 1}
@@ -184,13 +186,33 @@ def flow_domain(document, boundary_refs=None):
                     face.update(unique_faces.get(face["ref"], {}))
                     if face["ref"] in rectangles: face["rectangle_mm"]=rectangles[face["ref"]]
                 return {"domain": geometry,"revision":revision(document)}
-            if boundary_refs[0] == boundary_refs[1] or any(ref not in unique_faces for ref in boundary_refs):
+            if boundary_refs[0] == boundary_refs[1] or any(ref not in unique_faces for ref in boundary_refs[:2]):
                 raise ValueError("입구와 출구에 서로 다른 유체 체적의 평면을 선택하세요.")
             if shapes_of(domain, TopAbs_FACE).Extent() < 3:
                 raise ValueError("입구와 출구 외에 벽으로 사용할 면이 필요합니다.")
-            return step_bytes(domain), [unique_faces[ref] for ref in boundary_refs]
+            selected = [unique_faces[ref] for ref in boundary_refs[:2]]
+            if len(boundary_refs) > 2:
+                if boundary_refs[2] not in unique_faces or boundary_refs[2] in boundary_refs[:2]:
+                    raise ValueError("GDL 접촉 면으로 입구·출구가 아닌 유체 체적의 평면을 선택하세요.")
+                selected.append({**unique_faces[boundary_refs[2]],
+                                 "plane_bounds_mm": coplanar_bounds(unique_faces[boundary_refs[2]], unique_faces.values())})
+            return step_bytes(domain), selected
         except (RuntimeError, Standard_Failure) as error:
             raise ValueError("유체 체적을 처리하지 못했습니다. CAD 형상을 확인하세요.") from error
+
+
+def coplanar_bounds(face, faces, tolerance=1e-6):
+    """Bounds (mm) of every face lying in the plane of `face` and facing the same way.
+
+    For a GDL contact face this spans all channel openings on that plane.
+    """
+    normal = face["normal"]
+    offset = sum(a * b for a, b in zip(face["center_mm"], normal))
+    span = max(max(f["bounds_mm"][3:][i] for f in faces) - min(f["bounds_mm"][i] for f in faces) for i in range(3))
+    picked = [f for f in faces
+              if sum(a * b for a, b in zip(f["normal"], normal)) > 1 - 1e-9
+              and abs(sum(a * b for a, b in zip(f["center_mm"], normal)) - offset) <= tolerance * max(span, 1)]
+    return [min(f["bounds_mm"][i] for f in picked) for i in range(3)] + [max(f["bounds_mm"][3 + i] for f in picked) for i in range(3)]
 
 
 def require_kernel():

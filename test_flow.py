@@ -28,6 +28,17 @@ DOCUMENT = {
 
 @unittest.skipUnless(cad_model.KERNEL_READY and flow_setup.gmsh_available(), "CAD and Gmsh are required")
 class FlowHandoffTest(unittest.TestCase):
+    def test_gdl_contact_face_spans_every_opening_on_its_plane(self):
+        faces = cad_model.flow_domain(DOCUMENT)["domain"]["faces"]
+        ends = sorted((f for f in faces if f.get("normal") in ([-1, 0, 0], [1, 0, 0])), key=lambda f: f["center_mm"][0])
+        top = next(f for f in faces if f.get("normal") == [0, 0, 1])
+        refs = (ends[0]["ref"], ends[-1]["ref"], top["ref"])
+        _, picked = cad_model.flow_domain(DOCUMENT, refs)
+        self.assertEqual([face["ref"] for face in picked], list(refs))
+        self.assertEqual([round(v, 6) for v in picked[2]["plane_bounds_mm"]], [0, 1, 1, 4, 2, 1])
+        with self.assertRaisesRegex(ValueError, "GDL"):
+            cad_model.flow_domain(DOCUMENT, (ends[0]["ref"], ends[-1]["ref"], ends[0]["ref"]))
+
     def test_mesh_handoff_conditions_download_and_history(self):
         with TemporaryDirectory() as temporary:
             archive = Path(temporary)
@@ -43,6 +54,22 @@ class FlowHandoffTest(unittest.TestCase):
                 self.assertEqual(status, 200, geometry)
                 faces = [face for face in geometry["domain"]["faces"] if face.get("normal") in ([-1, 0, 0], [1, 0, 0])]
                 inlet, outlet = sorted(faces, key=lambda face: face["center_mm"][0])
+                # 1 x 0.5 mm opening: the Reynolds check needs its perimeter.
+                self.assertAlmostEqual(inlet["perimeter_mm"], 3)
+                # Widening the channel renames the opening faces, but the picks follow them.
+                picks = {role: {key: face[key] for key in ("ref", "center_mm", "normal")}
+                         for role, face in (("inlet", inlet), ("outlet", outlet))}
+                status, same = post("/api/flow/domain", dict(DOCUMENT, previousPorts=picks))
+                self.assertEqual(same["ports"], {role: {"ref": picks[role]["ref"], "match": "same"} for role in picks})
+                wider = json.loads(json.dumps(DOCUMENT))
+                wider["operations"][1]["length"] = 1.4
+                status, moved = post("/api/flow/domain", dict(wider, previousPorts=picks))
+                self.assertEqual(status, 200, moved)
+                caps = sorted((f for f in moved["domain"]["faces"] if f.get("normal") in ([-1, 0, 0], [1, 0, 0])),
+                              key=lambda f: f["center_mm"][0])
+                self.assertNotEqual(caps[0]["ref"], inlet["ref"])
+                self.assertEqual(moved["ports"], {"inlet": {"ref": caps[0]["ref"], "match": "moved"},
+                                                  "outlet": {"ref": caps[-1]["ref"], "match": "moved"}})
                 setup = {
                     "document": DOCUMENT, "inlet_ref": inlet["ref"], "outlet_ref": outlet["ref"],
                     "mode": "transient", "fluid": "water", "mesh_only": True, "mesh_mm": 0.25,
@@ -68,7 +95,7 @@ class FlowHandoffTest(unittest.TestCase):
                 self.assertEqual(detail["mesh"]["method"], "hex-dominant")
                 self.assertAlmostEqual(detail["mesh"]["inlet_area_mm2"], 0.5)
                 self.assertAlmostEqual(detail["mesh"]["outlet_area_mm2"], 0.5)
-                self.assertEqual(detail["files"], {"mesh": True, "case": True, "csv": False})
+                self.assertEqual(detail["files"], {"mesh": True, "msh": True, "case": True, "csv": False})
                 self.assertIsNone(detail["summary"])
                 self.assertIn("log.gmsh", detail["logs"])
                 with urlopen(server + route + "/case.zip") as response:

@@ -1,5 +1,6 @@
 """Verify solver readiness and the Windows handoff without invoking WSL."""
 
+import math
 import subprocess
 import unittest
 from pathlib import PureWindowsPath
@@ -39,17 +40,192 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(env["commands"], commands)
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(probe.call_args_list[0].args[0], [wsl, "--list", "--quiet"])
-        self.assertEqual(probe.call_args_list[1].args[0][-4:], list(flow_setup.COMMANDS))
+        self.assertEqual(probe.call_args_list[1].args[0][-len(flow_setup.COMMANDS):], list(flow_setup.COMMANDS))
         self.assertEqual(argv[:6], [wsl, "--cd", "/", "--exec", "bash", "-c"])
         self.assertEqual(argv[-3:], [str(case), commands["gmshToFoam"], "domain.msh"])
 
     def test_no_registered_distribution_skips_the_linux_command(self):
         with (
+            # Ignore installer ready markers on the machine running the tests.
+            patch.object(flow_setup, "os", SimpleNamespace(name="nt", environ={})),
             patch.object(flow_setup.shutil, "which", return_value="wsl.exe"),
             patch.object(flow_setup.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, stdout=b"")) as probe,
         ):
             self.assertIsNone(flow_setup.wsl_solver())
         probe.assert_called_once()
+
+    def test_ports_are_found_again_only_when_unambiguous(self):
+        def face(ref, center, normal, area=1.0):
+            return {"ref": ref, "center_mm": center, "normal": normal, "area_mm2": area}
+
+        def saved(ref, center, normal):
+            return {"ref": ref, "center_mm": center, "normal": normal}
+
+        # Two openings on the -x block side, one on +x, plus channel walls.
+        faces = [
+            face("in2", [0, 1.2, 1], [-1, 0, 0]), face("out2", [10, 1.2, 1], [1, 0, 0]),
+            face("wall", [5, 0, 1], [0, -1, 0]), face("turn", [6, 3, 1], [-1, 0, 0]),
+        ]
+        previous = {"inlet": saved("in1", [0, 1, 1], [-1, 0, 0]), "outlet": saved("out2", [10, 1, 1], [1, 0, 0])}
+        self.assertEqual(flow_setup.match_ports(previous, faces), {
+            "inlet": {"ref": "in2", "match": "moved"}, "outlet": {"ref": "out2", "match": "same"}})
+        # A second opening on the same plane at a similar distance: ask again.
+        tied = faces + [face("in3", [0, 0.8, 1], [-1, 0, 0])]
+        self.assertEqual(flow_setup.match_ports(previous, tied), {"outlet": {"ref": "out2", "match": "same"}})
+        # Nothing faces the same way, or the nearest face moved too far.
+        self.assertEqual(flow_setup.match_ports({"inlet": saved("x", [0, 1, 1], [0, 0, 1])}, faces), {})
+        self.assertEqual(flow_setup.match_ports({"inlet": saved("x", [0, 9, 9], [-1, 0, 0])}, faces[:2]), {})
+        # Both roles landing on one face is dropped rather than guessed.
+        both = {"inlet": saved("a", [0, 1, 1], [-1, 0, 0]), "outlet": saved("b", [0, 1.1, 1], [-1, 0, 0])}
+        self.assertEqual(flow_setup.match_ports(both, faces[:2]), {})
+        for broken in (None, [], {"inlet": {"ref": 1}}, {"inlet": saved("x", [0, 0, float("nan")], [1, 0, 0])},
+                       {"inlet": saved("x", [0, 0, 0], [0, 0, 0])}):
+            self.assertEqual(flow_setup.match_ports(broken, faces), {})
+
+    def test_segment_plan_keeps_even_save_times_in_one_solver_run(self):
+        def plan(start, targets, boundaries, expected):
+            # (end time, write interval, beginTime)
+            for actual, value in zip(flow_setup.segment_plan(start, targets, boundaries), expected, strict=True):
+                self.assertAlmostEqual(actual, value, places=12)
+
+        plan(0, [0.01, 0.02, 0.03, 0.04], {0.04}, (0.04, 0.01, 0))
+        # An inlet change at 0.025 ends the run. After it the solver lands on
+        # the original 0.01 grid again because beginTime anchors the writes.
+        uneven = [0.01, 0.02, 0.025, 0.03, 0.04]
+        plan(0, uneven, {0.025, 0.04}, (0.02, 0.01, 0))
+        plan(0.02, uneven, {0.025, 0.04}, (0.025, 0.005, 0.02))
+        plan(0.025, uneven, {0.025, 0.04}, (0.04, 0.01, 0.02))
+        # A first save farther away than the spacing cannot share the grid.
+        plan(0.005, [0.02, 0.03, 0.04], {0.04}, (0.02, 0.015, 0.005))
+        # Rounded fixed-step save times: the even part runs together.
+        plan(0, [0.3, 0.7, 1.0], {1.0}, (0.7, 0.4, -0.1))
+        plan(0.7, [0.3, 0.7, 1.0], {1.0}, (1.0, 0.3, 0.7))
+
+    def test_reynolds_uses_inlet_hydraulic_diameter_and_peak_flow(self):
+        # 1.2 x 0.5 mm rectangle: Dh = 2ab/(a+b) = 0.70588 mm.
+        inlet = {"area_mm2": 0.6, "bounds_mm": [0, 1.6, 0.5, 0, 2.8, 1.0]}
+        water = dict(mode="steady", rho=1000, mu=0.001, inlet=inlet)
+        saved = flow_setup.reynolds(dict(water, inlet_speed_m_s=100 / 60 / 0.6))
+        self.assertEqual(saved["diameter_basis"], "rectangle")
+        self.assertAlmostEqual(saved["re"], 1000 * (100 / 36) * 0.0007058824 / 0.001, places=2)
+        self.assertEqual(saved["regime"], "laminar")
+
+        exact = flow_setup.reynolds(dict(water, inlet=dict(inlet, perimeter_mm=3.4), inlet_speed_m_s=15))
+        self.assertEqual(exact["diameter_basis"], "perimeter")
+        self.assertEqual(exact["regime"], "turbulent")
+
+        schedule = dict(water, mode="transient", inlet_speed_m_s=100 / 36,
+                        flow_schedule=[{"time_s": 0.1, "ml_min": 150}])
+        peak = flow_setup.reynolds(schedule)
+        self.assertAlmostEqual(peak["speed_m_s"], 150 / 36)
+        self.assertEqual(peak["regime"], "transitional")
+        self.assertEqual(flow_setup.reynolds(schedule, [400])["regime"], "turbulent")
+        self.assertIsNone(flow_setup.reynolds(dict(water, inlet={})))
+        # Only the turbulent range suggests k-omega SST; transitional stays laminar.
+        self.assertEqual((exact["flow_model"], exact["recommended_model"]), ("laminar", "kOmegaSST"))
+        self.assertEqual(peak["recommended_model"], "laminar")
+        self.assertEqual([flow_setup.recommended_flow_model(re) for re in (None, 1999, 3999, 4000)],
+                         ["laminar", "laminar", "laminar", "kOmegaSST"])
+
+    def test_rectangle_sides_of_the_inlet(self):
+        sides = flow_setup.rectangle_sides({"area_mm2": 2.0, "perimeter_mm": 6.0})
+        self.assertEqual([round(v, 9) for v in sides], [2, 1])
+        boxed = flow_setup.rectangle_sides({"area_mm2": 0.6, "bounds_mm": [0, 1.6, 0.5, 0, 2.8, 1.0]})
+        self.assertEqual([round(v, 9) for v in boxed], [1.2, 0.5])
+        # A circle of radius 1: its perimeter is too short for any rectangle of that area.
+        self.assertIsNone(flow_setup.rectangle_sides({"area_mm2": math.pi, "perimeter_mm": 2 * math.pi}))
+        self.assertIsNone(flow_setup.rectangle_sides({}))
+
+    def test_grid_convergence_index_of_three_grids(self):
+        # Spacing 1, 1.5, 2.25 (cells ∝ h⁻³) and a second-order error 100 + 2h².
+        cells = [11390.625, 3375, 1000]
+        levels = [(n, 100 + 2 * (11390.625 / n) ** (2 / 3)) for n in cells]
+        result = flow_setup.grid_convergence(reversed(levels))
+        self.assertEqual(result["status"], "monotonic")
+        self.assertAlmostEqual(result["order"], 2, places=6)
+        self.assertAlmostEqual(result["extrapolated"], 100, places=6)
+        self.assertAlmostEqual(result["gci_fine"], 125 * 2.5 / 102 / 1.25, places=6)
+        self.assertAlmostEqual(result["gci_medium"], 125 * 5.625 / 104.5 / 1.25, places=6)
+        # Unequal ratios still recover the order.
+        uneven = [(n, 50 - 3 * (8000 / n) ** (2 / 3)) for n in (8000, 2000, 900)]
+        self.assertAlmostEqual(flow_setup.grid_convergence(uneven)["order"], 2, places=5)
+        # A third-order fit is limited to order 2 for the error band.
+        steep = flow_setup.grid_convergence([(n, 100 + (11390.625 / n)) for n in cells])
+        self.assertAlmostEqual(steep["order"], 3, places=5)
+        self.assertEqual(steep["order_used"], 2)
+        self.assertGreater(steep["gci_fine"], 0)
+
+    def test_fluid_presets_are_accepted_and_unknown_ones_rejected(self):
+        body = {"mode": "steady", "rho": 1.3, "mu": 2e-5, "inlet_speed_m_s": 1, "outlet_pressure_pa": 0}
+        for fluid in ("oxygen", "nitrogen", "helium", "carbon_dioxide", "custom"):
+            self.assertEqual(flow_setup.parse_conditions({**body, "fluid": fluid})["fluid"], fluid)
+        with self.assertRaisesRegex(ValueError, "유체 종류"):
+            flow_setup.parse_conditions({**body, "fluid": "argon"})
+
+    def test_gdl_request_is_validated_and_adds_its_contact_face(self):
+        body = {"document": {}, "inlet_ref": "a", "outlet_ref": "b", "mode": "steady", "fluid": "air",
+                "rho": 1.2, "mu": 1.8e-5, "inlet_speed_m_s": 1, "outlet_pressure_pa": 0, "mesh_mm": 0.1,
+                "compute_backend": "cpu"}
+        setup, refs = flow_setup.parse(body)
+        self.assertNotIn("gdl", setup)
+        # Hex Dominant (snappyHexMesh) carries its boundary layer count.
+        snappy, _ = flow_setup.parse({**body, "mesh_method": "snappy-hex"})
+        self.assertEqual(snappy["boundary_layers"], 3)
+        self.assertEqual(flow_setup.parse({**body, "mesh_method": "snappy-hex", "boundary_layers": 0})[0]["boundary_layers"], 0)
+        with self.assertRaisesRegex(ValueError, "경계층"):
+            flow_setup.parse({**body, "mesh_method": "snappy-hex", "boundary_layers": 11})
+        thick, _ = flow_setup.parse({**body, "mesh_method": "snappy-hex", "layer_thickness_mm": 0.05})
+        self.assertEqual(thick["layer_thickness_mm"], 0.05)
+        self.assertNotIn("layer_thickness_mm", snappy)
+        with self.assertRaisesRegex(ValueError, "경계층 전체 두께"):
+            flow_setup.parse({**body, "mesh_method": "snappy-hex", "layer_thickness_mm": 0})
+        self.assertEqual(refs, ("a", "b"))
+        gdl = {"ref": "c", **flow_setup.GDL_DEFAULTS}
+        setup, refs = flow_setup.parse({**body, "gdl": gdl})
+        self.assertEqual(refs, ("a", "b", "c"))
+        self.assertEqual(setup["gdl"]["permeability_through_m2"], 5e-12)
+        for change, message in (({"compute_backend": "gpu-pressure"}, "CPU"), ({"flow_model": "kOmegaSST"}, "층류"),
+                                ({"gdl": {**gdl, "ref": "a"}}, "입구·출구와 다른"),
+                                ({"gdl": {**gdl, "thickness_mm": 0}}, "GDL 두께"),
+                                ({"gdl": {**gdl, "layers": 2}}, "셀 수"), ({"gdl": {"thickness_mm": 0.2}}, "맞닿는 면")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                flow_setup.parse({**body, "gdl": gdl, **change})
+        # Saved-mesh reruns keep the layer, so they keep its limits too.
+        with self.assertRaisesRegex(ValueError, "CPU"):
+            flow_setup.apply_conditions({**setup}, {**body, "compute_backend": "gpu-pressure"})
+        face = {"normal": [0, 0, 1], "center_mm": [15, 5, 3], "plane_bounds_mm": [0, 2, 3, 30, 8, 3]}
+        block = flow_setup.gdl_block({**setup, "gdl": {**setup["gdl"], "face": face}})
+        self.assertEqual((block["axis"], block["sign"], block["counts"]), (2, 1, [300, 60, 8]))
+        with self.assertRaisesRegex(ValueError, "너무 큽니다"):
+            flow_setup.gdl_block({**setup, "mesh_mm": 0.01, "gdl": {**setup["gdl"], "face": face}})
+
+    def test_grid_convergence_flags_unusable_refinements(self):
+        oscillating = flow_setup.grid_convergence([(27000, 100), (8000, 104), (1000, 98)])
+        self.assertEqual(oscillating["status"], "oscillatory")
+        self.assertAlmostEqual(oscillating["gci_fine"], 3)
+        growing = flow_setup.grid_convergence([(27000, 100), (8000, 99), (1000, 98.5)])
+        self.assertEqual(growing["status"], "diverging")
+        self.assertIsNone(growing["gci_fine"])
+        # Real 2 × 1 mm duct runs (2026-11-28): nearly equal changes, but the
+        # fine step is the larger refinement, so the results still converge slowly.
+        slow = flow_setup.grid_convergence([(27225, 10.0532), (7650, 9.4338), (2900, 8.8544)])
+        self.assertEqual(slow["status"], "monotonic")
+        self.assertLess(slow["order"], 1)
+        same = flow_setup.grid_convergence([(27000, 7), (8000, 7), (1000, 7)])
+        self.assertEqual((same["status"], same["gci_medium"]), ("converged", 0))
+        for bad in ([(27000, 1), (8000, 2)], [(8000, 1), (8000, 2), (1000, 3)], [(27000, 1), (8000, "x"), (1000, 3)]):
+            self.assertIsNone(flow_setup.grid_convergence(bad))
+
+    def test_flow_model_is_validated_and_kept_for_saved_meshes(self):
+        body = dict(mode="steady", fluid="water", rho=998, mu=0.001, inlet_speed_m_s=0.2, outlet_pressure_pa=0)
+        self.assertNotIn("flow_model", flow_setup.parse_conditions(body))
+        self.assertEqual(flow_setup.parse_conditions(dict(body, flow_model="kOmegaSST"))["flow_model"], "kOmegaSST")
+        with self.assertRaisesRegex(ValueError, "유동 모델"):
+            flow_setup.parse_conditions(dict(body, flow_model="kEpsilon"))
+        saved = dict(body, flow_model="kOmegaSST", mesh_mm=0.2)
+        self.assertEqual(flow_setup.apply_conditions(saved, {"inlet_speed_m_s": 5})["flow_model"], "kOmegaSST")
+        self.assertEqual(flow_setup.apply_conditions(saved, {"flow_model": "laminar"})["flow_model"], "laminar")
+        self.assertEqual(flow_setup.flow_model({}), "laminar")
 
     def test_adaptive_step_count_caps_delta_and_accepts_intermediate_flow_change(self):
         body = dict(mode="transient", fluid="water", rho=998, mu=0.001, inlet_speed_m_s=0.2,
@@ -67,3 +243,19 @@ class RuntimeSetupTest(unittest.TestCase):
                                                        "flow_schedule": []})
         self.assertEqual(fixed["step_count"], 20)
         self.assertNotIn("requested_step_count", fixed)
+
+    def test_contour_count_sets_output_times_independently_of_solver_steps(self):
+        body = dict(mode="transient", fluid="water", rho=998, mu=0.001, inlet_speed_m_s=0.2,
+                    outlet_pressure_pa=0, end_time_s=1, step_count=10, save_count=3)
+        adaptive = flow_setup.parse_conditions(dict(body, time_step_mode="adaptive"))
+        self.assertEqual(flow_setup.contour_times(adaptive), [1 / 3, 2 / 3, 1])
+        self.assertTrue(adaptive["live"])
+        fixed = flow_setup.parse_conditions(dict(body, time_step_mode="fixed"))
+        self.assertEqual([round(t, 2) for t in flow_setup.contour_times(fixed)], [0.3, 0.7, 1])
+        with self.assertRaisesRegex(ValueError, "고정 솔버 스텝 수 이하"):
+            flow_setup.parse_conditions(dict(body, time_step_mode="fixed", save_count=11))
+        with self.assertRaisesRegex(ValueError, "중 하나를 지정"):
+            flow_setup.parse_conditions(dict(body, save_interval_s=0.1))
+        restored = flow_setup.apply_conditions(adaptive, {"save_count": None, "save_interval_s": 0.25})
+        self.assertNotIn("save_count", restored)
+        self.assertEqual(flow_setup.contour_times(restored), [0.25, 0.5, 0.75, 1])

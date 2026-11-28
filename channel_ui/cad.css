@@ -120,6 +120,11 @@ h1, h2, p, dl, dd, ol { margin: 0; }
 .exports h2 { margin-bottom: 2px; }
 .exports button { text-align: start; }
 .exports p { padding-block: 3px; }
+.extract-toggle.active { border-color: var(--accent); color: var(--accent); background: var(--accent-field); }
+.port-extractor { display: grid; gap: 6px; padding: 8px; border: 1px solid #3d526b; border-radius: 6px; }
+.port-extractor #cap-list { display: grid; gap: 4px; font-size: .78rem; }
+.extract-actions { display: flex; gap: 6px; }
+.extract-actions button { flex: 1; text-align: center; }
 
 .scene { display: flex; flex-direction: column; position: relative; }
 .scene-header { background: #172230; }
@@ -174,6 +179,16 @@ h1, h2, p, dl, dd, ol { margin: 0; }
 .origin-label::before { content: ''; position: absolute; top: 50%; left: -10px; width: 6px; height: 6px; border-radius: 50%; background: #bfcee2; transform: translate(-50%, -50%); }
 .origin-label[data-side="left"] { transform: translate(calc(-100% - 10px), -50%); }
 .origin-label[data-side="left"]::before { left: calc(100% + 10px); }
+.grid-rulers { position: absolute; inset: 0; z-index: 1; overflow: hidden; pointer-events: none; }
+.grid-rulers span { position: absolute; transform: translate(-50%, 4px); padding: 0 3px; border-radius: 3px; background: #0d1825b8;
+  font: 600 .68rem/1.3 ui-monospace, Consolas, monospace; white-space: nowrap; }
+.grid-rulers span[data-axis="x"] { color: #ffb3b8; }
+.grid-rulers span[data-axis="y"] { color: #9fe3b9; transform: translate(6px, -50%); }
+/* Window selection (drag right) is solid, crossing selection (drag left) dashed. */
+.select-box { position: absolute; z-index: 3; border: 1px solid #8dc6fc; background: #8dc6fc22; pointer-events: none; }
+.select-box[data-mode="crossing"] { border-style: dashed; border-color: #8fe3b4; background: #8fe3b41f; }
+.grid-scale { position: absolute; z-index: 2; top: 8px; right: 9px; padding: 4px 7px; border: 1px solid #314761; border-radius: 5px;
+  background: #101c2de8; color: #b8cce4; font: 600 .7rem/1.3 ui-monospace, Consolas, monospace; pointer-events: none; white-space: nowrap; }
 .snap-marker { width: 11px; height: 11px; border: 1.5px solid #71ecdf; border-radius: 50%; box-shadow: 0 0 0 2px #0c1e2bcb; }
 .depth-dimension { padding: 3px 6px; border: 1px solid #527494; border-radius: 4px; background: #102238f5; color: #d6eaff; }
 .sketch-cursor-values { position: absolute; z-index: 4; padding: 5px 8px; border: 1px solid #527494; border-radius: 5px; background: #102238f5; color: #d6eaff; font: 600 .76rem/1.45 ui-monospace, Consolas, monospace; white-space: pre; pointer-events: none; }

@@ -5,7 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
-from flow_setup import DEFAULT_MESH_METHOD, HEX_MESH_METHODS, require_mesh_method
+from flow_setup import DEFAULT_MESH_METHOD, HEX_MESH_METHODS, SNAPPY_METHOD, require_mesh_method
 
 
 MAX_CELLS = 500_000
@@ -102,6 +102,8 @@ def build_mesh(gmsh, setup):
     outlet = match_face(gmsh, surfaces, setup["outlet"], "출구")
     if inlet == outlet:
         raise ValueError("입구와 출구는 서로 다른 면이어야 합니다.")
+    if method == SNAPPY_METHOD:
+        return snappy_surface(gmsh, volume, surfaces, inlet, outlet, size)
     if method in HEX_MESH_METHODS:
         from cfd_sweep import generate
         return generate(gmsh, {**setup, "mesh_method": method}, surfaces, volume, inlet, outlet,
@@ -146,6 +148,59 @@ def build_mesh(gmsh, setup):
         "outlet_area_mm2": occ.getMass(2, outlet),
         "volume_mm3": volume_mm3,
         "quality_min_sicn": quality,
+    }
+
+
+def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size):
+    """Named STL surface (metres) and an inside point for snappyHexMesh.
+
+    The STL has one solid per boundary (inlet, outlet, walls). The inside
+    point is the centroid of the largest tetrahedron of a coarse volume mesh,
+    so it lies inside even for U-shaped or branched fluid volumes.
+    """
+    occ = gmsh.model.occ
+    walls = [tag for tag in surfaces if tag not in (inlet, outlet)]
+    if not walls:
+        raise ValueError("입구와 출구 외에 유체 체적의 벽면이 필요합니다.")
+    volume_mm3 = positive_number(occ.getMass(3, volume), "유체 체적")
+    if volume_mm3 / size**3 > ESTIMATED_CELL_LIMIT:
+        raise ValueError("예상 격자 수가 너무 큽니다. 목표 셀 크기(mm)를 키우세요.")
+    for number, (name, tags) in enumerate((("inlet", [inlet]), ("outlet", [outlet]), ("walls", walls)), 1):
+        gmsh.model.addPhysicalGroup(2, tags, number, name)
+    gmsh.model.addPhysicalGroup(3, [volume], 4, "fluid")
+    # Surface triangles follow the target size and curvature; the volume mesh
+    # only has to find an inside point, so it may be coarse.
+    gmsh.option.setNumber("Mesh.MeshSizeMax", size)
+    gmsh.model.mesh.generate(2)
+    gmsh.option.setNumber("Mesh.StlOneSolidPerSurface", 2)
+    gmsh.write("domain.stl")
+    gmsh.option.setNumber("Mesh.MeshSizeMax", 4 * size)
+    gmsh.model.mesh.generate(3)
+    _, labels, nodes = gmsh.model.mesh.getElements(3, volume)
+    if not len(labels) or not len(labels[0]):
+        raise ValueError("유체 체적 안쪽 점을 찾지 못했습니다. 형상을 확인하세요.")
+    tags, coordinates, _ = gmsh.model.mesh.getNodes()
+    position = {int(tag): coordinates[3 * i:3 * i + 3] for i, tag in enumerate(tags)}
+    best, inside = -1.0, None
+    corners = list(map(int, nodes[0]))
+    for start in range(0, len(corners), 4):
+        a, b, c, d = (position[node] for node in corners[start:start + 4])
+        u, v, w = ([p - q for p, q in zip(point, a)] for point in (b, c, d))
+        size6 = abs(u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]))
+        if size6 > best:
+            best, inside = size6, [sum(axis) / 4 for axis in zip(a, b, c, d)]
+    bounds = list(gmsh.model.getBoundingBox(3, volume))
+    return {
+        "method": SNAPPY_METHOD,
+        "mesh_mm": size,
+        # Until snappyHexMesh runs: about one hexahedron per target cube.
+        "cells": max(1, round(volume_mm3 / size**3)),
+        "cells_estimated": True,
+        "inside_mm": inside,
+        "bounds_mm": bounds,
+        "inlet_area_mm2": occ.getMass(2, inlet),
+        "outlet_area_mm2": occ.getMass(2, outlet),
+        "volume_mm3": volume_mm3,
     }
 
 
