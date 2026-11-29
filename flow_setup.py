@@ -146,7 +146,11 @@ def environment(demo):
             backend, version = "wsl", "14"
             solver_problems = []
         else:
-            solver_problems = ["Windows의 기본 WSL 배포판에서 OpenFOAM Foundation v14를 찾지 못했습니다."]
+            solver_problems = ["WSL에서 OpenFOAM Foundation v14를 찾지 못했습니다." + (
+                " 시작 메뉴의 'FlowForm - OpenFOAM setup'을 실행하면 WSL·Ubuntu·OpenFOAM을 차례로 설치합니다"
+                "(Windows 재시작이 필요하면 재시작 후 자동으로 이어집니다)."
+                if os.environ.get("FLOWFORM_INSTALLED") == "1" else ""
+            )]
     return {
         "version": version, "commands": commands, "solver_ready": backend is not None,
         "solver_backend": backend, "solver_problems": solver_problems,

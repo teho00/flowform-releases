@@ -235,7 +235,7 @@ python -m pip install -r requirements-desktop.txt
 python desktop.py --port 8766 --runs-dir .\runs
 ```
 
-Microsoft Edge WebView2 Runtime이 설치되어 있어야 합니다. 이 PC의 **FlowForm.lnk**는 기존 해석 기록 폴더와 설치된 Python 환경을 사용합니다. 이미 같은 포트에서 FlowForm이 실행되고 있으면 그 서비스에 연결합니다. 새로 시작한 서비스도 Windows 창을 닫은 뒤 계산을 계속할 수 있습니다.
+Microsoft Edge WebView2 Runtime이 설치되어 있어야 합니다. 이 PC의 **FlowForm.lnk**는 기존 해석 기록 폴더와 설치된 Python 환경을 사용합니다. 이미 같은 포트에서 FlowForm이 실행되고 있으면 그 서비스에 연결합니다. 새로 시작한 서비스도 Windows 창을 닫은 뒤 계산을 계속할 수 있습니다. 창(WebView2)이 화면을 불러오지 못하면 기본 브라우저로 자동 전환하고 원인을 프로필 폴더의 desktop.log에 남깁니다(installer/README.md).
 
 Windows 창의 CAD 자동 저장 공간은 Chrome과 별개입니다. Chrome에서 만든 CAD는 **프로젝트 저장**으로 JSON을 내보낸 뒤 Windows 창의 **프로젝트 열기**로 가져옵니다. CFD 실행 기록은 연결한 로컬 서비스에서 공통으로 불러옵니다.
 

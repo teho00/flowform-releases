@@ -10,7 +10,11 @@
 
 버전 형식은 `주.부.패치`입니다. 호환성을 깨는 변경은 주 버전, 주요 기능 추가와 작업공간 개편은 부 버전, 작은 수정은 패치 버전으로 구분합니다. 공개 버전은 중복 사용하지 않습니다.
 
-현재 버전은 `0.4.1`입니다. GitHub 태그는 `v0.4.1`, 릴리스 제목은 `FlowForm v0.4.1 — 설치 오류 수정, 실행 기록 요약, 예상 총 대기 시간`, 설치 파일은 `FlowForm-0.4.1-Windows-x64-Setup.exe`, 소스 파일은 `FlowForm-0.4.1-Source.zip`입니다.
+현재 버전은 `0.4.2`입니다. GitHub 태그는 `v0.4.2`, 릴리스 제목은 `FlowForm v0.4.2 — 검은 창 자동 우회, OpenFOAM 설치 한 번에`, 설치 파일은 `FlowForm-0.4.2-Windows-x64-Setup.exe`, 소스 파일은 `FlowForm-0.4.2-Source.zip`입니다.
+
+처음 설치하는 PC(OpenFOAM 준비 표식 `openfoam14-cpu.ready`가 없는 PC)는 마지막 화면에서 OpenFOAM 설치 도우미가 기본으로 켜져 있습니다. 도우미(`setup-openfoam.ps1`)는 WSL → Ubuntu 24.04 → OpenFOAM v14를 차례로 설치합니다. Windows 재시작이 필요하면 HKCU RunOnce(`FlowFormOpenFOAMSetup`)에 자신을 등록하고 재시작 여부를 묻습니다. 재시작은 최대 2회까지 시도하고, 그 뒤에는 BIOS 가상화 확인 안내를 띄웁니다.
+
+앱 창(WebView2)이 30초 안에 페이지를 불러오지 못하거나 WebView2 시작 오류를 보고하면, `desktop.py`가 기본 브라우저로 엽니다. 원인은 `desktop.log`에, 이 버전의 브라우저 모드는 `browser-mode.json`에 기록됩니다. 새 버전에서는 창을 다시 시도합니다. 브라우저 모드에는 업데이트 버튼이 없으므로, 실행할 때 새 버전이 있을 때만 설치를 묻습니다.
 
 설치·제거 프로그램은 시작할 때 설치 폴더의 runtime에서 실행 중인 FlowForm 프로세스(창을 닫아도 남는 8876 서버 포함)를 먼저 끝냅니다(v0.4.1부터). 그 전 버전의 제거 프로그램은 이 처리가 없으므로, 제거가 막히면 PC를 다시 시작하거나 새 설치 파일을 그 위에 실행합니다.
 

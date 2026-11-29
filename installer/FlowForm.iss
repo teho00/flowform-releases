@@ -57,7 +57,7 @@ Name: "{autodesktop}\FlowForm"; Filename: "{app}\runtime\pythonw.exe"; Parameter
 Type: files; Name: "{autodesktop}\FlowForm (설치판).lnk"
 
 [Run]
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\app\setup-openfoam.ps1"""; Description: "{cm:SetupSolver}"; Flags: postinstall skipifsilent unchecked nowait
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\app\setup-openfoam.ps1"""; Description: "{cm:SetupSolver}"; Flags: postinstall skipifsilent nowait; Check: NeedsOpenFOAM
 Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\installed_launch.py"""; WorkingDir: "{app}"; Description: "{cm:LaunchApp}"; Flags: postinstall skipifsilent nowait
 
 Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\installed_launch.py"""; WorkingDir: "{app}"; Flags: nowait; Check: IsFlowFormUpdate
@@ -74,6 +74,13 @@ begin
       Result := True;
       exit;
     end;
+end;
+
+// 처음 설치하는 PC는 마지막 화면에서 OpenFOAM 설치 도우미가 기본으로 켜져 있습니다.
+// 도우미가 확인을 마쳐 준비 표식이 있으면 선택지를 보이지 않습니다(시작 메뉴에서 다시 실행 가능).
+function NeedsOpenFOAM: Boolean;
+begin
+  Result := not FileExists(ExpandConstant('{localappdata}\FlowFormInstalled\openfoam14-cpu.ready'));
 end;
 
 function HasRuntime(Hive: Integer): Boolean;
@@ -104,6 +111,7 @@ end;
 function InitializeUninstall: Boolean;
 begin
   StopFlowForm;
+  RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\RunOnce', 'FlowFormOpenFOAMSetup');
   Result := True;
 end;
 

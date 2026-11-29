@@ -218,5 +218,26 @@ class AppIntegrationTest(unittest.TestCase):
                 self.assertEqual(listing["runs"], [])
 
 
+class DesktopFallbackTest(unittest.TestCase):
+    def test_browser_mode_is_remembered_per_app_version(self):
+        sys.path.insert(0, str(APP.parent))
+        import desktop
+
+        with tempfile.TemporaryDirectory() as folder:
+            original = desktop.PROFILE
+            desktop.PROFILE = Path(folder)
+            try:
+                self.assertFalse(desktop.browser_mode_for("0.4.2"))
+                desktop.remember_browser_mode("0.4.2", "WebView2 initialization failed")
+                self.assertTrue(desktop.browser_mode_for("0.4.2"))
+                # An update retries the window; the work-folder app (no version) is tracked separately.
+                self.assertFalse(desktop.browser_mode_for("0.4.3"))
+                self.assertFalse(desktop.browser_mode_for(None))
+                (Path(folder) / desktop.BROWSER_MODE).write_text("{broken", encoding="utf-8")
+                self.assertFalse(desktop.browser_mode_for("0.4.2"))
+            finally:
+                desktop.PROFILE = original
+
+
 if __name__ == "__main__":
     unittest.main()

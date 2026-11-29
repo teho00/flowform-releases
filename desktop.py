@@ -3,10 +3,12 @@
 import argparse
 import ctypes
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Event
 import time
 import traceback
 from urllib.error import URLError
@@ -49,13 +51,79 @@ def ensure_server(url, port, runs_dir):
     raise RuntimeError(f"로컬 해석 서비스를 시작할 수 없습니다.\n{log_path}")
 
 
-def main():
-    import webview
+WINDOW_TIMEOUT = 30  # seconds for the page to finish loading inside WebView2
+BROWSER_MODE = "browser-mode.json"
 
+
+def message_box(text, flags=0x40):
+    return ctypes.windll.user32.MessageBoxW(None, text, "FlowForm", flags | 0x10000)
+
+
+def write_log(text):
+    with (PROFILE / "desktop.log").open("a", encoding="utf-8") as output:
+        output.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n")
+
+
+def browser_mode_for(app_version):
+    """True when this version already failed to show its window on this PC.
+
+    A new app version tries the window again (the failure may have been fixed).
+    Delete browser-mode.json in the profile folder to retry the window by hand.
+    """
+    try:
+        data = json.loads((PROFILE / BROWSER_MODE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("app_version") == (app_version or "dev")
+
+
+def remember_browser_mode(app_version, reason):
+    (PROFILE / BROWSER_MODE).write_text(json.dumps({
+        "app_version": app_version or "dev", "reason": reason,
+        "since": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }, ensure_ascii=False), encoding="utf-8")
+
+
+def open_in_browser(url, page):
+    import webbrowser
+
+    webbrowser.open(f"{url}/{page}")
+
+
+def quiet_update_check(release_config, url):
+    """In browser mode there is no update button, so offer new versions at launch."""
+    from update_client import check_for_update
+
+    # Only a new version is worth interrupting for; "up to date" and offline errors go to the log.
+    check_for_update(
+        release_config, PROFILE, url,
+        lambda text: write_log("update check: " + text.replace("\n", " ")),
+        lambda text: message_box(text, 0x24) == 6,
+        lambda: None,
+    )
+
+
+class WebViewErrors(logging.Handler):
+    """pywebview reports a failed WebView2 start only to its logger; keep it for desktop.log."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.messages = []
+        self.failed = Event()
+
+    def emit(self, record):
+        message = self.format(record)
+        self.messages.append(message)
+        if "initialization failed" in message:
+            self.failed.set()
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--runs-dir", type=Path, default=ROOT / "runs")
     parser.add_argument("--page", choices=("flow", "cad"), default="flow")
+    parser.add_argument("--browser", action="store_true", help="창 대신 기본 브라우저로 엽니다.")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port 값은 1~65535 범위여야 합니다.")
@@ -75,6 +143,16 @@ def main():
             if isinstance(installed_version, str):
                 title = f"FlowForm v{installed_version} · CAD & CFD"
 
+    if args.browser or browser_mode_for(installed_version):
+        open_in_browser(url, args.page)
+        if release_config.is_file():
+            quiet_update_check(release_config, url)
+        return
+
+    import webview
+
+    errors = WebViewErrors()
+    logging.getLogger("pywebview").addHandler(errors)
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FlowForm.CadCfd")
     webview.settings["ALLOW_DOWNLOADS"] = True
     api = AppApi(release_config, url, installed_version if release_config.is_file() else None)
@@ -91,8 +169,36 @@ def main():
         window.native.Icon = Icon(str(ROOT / "channel_ui" / "flowform.ico"))
 
     window.events.before_show += configure_native_window
+    loaded = Event()
+    window.events.loaded += loaded.set
+    fallback = []
+
+    def watch_window():
+        # A WebView2 that cannot start leaves only the dark background color, with no
+        # error on screen. If the page never loads, switch to the default browser.
+        deadline = time.monotonic() + WINDOW_TIMEOUT
+        while not loaded.is_set() and not errors.failed.is_set() and time.monotonic() < deadline:
+            loaded.wait(0.2)
+        if loaded.is_set():
+            return
+        reason = " | ".join(errors.messages) or f"{WINDOW_TIMEOUT}초 안에 화면을 불러오지 못함"
+        write_log("window fallback to browser: " + reason)
+        remember_browser_mode(installed_version, reason)
+        fallback.append(reason)
+        window.destroy()
+
     # Use a separate persistent profile for project autosave and workspace preferences.
-    webview.start(gui="edgechromium", private_mode=False, storage_path=str(PROFILE / "WebView2"))
+    webview.start(watch_window, gui="edgechromium", private_mode=False, storage_path=str(PROFILE / "WebView2"))
+    if fallback:
+        open_in_browser(url, args.page)
+        message_box(
+            "FlowForm 창(Microsoft WebView2)이 화면을 표시하지 못해 기본 브라우저로 열었습니다.\n"
+            "다음부터는 브라우저로 바로 열리고, 새 버전으로 업데이트하면 창을 다시 시도합니다.\n"
+            "실행 중에는 브라우저 탭을 닫아도 해석이 계속됩니다.\n\n"
+            f"원인 기록: {PROFILE / 'desktop.log'}"
+        )
+        if release_config.is_file():
+            quiet_update_check(release_config, url)
 
 
 class AppApi:
