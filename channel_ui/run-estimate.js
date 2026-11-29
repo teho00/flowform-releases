@@ -13,6 +13,15 @@ const DEFAULT_SPEED = {
   'gpu-pressure': {transient: {intercept_s: 0.006, per_cell_s: 1.85e-6}, steady: {intercept_s: 0.003, per_cell_s: 1.1e-6}},
   cpu: {transient: {intercept_s: 0.003, per_cell_s: 1.77e-6}, steady: {intercept_s: 0.003, per_cell_s: 1.1e-6}},
 };
+// Waiting outside the solver (meshing, gmshToFoam, checkMesh, GDL merge,
+// post-processing and contour fields) before this PC has finished runs of the
+// kind. Median-based fits of this PC's runs on 2026-11-29 (app.fit_overhead):
+// Gmsh 15 runs 2,900-93,626 cells, saved mesh 14 runs, snappyHexMesh 4 runs.
+const DEFAULT_OVERHEAD = {
+  gmsh: {intercept_s: 8.6, per_cell_s: 1.0e-4},
+  reuse: {intercept_s: 11, per_cell_s: 1.15e-4},
+  snappy: {intercept_s: 27, per_cell_s: 1.7e-4},
+};
 // k-ω SST solves two more transport equations per step. Until this PC has SST
 // runs, steps are taken as this much slower than laminar ones.
 const TURBULENT_STEP_FACTOR = 1.4;
@@ -79,6 +88,18 @@ export function estimateCells({method, sizeMm, volumeMm3, sweepCells}) {
   return Math.max(1, Math.round(method?.startsWith('hex-') || method === 'snappy-hex' ? hexCells : 6 * hexCells));
 }
 
+/** Waiting-time fit key, the same as app.overhead_key. */
+export function overheadKey(reuseMesh, meshMethod) {
+  if (reuseMesh) return 'reuse';
+  return meshMethod === 'snappy-hex' ? 'snappy' : 'gmsh';
+}
+
+function overheadSeconds(speed, key, cells) {
+  const learned = speed?.overhead?.[key] ?? null;
+  const fit = learned ?? DEFAULT_OVERHEAD[key] ?? DEFAULT_OVERHEAD.gmsh;
+  return {seconds: fit.intercept_s + fit.per_cell_s * cells, learned};
+}
+
 function stepSeconds(speed, backend, mode, flowModel, cells) {
   const learned = speed?.backends?.[backend]?.[speedMode(mode, flowModel)];
   const factor = learned || !flowModel || flowModel === 'laminar' ? 1 : TURBULENT_STEP_FACTOR;
@@ -111,7 +132,8 @@ export function estimateRun(input) {
   const settleTime = Math.max(3 * (throughTime ?? 0), viscousTime ?? 0) || null;
   const turbulent = input.model === 'kOmegaSST';
   const step = stepSeconds(input.speedStats, backend, mode, input.model, cells);
-  const result = {cells, cellsExact: Boolean(input.cellsExact), throughTime, settleTime, step, warnings: []};
+  const overhead = overheadSeconds(input.speedStats, input.overheadKey ?? 'gmsh', cells);
+  const result = {cells, cellsExact: Boolean(input.cellsExact), throughTime, settleTime, step, overhead, warnings: []};
   if (turbulent) {
     // With wall layers the wall cell is the first layer (flow_setup.first_layer_mm).
     result.yPlus = firstCellYPlus({speed, rho, mu, hydraulicDiameterMm: input.hydraulicDiameterMm,
@@ -143,6 +165,8 @@ export function estimateRun(input) {
       iterations: typical, iterationsLearned: Boolean(learnedIterations), maxIterations: STEADY_MAX_ITERATIONS,
       seconds: typical * step.seconds, maxSeconds: STEADY_MAX_ITERATIONS * step.seconds,
     });
+    result.totalSeconds = result.seconds + overhead.seconds;
+    result.maxTotalSeconds = result.maxSeconds + overhead.seconds;
     return result;
   }
 
@@ -164,6 +188,7 @@ export function estimateRun(input) {
   }
   Object.assign(result, {deltaT, baseStep, courantStep, steps, limitedBy, courant,
     saves: input.saves, seconds: steps * step.seconds});
+  result.totalSeconds = result.seconds + overhead.seconds;
 
   if (courant !== null && courant > 1) {
     result.diverges = true;

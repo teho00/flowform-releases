@@ -234,8 +234,15 @@
           </form>
         </section>
         <section class="card panel" data-page="history" aria-labelledby="history-title">
-          <h2 id="history-title">실행 기록</h2>
-          <label><input type="checkbox" id="archived-runs"> 삭제된 기록 보기</label>
+          <div class="history-top">
+            <h2 id="history-title">Run History (실행 기록)</h2>
+            <label class="history-toggle"><input type="checkbox" id="archived-runs"> 삭제된 기록 보기</label>
+          </div>
+          <div class="history-storage">
+            <span id="storage-summary" class="subtle"></span>
+            <button type="button" id="storage-compact" hidden title="완료된 실행에서 결과 화면이 읽지 않는 중간 시점 폴더를 지웁니다. 결과·컨투어·격자는 그대로입니다.">Clean Up (기록 정리)</button>
+          </div>
+          <p class="subtle history-hint">카드를 누르면 그 실행의 결과(격자만 만든 실행은 격자)를 엽니다. 형상·조건이 같은 실행은 <b>비교</b>에 체크해 아래 설계 비교 표에서 나란히 봅니다.</p>
           <p id="history-empty" class="subtle">저장된 실행이 없습니다.</p>
           <ul id="history-list" class="history" aria-label="실행 목록"></ul>
         </section>
@@ -375,9 +382,7 @@
             </div>
           </div>
           <p id="run-description" class="subtle">입구와 출구를 지정한 뒤 격자를 생성하거나 유동해석을 실행하세요.</p>
-          <div class="review-tools" id="run-management" hidden><label>실행 이름 <input id="run-name" maxlength="80"></label>
-            <button type="button" id="rename-run">이름 저장</button>
-            <span id="run-version"></span></div>
+          <div class="review-tools" id="run-management" hidden><span id="run-version"></span></div>
           <ol id="flow-stages" class="steps" aria-label="실행 단계">
             <li data-stage="prepare"><span>케이스 생성</span><small>대기</small></li>
             <li data-stage="mesh"><span>격자 생성</span><small>대기</small></li>

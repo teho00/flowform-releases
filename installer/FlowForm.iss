@@ -85,11 +85,34 @@ begin
     and (V <> '') and (V <> '0.0.0.0');
 end;
 
+// 창을 닫아도 설치판 서버(포트 8876)가 백그라운드에 남을 수 있습니다.
+// 이 프로세스가 설치 폴더의 runtime 파일을 잡고 있으면 덮어쓰기·제거가 실패하므로 먼저 끝냅니다.
+procedure StopFlowForm;
+var
+  ResultCode: Integer;
+  Runtime: String;
+begin
+  Runtime := ExpandConstant('{app}\runtime\');
+  StringChangeEx(Runtime, '''', '''''', True);
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoLogo -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Process | ' +
+    'Where-Object { $_.ExecutablePath -like ''' + Runtime + '*'' } | ' +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  StopFlowForm;
+  Result := True;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
   Result := '';
+  StopFlowForm;
   if HasRuntime(HKLM32) or HasRuntime(HKCU) then exit;
   ExtractTemporaryFile('MicrosoftEdgeWebview2Setup.exe');
   if not Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install',

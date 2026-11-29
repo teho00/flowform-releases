@@ -1,6 +1,6 @@
 import {createViewport, formatCount, formatDisplayNumber} from '/cad-view.js';
 import {createContourPanel} from '/contour-view.js';
-import {estimateCells, estimateRun, formatClock, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides} from '/run-estimate.js';
+import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides} from '/run-estimate.js';
 import {CUSTOM_FLUID, FLUIDS as fluidModels, fluidProperties} from '/fluid-properties.js';
 
 const byId = (id) => document.getElementById(id);
@@ -534,6 +534,8 @@ function estimateInput(prefix) {
     saves: transient ? contourSaveCount(prefix, end, stepCount) : null,
     lastChange: Math.max(0, ...schedule.filter(row => row.time >= 0).map(row => row.time)),
     speedStats: environment?.solver_speed,
+    // The saved-mesh form solves an existing mesh; the new-run form meshes first.
+    overheadKey: overheadKey(Boolean(prefix), prefix ? null : byId('mesh-method').value),
   };
 }
 
@@ -562,7 +564,10 @@ function updateEstimate(prefix) {
   const tone = estimate.warnings.length ? 'warning' : '';
   panel.dataset.tone = tone;
   const transient = input.mode === 'transient';
-  const rows = [];
+  const overheadNote = {reuse: '저장 격자 변환', snappy: 'snappyHexMesh 격자 생성', gmsh: 'Gmsh 격자 생성'}[input.overheadKey]
+    + '·검사·후처리 약 ' + formatClock(estimate.overhead.seconds).replace('약 ', '')
+    + (estimate.overhead.learned ? ' (이 PC 기록 ' + estimate.overhead.learned.runs + '건)' : ' (기준 측정값)');
+  const rows = [['Estimated Total Wait (예상 총 대기 시간)', formatClock(estimate.totalSeconds), overheadNote + ' 포함']];
   if (transient) {
     const stepNote = {
       courant: '기준 ' + formatCount(input.stepCount) + '스텝보다 많음 · Courant 수 제한',
@@ -616,11 +621,12 @@ function updateEstimate(prefix) {
     ? '계산 시간은 이 PC의 ' + backendNames[input.backend] + ' ' + mode + ' 해석 기록 ' + learned.runs + '건 기준입니다'
     : '현재 솔버 설정으로 끝난 ' + backendNames[input.backend] + ' ' + mode + ' 해석 기록이 아직 없어 '
       + (sst ? '층류 기준 측정값의 1.4배로 ' : '기준 측정값으로 ') + '추정했습니다')
-    + ' (셀당 ' + Number((estimate.step.perCell * 1e6).toPrecision(2)) + ' µs/' + (transient ? '스텝' : '반복') + ', 격자 생성·변환·후처리 제외).'
+    + ' (셀당 ' + Number((estimate.step.perCell * 1e6).toPrecision(2)) + ' µs/' + (transient ? '스텝' : '반복') + '). 총 대기 시간에는 격자 생성·변환·후처리 시간을 더했습니다.'
     + (learned && estimate.cells > 3 * learned.max_cells
       ? ' 기록된 가장 큰 격자(' + formatCount(learned.max_cells) + '셀)보다 커서 오차가 클 수 있습니다.' : '')
     + (transient ? ' 국소 최대 속도를 평균의 ' + PEAK_SPEED_FACTOR + '배로 본 근사치입니다.' : '');
-  summary.textContent = '예상 계산 시간 ' + formatClock(estimate.seconds)
+  summary.textContent = '예상 총 대기 시간 ' + formatClock(estimate.totalSeconds)
+    + ' (계산 ' + formatClock(estimate.seconds).replace('약 ', '') + ')'
     + (transient ? ' · 계산 ' + (estimate.limitedBy === 'fixed' ? '' : '약 ') + roughCount(estimate.steps) + '스텝' : '')
     + (estimate.warnings.length ? ' · ' + (prefix ? '아래 실행 예상' : 'Estimate 탭') + '의 주의 ' + estimate.warnings.length + '건' : '');
   summary.dataset.tone = tone;
@@ -944,9 +950,118 @@ function chooseRun(id, method) {
   showRun(null);
 }
 
+// History cards: what was solved (shape), how (conditions) and what came out (results).
+const meshShortNames = {'gmsh-tetra': '사면체', 'tetra-hxt': '사면체 HXT', 'hex-sweep': '육면체 스윕',
+  'hex-dominant': '스윕+프리즘', 'snappy-hex': '헥스 도미넌트'};
+let renamingRun = null;
+
+const shortFluid = key => (fluidModels[key]?.name.match(/\((.+)\)/)?.[1]) ?? (key === 'custom' ? '직접 입력 유체' : key ?? '');
+
+function runTitle(run) {
+  return run.label || run.setup?.project_name || '이름 없는 실행';
+}
+
+function runWhen(run) {
+  const date = new Date(run.created_at);
+  if (Number.isNaN(date.valueOf())) return '';
+  return (date.getMonth() + 1) + '/' + date.getDate() + ' ' + String(date.getHours()).padStart(2, '0') + ':'
+    + String(date.getMinutes()).padStart(2, '0');
+}
+
+function shapeFacts(run) {
+  const brief = run.brief ?? {};
+  const setup = run.setup ?? {};
+  const parts = [];
+  const inlet = inletSizeText(setup.inlet, brief.inlet_sides_mm ?? undefined);
+  if (inlet) parts.push(inlet);
+  if (brief.volume_mm3 > 0) parts.push('체적 ' + format(brief.volume_mm3, 'mm³'));
+  const method = brief.mesh_method ?? setup.mesh_method;
+  parts.push((meshShortNames[method] ?? '격자') + ' ' + format(setup.mesh_mm, 'mm')
+    + (brief.cells > 0 ? ' · ' + formatCount(brief.cells) + '셀' : '')
+    + (run.source_mesh_id ? ' (저장 격자)' : ''));
+  return parts.join(' · ');
+}
+
+function conditionFacts(run) {
+  const setup = run.setup ?? {};
+  const brief = run.brief ?? {};
+  if (run.mesh_only || setup.mesh_only) return '격자만 생성';
+  const parts = [shortFluid(setup.fluid),
+    (setup.mode === 'transient' ? '비정상' : '정상') + ' ' + (setup.flow_model === 'kOmegaSST' ? 'k-ω SST' : '층류')];
+  if (brief.flow_ml_min > 0) parts.push(format(brief.flow_ml_min, 'mL/min') + ' (' + format(brief.mean_speed_m_s, 'm/s') + ')');
+  else if (setup.inlet_speed_m_s > 0) parts.push('입구 ' + format(setup.inlet_speed_m_s, 'm/s'));
+  if (brief.re > 0) parts.push('Re ' + format(brief.re));
+  if (setup.mode === 'transient' && setup.end_time_s > 0) parts.push(format(setup.end_time_s, 's') + '까지');
+  if (setup.gdl) parts.push('GDL ' + format(setup.gdl.thickness_mm, 'mm'));
+  if (setup.compute_backend === 'gpu-pressure') parts.push('GPU');
+  return parts.filter(Boolean).join(' · ');
+}
+
+// [text, tone]; the pressure drop leads because design comparisons rank by it.
+function resultFacts(run) {
+  const brief = run.brief;
+  if (run.status === 'failed') return ['실패: ' + (run.error || '로그를 확인하세요.').split('\n')[0].slice(0, 140), 'error'];
+  if (run.status === 'stopped') return ['사용자가 중지함', 'warning'];
+  if (run.status === 'running') return ['진행 중 · ' + ({prepare: '준비', mesh: '격자 생성', convert: '격자 변환',
+    checkMesh: '격자 검사', foamRun: '계산', postprocess: '후처리'}[stageShownAs(run.stage)] ?? run.stage ?? ''), ''];
+  if (run.status === 'queued') return ['실행 대기 중', ''];
+  if (run.result_source === 'sample') return ['컨투어 예시 · 시험용 데이터', ''];
+  if (run.mesh_only || run.setup?.mesh_only) return [brief?.cells > 0 ? '격자 ' + formatCount(brief.cells) + '셀 생성' : '격자 생성 완료', ''];
+  if (!brief) return ['결과 요약을 읽지 못했습니다. 실행을 열어 확인하세요.', 'warning'];
+  const parts = ['ΔP ' + format(brief.pressure_drop_pa, 'Pa'), '최대 속도 ' + format(brief.max_speed_m_s, 'm/s')];
+  if (brief.result_time_s > 0) parts.push(format(brief.result_time_s, 's') + ' 시점');
+  if (brief.gdl_inflow_percent !== null && brief.gdl_inflow_percent !== undefined) parts.push('GDL 유입 ' + format(brief.gdl_inflow_percent, '%'));
+  let tone = '';
+  if (brief.converged === false) { parts.push('수렴 안 됨'); tone = 'warning'; }
+  if (brief.current_solver === false) parts.push('이전 솔버 설정');
+  return [parts.join(' · '), tone];
+}
+
+function historyFact(term, text, tone = '') {
+  const row = document.createElement('div');
+  const dt = document.createElement('dt');
+  const dd = document.createElement('dd');
+  dt.textContent = term;
+  dd.textContent = text;
+  if (tone) dd.dataset.tone = tone;
+  row.append(dt, dd);
+  return row;
+}
+
+function startRename(run, title) {
+  renamingRun = run.id;
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.maxLength = 80;
+  input.value = run.label || '';
+  input.placeholder = run.setup?.project_name || '실행 이름';
+  input.className = 'history-rename';
+  input.setAttribute('aria-label', '실행 이름 (Enter 저장, Esc 취소)');
+  let done = false;
+  const finish = (save) => {
+    if (done) return;
+    done = true;
+    renamingRun = null;
+    historyKey = '';
+    if (save && input.value.trim() !== (run.label || '')) changeHistoryRun(run.id, 'label', {label: input.value});
+    else refresh();
+  };
+  input.onkeydown = (event) => {
+    event.stopPropagation();
+    if (event.key === 'Enter') finish(true);
+    else if (event.key === 'Escape') finish(false);
+  };
+  input.onblur = () => finish(true);
+  input.onclick = event => event.stopPropagation();
+  title.replaceWith(input);
+  input.focus();
+  input.select();
+}
+
 function showHistory(runs) {
+  if (renamingRun) return;
   const key = JSON.stringify([byId('archived-runs').checked, chosen, compareIds,
-    runs.map((run) => [run.id, run.status, run.label, run.stop_requested])]);
+    runs.map((run) => [run.id, run.status, run.stage, run.label, run.stop_requested, Boolean(run.brief)])]);
   if (key === historyKey) return;
   historyKey = key;
   byId('history-empty').hidden = runs.length > 0;
@@ -955,43 +1070,50 @@ function showHistory(runs) {
   const scroll = list.scrollTop;
   list.replaceChildren(...runs.map((run) => {
     const item = document.createElement('li');
+    item.className = 'run-card';
+    item.dataset.status = run.status;
     const button = document.createElement('button');
-    const id = document.createElement('span');
-    const conditions = document.createElement('span');
-    const status = document.createElement('span');
     button.type = 'button';
+    button.className = 'run-open';
     button.dataset.run = run.id;
     button.setAttribute('aria-current', String(run.id === chosen));
-    id.textContent = run.label || run.setup?.project_name || run.id;
-    button.title = run.id;
-    id.className = 'history-id';
-    conditions.textContent = runLabel(run);
-    conditions.className = 'history-mesh';
+    const head = document.createElement('div');
+    head.className = 'run-head';
+    const title = document.createElement('span');
+    title.className = 'run-title';
+    title.textContent = runTitle(run);
+    const status = document.createElement('span');
     status.className = 'badge';
     badge(status, ...(states[run.status] ?? states.queued));
-    button.append(id, conditions, status);
-    if (!run.archived) button.onclick = () => {
-      chooseRun(run.id, 'pushState');
-      navigateStep(run.status === 'complete' ? (run.mesh_only ? 'mesh' : 'results') : 'run');
-      refresh();
-    };
-    else button.disabled = true;
-    if (!run.archived) button.setAttribute('aria-label', id.textContent + ' 불러오기');
+    const when = document.createElement('time');
+    when.textContent = runWhen(run);
+    when.dateTime = run.created_at ?? '';
+    when.title = run.id;
+    head.append(title, status, when);
+    const facts = document.createElement('dl');
+    facts.className = 'run-facts';
+    const [result, tone] = resultFacts(run);
+    facts.append(historyFact('형상', shapeFacts(run)), historyFact('조건', conditionFacts(run)),
+      historyFact('결과', result, tone));
+    button.append(head, facts);
+    if (!run.archived) {
+      button.onclick = () => {
+        chooseRun(run.id, 'pushState');
+        navigateStep(run.status === 'complete' ? (run.mesh_only ? 'mesh' : 'results') : 'run');
+        refresh();
+      };
+      button.setAttribute('aria-label', runTitle(run) + ' 열기');
+    } else button.disabled = true;
     const actions = document.createElement('div');
     actions.className = 'history-actions';
     if (!run.archived) {
-      const input = document.createElement('input');
-      input.type = 'text';
-      input.maxLength = 80;
-      input.value = run.label || '';
-      input.placeholder = '실행 이름';
-      input.setAttribute('aria-label', run.id + ' 실행 이름');
-      const save = document.createElement('button');
-      save.type = 'button';
-      save.textContent = '이름 저장';
-      save.onclick = () => changeHistoryRun(run.id, 'label', {label: input.value});
-      input.onkeydown = (event) => { if (event.key === 'Enter') save.click(); };
-      actions.append(input, save);
+      const rename = document.createElement('button');
+      rename.type = 'button';
+      rename.className = 'quiet';
+      rename.textContent = '✎ 이름';
+      rename.title = '실행 이름 바꾸기';
+      rename.onclick = () => startRename(run, title);
+      actions.append(rename);
       if (comparableRun(run)) {
         const pick = document.createElement('label');
         pick.className = 'compare-pick';
@@ -1007,9 +1129,23 @@ function showHistory(runs) {
     const archive = document.createElement('button');
     archive.type = 'button';
     archive.textContent = run.archived ? '복원' : '삭제';
+    archive.className = 'quiet';
+    archive.title = run.archived ? '실행 기록으로 되돌립니다.' : '삭제된 기록으로 옮깁니다. 파일은 영구 삭제 전까지 남습니다.';
     archive.disabled = ['queued', 'running'].includes(run.status);
     archive.onclick = () => changeHistoryRun(run.id, run.archived ? 'restore' : 'archive', {});
     actions.append(archive);
+    if (run.archived) {
+      const purge = document.createElement('button');
+      purge.type = 'button';
+      purge.textContent = '영구 삭제';
+      purge.className = 'danger';
+      purge.disabled = archive.disabled;
+      purge.onclick = () => {
+        if (!confirm((run.label || run.setup?.project_name || run.id) + ' 실행의 격자·결과·로그 파일을 지웁니다. 되돌릴 수 없습니다. 계속할까요?')) return;
+        changeHistoryRun(run.id, 'purge', {});
+      };
+      actions.append(purge);
+    }
     item.append(button, actions);
     return item;
   }));
@@ -1346,14 +1482,10 @@ function showProgress(run) {
   badge(byId('run-status'), ...(sample ? ['시험용 데이터', 'warning'] : status));
   byId('flow-stages').hidden = sample;
   byId('run-description').textContent = run
-    ? run.id + ' · ' + runLabel(run) + (run.source_mesh_id ? ' (' + run.source_mesh_id + ')' : '')
+    ? runTitle(run) + ' · ' + runLabel(run)
     : '입구와 출구를 지정한 뒤 격자를 생성하거나 유동해석을 실행하세요.';
   const manage=byId('run-management');
   manage.hidden = !run;
-  if (run && manage.dataset.id!==run.id) {
-    manage.dataset.id=run.id;
-    byId('run-name').value=run.label || '';
-  }
   byId('stop-run').hidden=!run || !['running','queued'].includes(run.status);
   byId('stop-run').disabled=Boolean(run?.stop_requested || run?.finish_requested || (run && requestingFinish === run.id));
   byId('stop-run').textContent=run?.stop_requested ? '중지 요청됨' : run?.status==='queued' ? '대기 취소' : '해석 중단';
@@ -2387,7 +2519,6 @@ async function controlRun(action,body) {
     await refresh();
   } catch(error){ notice('request-error',error.message); }
 }
-byId('rename-run').onclick=()=>controlRun('label',{label:byId('run-name').value});
 byId('stop-run').onclick = async () => {
   const button = byId('stop-run');
   button.disabled = true;
@@ -2544,11 +2675,52 @@ async function changeHistoryRun(id, action, body) {
       else shownRun = null;
     }
     await refresh();
+    if (['archive', 'restore', 'purge'].includes(action)) refreshStorage();
   } catch (error) {
     notice('request-error', error.message);
   }
 }
-byId('archived-runs').onchange = refresh;
+byId('archived-runs').onchange = () => { refresh(); refreshStorage(); };
+
+// Folder sizes are summed on request, so this runs on demand, not with each poll.
+function formatBytes(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes, unit = 0;
+  while (value >= 1000 && unit < units.length - 1) { value /= 1024; unit += 1; }
+  return Number(value.toPrecision(3)).toLocaleString('ko-KR') + ' ' + units[unit];
+}
+
+function showStorage(storage, freed) {
+  const parts = ['Storage (저장 용량) ' + formatBytes(storage.total_bytes) + ' · 실행 ' + formatCount(storage.runs) + '건'];
+  if (storage.archived_bytes > 0) parts.push('삭제된 기록 ' + formatBytes(storage.archived_bytes) + ' (영구 삭제 전까지 남음)');
+  if (storage.reclaimable_bytes > 0) parts.push('정리 가능 ' + formatBytes(storage.reclaimable_bytes));
+  if (freed !== undefined) parts.push(freed > 0 ? formatBytes(freed) + ' 정리함' : '정리할 파일 없음');
+  byId('storage-summary').textContent = parts.join(' · ');
+  byId('storage-compact').hidden = !(storage.reclaimable_bytes > 0);
+}
+
+async function refreshStorage() {
+  try {
+    showStorage(await request('/api/flow/storage'));
+  } catch {
+    byId('storage-summary').textContent = '';
+  }
+}
+
+byId('storage-compact').onclick = async () => {
+  const button = byId('storage-compact');
+  button.disabled = true;
+  notice('request-error', '');
+  try {
+    const result = await request('/api/flow/storage/compact', {});
+    showStorage(result, result.freed_bytes);
+  } catch (error) {
+    notice('request-error', error.message);
+  } finally {
+    button.disabled = false;
+  }
+};
+refreshStorage();
 
 function renderSpectrum(title, stats, reverse, formatValue = format) {
   const section = document.createElement('section');

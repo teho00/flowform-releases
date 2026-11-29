@@ -290,6 +290,95 @@ def fit_solver_speed(points):
             "runs": len(points), "max_cells": max(cells)}
 
 
+def folder_bytes(folder):
+    total = 0
+    for root, _, files in os.walk(folder):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def spare_time_folders(case):
+    """Solved time folders a finished case no longer reads.
+
+    Results and contours read only the latest time and live/ frames
+    (flow_contours.load, cfd_case.read_results); 0/ holds the initial and
+    boundary conditions kept in case.zip.
+    """
+    try:
+        latest = cfd_case.latest_time(case)
+    except (OSError, ValueError):
+        return []
+    spare = []
+    for folder in case.iterdir():
+        try:
+            value = float(folder.name)
+        except ValueError:
+            continue
+        if folder.is_dir() and value > 0 and folder.name != latest.name:
+            spare.append(folder)
+    return spare
+
+
+def compact_case(case):
+    """Remove the time folders a finished case no longer reads; returns the bytes freed."""
+    freed = 0
+    for folder in spare_time_folders(case):
+        size = folder_bytes(folder)
+        shutil.rmtree(folder, ignore_errors=True)
+        if not folder.exists():
+            freed += size
+    return freed
+
+
+def run_wall_seconds(run):
+    """Seconds from leaving the queue to finishing, or None."""
+    try:
+        start = datetime.fromisoformat(run["started_at"])
+        end = datetime.fromisoformat(run["finished_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    seconds = (end - start).total_seconds()
+    return seconds if seconds > 0 else None
+
+
+def overhead_key(run, mesh_method):
+    """Which waiting-time fit a run belongs to; the same keys as run-estimate.js overheadKey.
+
+    A run started from a saved mesh skips meshing. snappyHexMesh runs mesh in
+    OpenFOAM and take much longer than Gmsh meshes of the same cell count.
+    """
+    if run.get("source_mesh_id"):
+        return "reuse"
+    if mesh_method == flow_setup.SNAPPY_METHOD:
+        return "snappy"
+    return "gmsh" if mesh_method else None
+
+
+def fit_overhead(points):
+    """Least-squares line through (cells, seconds); a median when the cell range is narrow.
+
+    Waiting outside the solver has a fixed part (WSL start-up, Gmsh/OpenFOAM
+    launches) and a part that grows with the mesh, so the median keeps one
+    unusual run from pulling the estimate.
+    """
+    cells = [p[0] for p in points]
+    if len(points) >= 3 and max(cells) >= 3 * min(cells):
+        mean_x = sum(cells) / len(points)
+        mean_y = sum(p[1] for p in points) / len(points)
+        slope = (sum((x - mean_x) * (y - mean_y) for x, y, _ in points)
+                 / sum((x - mean_x) ** 2 for x in cells))
+        if slope > 0 and mean_y - slope * mean_x > 0:
+            return {"intercept_s": mean_y - slope * mean_x, "per_cell_s": slope, "runs": len(points),
+                    "max_cells": max(cells)}
+    values = sorted(p[1] for p in points)
+    return {"intercept_s": values[len(values) // 2], "per_cell_s": 0.0, "runs": len(points),
+            "max_cells": max(p[0] for p in points)}
+
+
 def environment(demo):
     version = os.environ.get("WM_PROJECT_VERSION") or None
     commands = {name: shutil.which(name) for name in COMMANDS}
@@ -458,6 +547,70 @@ class FlowRuns(Runs):
             marker.touch()
         else:
             marker.unlink(missing_ok=True)
+
+    def purge(self, run):
+        """Permanently remove a deleted (archived) run's folder."""
+        if not run.get("archived") or run["status"] in ("running", "queued"):
+            raise ValueError("삭제된 기록 보기에서 진행 중이 아닌 실행만 영구 삭제할 수 있습니다.")
+        folder = self.directory / run["id"]
+        size = folder_bytes(folder)
+        shutil.rmtree(folder, ignore_errors=True)
+        if folder.exists():
+            raise OSError("일부 파일을 지우지 못했습니다. WSL에서 만든 파일이면 앱을 다시 열고 시도하세요.")
+        self.speed_cache.pop(run["id"], None)
+        self.brief_cache.pop(run["id"], None)
+        return size
+
+    BRIEF_KEYS = ("pressure_drop_pa", "max_speed_m_s", "flow_ml_min", "mean_speed_m_s", "re", "regime",
+                  "converged", "pressure_drop_band_percent", "cells", "mesh_method", "volume_mm3",
+                  "inlet_sides_mm", "result_time_s", "gdl_inflow_percent", "current_solver")
+
+    def brief(self, run):
+        """What a history card shows of a finished run: shape, mesh and headline results.
+
+        Finished results do not change, so each run is read once
+        (the same fields as the design comparison row).
+        """
+        if run["status"] != "complete" or run.get("result_source") == "sample":
+            return None
+        if run["id"] in self.brief_cache:
+            return self.brief_cache[run["id"]]
+        brief = None
+        if run.get("mesh_only"):
+            try:
+                mesh = json.loads((self.directory / run["id"] / "case" / "mesh.json").read_text(encoding="utf-8"))
+                brief = {"cells": mesh.get("cells"), "mesh_method": mesh.get("method"),
+                         "volume_mm3": mesh.get("volume_mm3")}
+            except (OSError, ValueError, TypeError):
+                pass
+        else:
+            row = self.design_comparison([run["id"]])[0]
+            if "error" not in row:
+                brief = {key: row.get(key) for key in self.BRIEF_KEYS}
+        self.brief_cache[run["id"]] = brief
+        return brief
+
+    def storage(self):
+        """Disk use of the run history and what compaction would free."""
+        total = archived = reclaimable = 0
+        for run in Runs.list(self):
+            folder = self.directory / run["id"]
+            size = folder_bytes(folder)
+            total += size
+            if (folder / "archived").is_file():
+                archived += size
+            if run["status"] == "complete":
+                reclaimable += sum(folder_bytes(path) for path in spare_time_folders(folder / "case"))
+        return {"total_bytes": total, "archived_bytes": archived, "reclaimable_bytes": reclaimable,
+                "runs": len(Runs.list(self))}
+
+    def compact_all(self):
+        """Compact every finished run; returns the bytes freed."""
+        freed = 0
+        for run in Runs.list(self):
+            if run["status"] == "complete":
+                freed += compact_case(self.directory / run["id"] / "case")
+        return freed
 
     def get(self, run_id):
         run = super().get(run_id)
@@ -637,6 +790,7 @@ class FlowRuns(Runs):
         self.inlet_lock = Lock()
         self.control_lock = Lock()
         self.speed_cache = {}
+        self.brief_cache = {}
 
     def solver_stats(self, run):
         """Cells, steps and solver seconds of a finished run, or None."""
@@ -650,7 +804,8 @@ class FlowRuns(Runs):
                 cells = json.loads((case / "mesh.json").read_text(encoding="utf-8"))["cells"]
                 steps, seconds = solver_log_stats(log)
                 stats = {"cells": cells, "steps": steps, "seconds": seconds,
-                         "backend": run["setup"].get("compute_backend") or "cpu", "mode": speed_mode(run["setup"])}
+                         "backend": run["setup"].get("compute_backend") or "cpu", "mode": speed_mode(run["setup"]),
+                         "wall_s": run_wall_seconds(run), "overhead_key": overhead_key(run, self.saved_mesh_method(run))}
         except (OSError, ValueError, KeyError, TypeError):
             pass
         self.speed_cache[run["id"]] = stats
@@ -658,15 +813,21 @@ class FlowRuns(Runs):
 
     def solver_speed(self):
         """Seconds per solver step on this PC by backend and mode, learned from finished runs."""
-        points, iterations = {}, {}
+        points, iterations, overhead = {}, {}, {}
         for run in Runs.list(self):
             if run.get("mesh_only") or run["status"] not in ("complete", "stopped") or run.get("result_source") == "sample":
                 continue
-            # Older runs used slower solver settings; learn only the current ones.
-            if not cfd_case.same_solver_settings(run.get("solver_settings")):
-                continue
             stats = self.solver_stats(run)
-            if not stats or stats["steps"] < 20:
+            if not stats:
+                continue
+            # Waiting outside the solver (meshing, conversion, checkMesh, GDL,
+            # post-processing) does not depend on the solver settings.
+            if run["status"] == "complete" and stats.get("wall_s") and stats.get("overhead_key"):
+                outside = stats["wall_s"] - stats["seconds"]
+                if outside > 0:
+                    overhead.setdefault(stats["overhead_key"], []).append((stats["cells"], outside, 1.0))
+            # Older runs used slower solver settings; learn only the current ones.
+            if stats["steps"] < 20 or not cfd_case.same_solver_settings(run.get("solver_settings")):
                 continue
             if stats["mode"].startswith("steady") and run["status"] == "complete":
                 iterations.setdefault(stats["mode"], []).append(stats["steps"])
@@ -679,7 +840,9 @@ class FlowRuns(Runs):
             speed.setdefault(backend, {})[mode] = fit_solver_speed(values)
         typical = {mode: sorted(values)[len(values) // 2] for mode, values in iterations.items()}
         # steady_iterations is the laminar median; other models by speed mode key.
-        return {"backends": speed, "steady_iterations": typical.get("steady"), "steady_iterations_by_mode": typical}
+        return {"backends": speed, "steady_iterations": typical.get("steady"), "steady_iterations_by_mode": typical,
+                # Seconds = intercept + per_cell * cells, by overhead_key (channel_ui/run-estimate.js overheadSeconds).
+                "overhead": {key: fit_overhead(values) for key, values in overhead.items()}}
 
     def live_solve(self, run, case, command):
         """Run a transient case that saves contours and accepts inlet flow changes.
@@ -1089,6 +1252,8 @@ class FlowRuns(Runs):
                 self.solve_case(run, case, setup)
             self.check_stop(run)
             self.update(run, status="complete", finished_at=datetime.now(timezone.utc).isoformat())
+            if not run["mesh_only"]:
+                compact_case(case)
         except RunStopped:
             self.update(run, status="stopped", inlet_open=False, finished_at=datetime.now(timezone.utc).isoformat())
         except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
@@ -1162,6 +1327,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.send_json({"rows": self.server.flow_runs.design_comparison(ids)})
                 return
+            if path == "/api/flow/storage":
+                self.send_json(self.server.flow_runs.storage())
+                return
             if path == "/api/flow/runs" or path.startswith("/api/flow/runs/"):
                 self.send_flow_run(path, url.query)
                 return
@@ -1198,7 +1366,9 @@ class Handler(BaseHTTPRequestHandler):
     def send_flow_run(self, path, query):
         store = self.server.flow_runs
         if path == "/api/flow/runs":
-            self.send_json({"runs": store.list(archived=parse_qs(query).get("archived") == ["1"])})
+            runs = store.list(archived=parse_qs(query).get("archived") == ["1"])
+            brief = getattr(store, "brief", None)
+            self.send_json({"runs": [dict(run, brief=brief(run)) for run in runs] if brief else runs})
             return
         match = re.fullmatch(r"/api/flow/runs/([^/]+)(?:/(.+))?", path)
         run = store.get(match[1]) if match else None
@@ -1376,7 +1546,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         solve = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/solve", self.path)
         inlet = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/inlet", self.path)
-        control = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/(label|stop|finish|archive|restore)", self.path)
+        control = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/(label|stop|finish|archive|restore|purge)", self.path)
+        if self.path == "/api/flow/storage/compact":
+            try:
+                if self.headers.get_content_type() != "application/json" or int(self.headers.get("Content-Length", "0")) > 1024:
+                    raise ValueError
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                store = self.server.flow_runs
+                freed = store.compact_all()
+                self.send_json({"freed_bytes": freed, **store.storage()})
+            except (ValueError, OSError):
+                self.send_json({"error": "기록을 정리하지 못했습니다. 실행 중인 해석이 끝난 뒤 다시 시도하세요."}, 400)
+            return
         if control:
             store = self.server.flow_runs
             run = store.get(control[1])
@@ -1397,6 +1578,14 @@ class Handler(BaseHTTPRequestHandler):
                     tmp.replace(folder/"label.txt")
                 elif control[2] in ("archive", "restore"):
                     store.set_archived(run, control[2] == "archive")
+                elif control[2] == "purge":
+                    try:
+                        freed = store.purge(run)
+                    except (ValueError, OSError) as error:
+                        self.send_json({"error": str(error)}, 409)
+                        return
+                    self.send_json({"ok": True, "freed_bytes": freed})
+                    return
                 else:
                     with store.control_lock:
                         run = store.get(control[1])

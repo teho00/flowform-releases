@@ -447,13 +447,18 @@ class SavedMeshFlowTest(unittest.TestCase):
                                                    ("cccccccccccc", 120_000, 90, 20, "steady")):
             case = self.runs_dir / "flow" / run_id / "case"
             case.mkdir(parents=True)
-            (case / "mesh.json").write_text(json.dumps({"cells": cells}), encoding="utf-8")
+            (case / "mesh.json").write_text(json.dumps({"cells": cells, "method": "tetrahedral"}), encoding="utf-8")
             (case / "log.foamRun").write_text(
                 "".join(f"ExecutionTime = 1 s  ClockTime = {round(clock * (i + 1) / steps)} s\n" for i in range(steps)),
                 encoding="utf-8")
+            # Each run waited 12 s outside the solver (meshing, conversion, post-processing).
             record = {"id": run_id, "setup": {"mode": mode, "compute_backend": "gpu-pressure"}, "mesh_only": False,
                       "status": "complete", "stage": "postprocess", "created_at": "2026-11-28T00:00:00+00:00",
+                      "started_at": "2026-11-28T00:00:00+00:00",
+                      "finished_at": f"2026-11-28T00:{(clock + 12) // 60:02d}:{(clock + 12) % 60:02d}+00:00",
                       "solver_settings": {"profile": cfd_case.SOLVER_PROFILE}}
+            if mode == "steady":
+                record["source_mesh_id"] = "aaaaaaaaaaaa"
             (case.parent / "run.json").write_text(json.dumps(record), encoding="utf-8")
         # A run with the previous solver settings is not learned from.
         older = self.runs_dir / "flow" / "aaaaaaaaaaaa" / "run.json"
@@ -475,6 +480,54 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertAlmostEqual(speed["backends"]["gpu-pressure"]["steady"]["per_cell_s"], 20 / 90 / 120_000)
         self.assertEqual(speed["steady_iterations"], 90)
         self.assertNotIn("cpu", speed["backends"])
+        # Waiting outside the solver is learned from every finished run, old solver settings included.
+        overhead = speed["overhead"]
+        self.assertEqual(overhead["gmsh"]["runs"], 3)
+        self.assertAlmostEqual(overhead["gmsh"]["intercept_s"], 12)
+        self.assertEqual(overhead["gmsh"]["per_cell_s"], 0)
+        self.assertEqual(overhead["reuse"]["runs"], 1)
+        self.assertNotIn("snappy", overhead)
+        self.assertEqual(app.overhead_key({}, flow_setup.SNAPPY_METHOD), "snappy")
+        self.assertIsNone(app.overhead_key({}, None))
+        fit = app.fit_overhead([(10_000, 9, 1), (50_000, 13, 1), (100_000, 18, 1)])
+        self.assertAlmostEqual(fit["per_cell_s"] * 100_000 + fit["intercept_s"], 18, delta=0.5)
+
+    def test_storage_compacts_finished_runs_and_purges_deleted_ones(self):
+        with local_server(self.runs_dir, solver_available=True, capture=FakeSolver().capture) as url:
+            status, accepted = self.start(url)
+            self.assertEqual(status, 202, accepted)
+            self.assertEqual(self.wait_for_run(url, accepted["id"])["status"], "complete")
+            # History cards read the shape, mesh and headline results from the list.
+            status, listed = get_json(url, RUNS_PATH)
+            card = next(run for run in listed["runs"] if run["id"] == accepted["id"])
+            self.assertTrue(math.isfinite(card["brief"]["pressure_drop_pa"]))
+            self.assertGreater(card["brief"]["cells"], 0)
+            self.assertIn("mesh_method", card["brief"])
+            folder = self.source.parent / accepted["id"]
+            case = folder / "case"
+            latest = cfd_case.latest_time(case)
+            # An intermediate save the results screen no longer reads (older runs kept every one).
+            spare = case / "1e-09"
+            spare.mkdir()
+            for name in ("p", "U", "phi"):
+                (spare / name).write_bytes(b"x" * 1000)
+            status, storage = get_json(url, "/api/flow/storage")
+            self.assertEqual(status, 200)
+            self.assertEqual(storage["reclaimable_bytes"], 3000)
+            status, compacted = get_json(url, "/api/flow/storage/compact", data=b"{}")
+            self.assertEqual((status, compacted["freed_bytes"], compacted["reclaimable_bytes"]), (200, 3000, 0))
+            self.assertFalse(spare.exists())
+            self.assertTrue((latest / "p").is_file() and (case / "0" / "U").is_file())
+            # Permanent deletion only from the deleted-records view.
+            status, refused = get_json(url, f"{RUNS_PATH}/{accepted['id']}/purge", data=b"{}")
+            self.assertEqual(status, 409, refused)
+            self.assertTrue(folder.is_dir())
+            self.assertEqual(get_json(url, f"{RUNS_PATH}/{accepted['id']}/archive", data=b"{}")[0], 200)
+            status, purged = get_json(url, f"{RUNS_PATH}/{accepted['id']}/purge", data=b"{}")
+            self.assertEqual(status, 200, purged)
+            self.assertGreater(purged["freed_bytes"], 0)
+            self.assertFalse(folder.exists())
+            self.assertEqual(get_json(url, f"{RUNS_PATH}/{accepted['id']}")[0], 404)
 
     def test_check_mesh_failure_stops_before_foam_run(self):
         solver = FakeSolver(mesh_ok=False)
