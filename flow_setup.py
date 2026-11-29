@@ -94,7 +94,7 @@ def wsl_solver():
     profile = Path(installed_profile) if installed_profile else (
         Path(local_app_data) / "FlowForm" if local_app_data else None
     )
-    if profile is not None:
+    if profile is not None and os.environ.get("FLOWFORM_WSL_DISTRO") in (None, "Ubuntu-24.04"):
         gpu_ready = (profile / "openfoam14-gpu.ready").is_file()
         cpu_ready = installed_profile and (profile / "openfoam14-cpu.ready").is_file()
         if gpu_ready or cpu_ready:
@@ -121,7 +121,7 @@ def wsl_solver():
     paths = lines[:-1] if gpu_ready else lines
     if result.returncode or len(paths) != len(COMMANDS) or not all(path.startswith("/") for path in paths):
         return None
-    _wsl_environment = (dict(zip(COMMANDS, paths)), gpu_ready)
+    _wsl_environment = (dict(zip(COMMANDS, paths)), gpu_ready and os.environ.get("FLOWFORM_WSL_GPU_DISABLED") != "1")
     return _wsl_environment
 
 

@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from threading import Event
@@ -189,10 +190,16 @@ def main():
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--runs-dir", type=Path, default=ROOT / "runs")
     parser.add_argument("--page", choices=("flow", "cad"), default="flow")
+    parser.add_argument("--result-run")
     parser.add_argument("--browser", action="store_true", help="창 대신 기본 브라우저로 엽니다.")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port 값은 1~65535 범위여야 합니다.")
+    page = args.page
+    if args.result_run:
+        if not re.fullmatch(r"[0-9a-f]{12}", args.result_run):
+            parser.error("해석 기록 ID가 올바르지 않습니다.")
+        page = f"flow?run={args.result_run}#results-contour"
     PROFILE.mkdir(parents=True, exist_ok=True)
     url = f"http://127.0.0.1:{args.port}"
     ensure_server(url, args.port, args.runs_dir.resolve())
@@ -210,7 +217,7 @@ def main():
                 title = f"FlowForm v{installed_version} · CAD & CFD"
 
     if args.browser or browser_mode_for(installed_version):
-        open_in_browser(url, args.page)
+        open_in_browser(url, page)
         if release_config.is_file():
             quiet_update_check(release_config, url)
         return
@@ -223,7 +230,7 @@ def main():
     webview.settings["ALLOW_DOWNLOADS"] = True
     api = AppApi(release_config, url, installed_version if release_config.is_file() else None)
     window = webview.create_window(
-        title, url + "/" + args.page,
+        title, url + "/" + page,
         width=1440, height=900, min_size=(800, 560), maximized=True,
         background_color="#080d18", text_select=True, zoomable=True, js_api=api,
     )
@@ -258,7 +265,7 @@ def main():
     if fallback:
         if offer_dpi_fix():
             return
-        open_in_browser(url, args.page)
+        open_in_browser(url, page)
         message_box(
             "FlowForm 창(Microsoft WebView2)이 화면을 표시하지 못해 기본 브라우저로 열었습니다.\n"
             "다음부터는 브라우저로 바로 열리고, 새 버전으로 업데이트하면 창을 다시 시도합니다.\n"

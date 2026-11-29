@@ -1,0 +1,20 @@
+FlowForm Windows x64 통합 설치 안내
+
+설치 파일을 한 번 실행하면 FlowForm과 OpenFOAM 해석 환경을 차례로 준비합니다.
+처음 설치할 때는 인터넷 연결, Windows 관리자 권한, BIOS/UEFI의 가상화가 필요합니다.
+Windows가 재시작을 요구하면 열려 있는 작업을 저장하고 재시작하세요. 같은 계정으로 로그인하면 이어집니다.
+
+설치 도우미는 Canonical의 공식 Ubuntu 24.04 이미지를 전용 WSL2 환경에 가져오고,
+OpenFOAM Foundation 공식 저장소에서 OpenFOAM v14를 설치합니다.
+지원되는 NVIDIA GPU와 드라이버가 있으면 NVIDIA 약관을 확인한 뒤 GPU 압력 가속을 선택할 수 있습니다.
+설치 도우미가 해당 라이브러리를 공식 패키지에서 받아 모듈을 이 PC에서 빌드합니다.
+CPU 계산은 GPU 설치를 건너뛰거나 GPU 검사에 실패한 경우에도 사용할 수 있습니다.
+직선 유로 시험이 끝나면 FlowForm에서 결과 컨투어를 엽니다.
+
+실패 시 시작 메뉴의 FlowForm - OpenFOAM setup을 실행해 다시 시도하세요.
+설치 기록은 %LOCALAPPDATA%\FlowFormInstalled\openfoam-integrated.log에 있습니다.
+기존 FlowForm 프로젝트와 해석 기록은 %LOCALAPPDATA%\FlowFormInstalled에 보관됩니다.
+
+OpenFOAM 라이선스  https://openfoam.org/licence/
+NVIDIA cuDSS 약관  https://docs.nvidia.com/cuda/cudss/latest/license.html
+NVIDIA CUDA 약관  https://docs.nvidia.com/cuda/eula/index.html
