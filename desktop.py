@@ -103,6 +103,72 @@ def quiet_update_check(release_config, url):
     )
 
 
+COMPAT_LAYERS = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+
+
+def webview_dpi_overrides():
+    """Per-user compatibility entries that force a DPI mode on the WebView2 runtime.
+
+    A "high DPI override" on msedgewebview2.exe (e.g. HIGHDPIAWARE, set from the exe's
+    Compatibility tab) makes every WebView2 window fail with 0x8007139F.
+    """
+    import winreg
+
+    found = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, COMPAT_LAYERS) as key:
+            index = 0
+            while True:
+                try:
+                    name, value, _ = winreg.EnumValue(key, index)
+                except OSError:
+                    break
+                index += 1
+                if (name.lower().endswith("\\msedgewebview2.exe") and isinstance(value, str)
+                        and "DPI" in value.upper()):
+                    found[name] = value
+    except OSError:
+        pass
+    return found
+
+
+def remove_webview_dpi_overrides(entries):
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, COMPAT_LAYERS, 0, winreg.KEY_SET_VALUE) as key:
+        for name, value in entries.items():
+            winreg.DeleteValue(key, name)
+            write_log(f"removed WebView2 compatibility override: {name} = {value}")
+
+
+def offer_dpi_fix():
+    """Return True when the user approved removing the override and the app was restarted."""
+    entries = webview_dpi_overrides()
+    if not entries:
+        return False
+    answer = message_box(
+        "FlowForm 창이 열리지 않은 원인을 찾았습니다.\n\n"
+        "이 PC에는 Microsoft WebView2(msedgewebview2.exe)에 '높은 DPI 설정 재정의' 호환성 항목이 있어, "
+        "WebView2를 쓰는 창이 모두 시작에 실패합니다.\n\n"
+        + "\n".join(f"• {value}  {name}" for name, value in entries.items())
+        + "\n\n이 항목만 지우고 FlowForm 창을 다시 열까요?\n"
+        "(다른 프로그램의 호환성 설정은 바뀌지 않습니다. [아니요]를 누르면 브라우저로 엽니다.)",
+        0x24,
+    )
+    if answer != 6:
+        write_log("user declined removing WebView2 compatibility override")
+        return False
+    try:
+        remove_webview_dpi_overrides(entries)
+    except OSError as error:
+        write_log(f"could not remove WebView2 compatibility override: {error}")
+        message_box(f"호환성 항목을 지우지 못했습니다.\n{error}\n\n브라우저로 엽니다.", 0x30)
+        return False
+    (PROFILE / BROWSER_MODE).unlink(missing_ok=True)
+    subprocess.Popen([sys.executable, *sys.argv], cwd=os.getcwd())
+    return True
+
+
 class WebViewErrors(logging.Handler):
     """pywebview reports a failed WebView2 start only to its logger; keep it for desktop.log."""
 
@@ -161,7 +227,7 @@ def main():
         width=1440, height=900, min_size=(800, 560), maximized=True,
         background_color="#080d18", text_select=True, zoomable=True, js_api=api,
     )
-    api.window = window
+    api._window = window
 
     def configure_native_window():
         from System.Drawing import Icon
@@ -190,6 +256,8 @@ def main():
     # Use a separate persistent profile for project autosave and workspace preferences.
     webview.start(watch_window, gui="edgechromium", private_mode=False, storage_path=str(PROFILE / "WebView2"))
     if fallback:
+        if offer_dpi_fix():
+            return
         open_in_browser(url, args.page)
         message_box(
             "FlowForm 창(Microsoft WebView2)이 화면을 표시하지 못해 기본 브라우저로 열었습니다.\n"
@@ -212,7 +280,10 @@ class AppApi:
         self._release_config = release_config
         self._url = url
         self._version = version
-        self.window = None
+        # Keep the window private: pywebview exposes every public attribute of js_api to the
+        # page and walks it recursively; a public Window would make it crawl the whole .NET
+        # form graph and freeze the UI ("응답 없음").
+        self._window = None
 
     def app_info(self):
         return {"version": self._version, "updates": self._release_config.is_file()}
@@ -229,7 +300,7 @@ class AppApi:
             self._release_config, PROFILE, self._url,
             lambda text: message(text, 0x40),
             lambda text: message(text, 0x24) == 6,
-            self.window.destroy,
+            self._window.destroy,
         )
         return True
 

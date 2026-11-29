@@ -238,6 +238,38 @@ class DesktopFallbackTest(unittest.TestCase):
             finally:
                 desktop.PROFILE = original
 
+    def test_window_handle_is_not_exposed_to_the_page(self):
+        # pywebview walks public js_api attributes; a public Window froze the UI on one PC.
+        sys.path.insert(0, str(APP.parent))
+        import desktop
+
+        api = desktop.AppApi(Path("missing.json"), "http://127.0.0.1:1", None)
+        api._window = object()
+        public = [name for name in vars(api) if not name.startswith("_")]
+        self.assertEqual(public, [])
+
+    def test_only_webview_dpi_overrides_are_selected(self):
+        import winreg
+        from unittest import mock
+
+        sys.path.insert(0, str(APP.parent))
+        import desktop
+
+        values = [
+            (r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\158.0\msedgewebview2.exe", "~ HIGHDPIAWARE", 1),
+            (r"C:\Games\old.exe", "~ HIGHDPIAWARE", 1),
+            (r"C:\x\msedgewebview2.exe", "~ RUNASADMIN", 1),
+        ]
+
+        def enum(key, index):
+            if index >= len(values):
+                raise OSError
+            return values[index]
+
+        with mock.patch.object(winreg, "OpenKey", mock.MagicMock()), mock.patch.object(winreg, "EnumValue", enum):
+            found = desktop.webview_dpi_overrides()
+        self.assertEqual(list(found), [values[0][0]])
+
 
 if __name__ == "__main__":
     unittest.main()
