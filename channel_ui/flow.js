@@ -1,5 +1,6 @@
 import {createViewport, formatCount, formatDisplayNumber, niceStep} from '/cad-view.js';
 import {createContourPanel} from '/contour-view.js';
+import {createTimeHistory} from '/time-history.js';
 import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
 import {CUSTOM_FLUID, FLUIDS as fluidModels, fluidProperties} from '/fluid-properties.js';
 
@@ -68,7 +69,8 @@ const meshSurfaceCache = new Map();
 const orthogonalityFormat = new Intl.NumberFormat('ko-KR', {maximumSignificantDigits: 6});
 
 function format(value, unit = '') {
-  return Number.isFinite(value) ? formatDisplayNumber(value) + (unit ? ' ' + unit : '') : '—';
+  // Degrees sit on the number (40.2°); other units after a space.
+  return Number.isFinite(value) ? formatDisplayNumber(value) + (unit === '°' ? unit : unit ? ' ' + unit : '') : '—';
 }
 
 function formatOrthogonality(value) {
@@ -542,7 +544,7 @@ function estimateInput(prefix) {
     mode: transient ? 'transient' : 'steady', model: byId(prefix + 'flow-model').value,
     backend, cells, cellsExact, volumeMm3: volume, sizeMm, acrossCells, wallLayerMm,
     processes: solverProcesses({backend, cells, gdl, cores: environment?.solver_cores,
-      minCells: environment?.parallel_min_cells}),
+      minCells: environment?.parallel_min_cells, perProcess: environment?.min_cells_per_process}),
     meshMethod: prefix ? null : byId('mesh-method').value, gdl,
     inletAreaMm2: area, inletFace: face && {...face, area_mm2: area},
     hydraulicDiameterMm: hydraulicDiameter(face && {...face, area_mm2: area})[0],
@@ -570,6 +572,9 @@ function estimateItem(term, value, note) {
   return item;
 }
 
+// Hybrid CPUs solve on their performance cores only (flow_setup.performance_cores).
+const coreText = count => (environment?.hybrid_cpu ? 'CPU 성능 코어 ' : 'CPU 물리 코어 ') + count;
+
 // How the solver will run, under Compute Device (flow_setup.solver_processes).
 function updateComputeNote(prefix, input) {
   const note = byId(prefix + 'compute-note');
@@ -578,7 +583,9 @@ function updateComputeNote(prefix, input) {
     : (input.cellsExact ? formatCount(input.cells) : '약 ' + roughCount(input.cells)) + '셀: ';
   note.textContent = gpu ? 'GPU 압력 계산은 1프로세스로 풉니다. 지금 솔버 설정에서는 CPU보다 느립니다.'
     : !cells ? ''
-    : input.processes > 1 ? cells + 'CPU 물리 코어 ' + input.processes + '개로 나눠 동시에 계산합니다.'
+    : input.processes > 1 ? cells + coreText(input.processes) + '개로 나눠 동시에 계산합니다.'
+      + (input.processes < (environment?.solver_cores ?? 0)
+        ? ` (코어 ${environment.solver_cores}개 중, 프로세스당 ${formatCount(environment.min_cells_per_process)}셀 이상)` : '')
     : input.gdl ? cells + 'GDL 다공층이 있어 CPU 1코어로 계산합니다(병렬 미검증).'
     : cells + formatCount(environment?.parallel_min_cells ?? 20000) + '셀 미만이라 CPU 1코어로 계산합니다(나누는 비용이 더 큼).';
   note.hidden = !note.textContent;
@@ -1857,16 +1864,20 @@ async function loadMeshPreview(resetView) {
       if(controller.signal.aborted) return;
       const bounds=surface.data.bounds_mm;
       const r=Math.max(...bounds.slice(3).map((v,i)=>v-bounds[i]))/220;
+      const limit=Number(byId('quality-threshold').value);
+      const shown=q.points.filter((_,i)=>q.angles[i]>limit);
       const positions=[];
-      for (const [x,y,z] of q.points) {
+      for (const [x,y,z] of shown) {
         positions.push(x-r,y-r,z,x+r,y-r,z,x,y+r,z,x,y-r,z-r,x,y-r,z+r,x,y+r,z);
       }
       const domain=positions.length?{bounds,edges:[],faces:[{id:'low',positions,color:[1,0.35,0.12,1]}]}:null;
       meshViewport.setModel({domain,wireframe:surface.wireframe});
       meshViewport.setFocus('domain');
       if(resetView) meshViewport.fit();
-      notice('mesh-preview-status', '직교성 최솟값 ' + formatOrthogonality(q.minimum) + ' · 0.9 미달 ' + formatCount(q.below) + '셀 (표시 ' + formatCount(q.points.length) + '개)');
-      byId('mesh-canvas').setAttribute('aria-label','직교 품질 미달 셀 위치');
+      const over=anglesOver(q.non_orthogonality,limit);
+      notice('mesh-preview-status', '비직교각 ' + format(limit, '°') + ' 초과 ' + formatCount(over) + '셀'
+        + (over > shown.length ? ' (가장 나쁜 ' + formatCount(shown.length) + '개 표시)' : '') + ' · 최대 ' + format(q.max_non_orthogonality_deg, '°'));
+      byId('mesh-canvas').setAttribute('aria-label','비직교각 ' + limit + '도 초과 셀 위치');
       return;
     }
     let data, wireframe;
@@ -1934,6 +1945,7 @@ function showMeshPreview(run) {
   byId('mesh-section').value = '';
   byId('mesh-position').value = 500;
   byId('mesh-slice').hidden = true;
+  byId('quality-threshold-field').hidden = true;
   byId('mesh-section-view').hidden = true;
   byId('mesh-patch-key').hidden = false;
   loadMeshPreview(true);
@@ -1946,12 +1958,8 @@ function showMesh(run) {
   const wasHidden = card.hidden;
   card.hidden = !mesh && !run?.files?.case && !run?.files?.mesh;
   byId('mesh-empty-step').hidden = !card.hidden;
-  loadQuality(run?.files?.msh ? run.id : '');
-  if (run?.mesh?.method === 'snappy-hex' && run.files?.mesh) {
-    // No Gmsh file to map cell by cell; checkMesh's summary stands in.
-    notice('quality-status', 'Hex Dominant 메쉬의 품질은 OpenFOAM checkMesh 기준입니다. 최대 비직교각 '
-      + format(run.mesh.max_non_orthogonality_deg, '°') + ' (20° 이하는 보정 0회, 그보다 크면 2회).');
-  }
+  // Gmsh meshes from domain.msh; Hex Dominant from its OpenFOAM polyMesh (mesh_quality.polymesh_quality).
+  loadQuality(run?.files?.msh || (run?.mesh?.method === 'snappy-hex' && run.files?.mesh) ? run.id : '');
   if (card.hidden) return;
   if (wasHidden && location.hash === '#mesh-results') card.scrollIntoView();
   download('mesh-link', run, 'msh', 'domain.msh');
@@ -1960,6 +1968,9 @@ function showMesh(run) {
   const faces = mesh?.patch_faces;
   const quality = mesh?.orthogonal_quality;
   const isHex = mesh?.method === 'hex-sweep';
+  // Gmsh meshes record orthogonality (cos of the angle); Hex Dominant the checkMesh angle.
+  const maxAngle = quality ? Math.acos(Math.min(1, Math.max(0, quality.min))) * 180 / Math.PI
+    : mesh?.max_non_orthogonality_deg;
   const readouts = byId('mesh-quality-summary');
   readouts.hidden = !mesh;
   byId('mesh-details').hidden = !mesh;
@@ -1969,7 +1980,7 @@ function showMesh(run) {
       mesh.layers ? ['Boundary Layers (경계층 평균)', format(mesh.layers.average) + ' / ' + formatCount(mesh.boundary_layers) + '층'
         + (mesh.layers.minimum != null ? ' · 최소 ' + formatCount(mesh.layers.minimum) : '')]
         : ['Nodes (절점)', formatCount(mesh.nodes)],
-    quality ? ['Minimum Orthogonality (최소 직교성)', formatOrthogonality(quality.min)]
+    maxAngle != null ? ['Max Non-orthogonality (최대 비직교각)', format(maxAngle, '°')]
         : ['Inlet Area (입구 면적)', format(mesh.inlet_area_mm2, 'mm²')],
     ];
     readouts.replaceChildren(...measurements.map(([term, value]) => description(term, value)));
@@ -1982,19 +1993,19 @@ function showMesh(run) {
     ...(mesh.layers ? [['벽 경계층 (요청 / 평균 / 두께)', formatCount(mesh.boundary_layers) + ' / ' + format(mesh.layers.average) + '층 / '
       + format(mesh.layers.thickness_m * 1000, 'mm') + ' (목표의 ' + format(mesh.layers.thickness_percent, '%') + ')'
       + (mesh.first_layer_mm ? ' · 첫 층 ' + format(mesh.first_layer_mm, 'mm') : '')
-      + (mesh.layer_thickness_mm ? ' · 지정 전체 ' + format(mesh.layer_thickness_mm, 'mm') : ' · 자동')]] : []),
+      + (mesh.layer_thickness_mm ? ' · 지정 전체 ' + format(mesh.layer_thickness_mm, 'mm') : ' · 자동')],
+      // Average layers over requested layers: wall faces snappyHexMesh left bare pull it down.
+      ...(mesh.boundary_layers ? [['Layer Coverage (경계층 달성률)', format(100 * mesh.layers.average / mesh.boundary_layers, '%')
+        + ' (평균 층수 / 요청 층수, 근사)']] : [])] : []),
     ...(mesh.curvature_refinement != null ? [['곡면 세분화', mesh.curvature_refinement ? formatCount(mesh.curvature_refinement) + '단계 (곡면 셀 1/' + 2 ** mesh.curvature_refinement + ')' : '끔']] : []),
     ...layerRegionRows(mesh),
-    ...(mesh.max_non_orthogonality_deg != null ? [['최대 비직교각', format(mesh.max_non_orthogonality_deg, '°')]] : []),
     ['절점', formatCount(mesh.nodes)],
     ['입구 면적', format(mesh.inlet_area_mm2, 'mm²')],
     ['출구 면적', format(mesh.outlet_area_mm2, 'mm²')],
     ['입구 / 출구 / 벽 메쉬면', [faces?.inlet, faces?.outlet, faces?.walls].map(formatCount).join(' / ')],
-    ...(quality ? [
-      ['직교 품질 평균', formatOrthogonality(quality.average)],
-      ['직교 품질 최댓값', formatOrthogonality(quality.max)],
-      ['직교성 ' + format(quality.target_min) + ' 미달 셀', formatCount(quality.below_target)],
-    ] : [['최소 메쉬 품질 (SICN)', format(mesh.quality_min_sicn)]]),
+    ...(maxAngle != null ? [['최대 비직교각', format(maxAngle, '°') + ' (20° 이하 보정 불필요 · 70° 초과 checkMesh 불합격)']] : []),
+    ...(quality ? [['직교 품질 평균 (cos 비직교각)', formatOrthogonality(quality.average)]]
+      : [['최소 메쉬 품질 (SICN)', format(mesh.quality_min_sicn)]]),
   ] : [];
   // Rows a mesh kind does not record (e.g. Gmsh-only figures for Hex Dominant) are left out.
   byId('mesh-data').replaceChildren(...rows.filter(([, value]) => !/^[—\s/]+$/.test(value))
@@ -2093,6 +2104,7 @@ function showResults(run) {
   const reynolds = summary && run.reynolds;
   showReynolds('reynolds-result-note', reynolds && {...reynolds, peak: false});
   contourPanel.setRun(live ? {...run, contours: true} : summary ? run : null);
+  timeHistory.setRun(run);
   const form = byId('live-inlet');
   form.hidden = !(run?.inlet_open && run.status === 'running' && !run.finish_requested);
   if (form.dataset.run !== (run?.id || '')) {
@@ -2489,13 +2501,28 @@ function timedInputs(prefix) {
     save_interval_s: saveMode === 'interval' ? byId(prefix + 'save-interval').valueAsNumber : null,
     save_count: saveMode === 'count' ? byId(prefix + 'save-count').valueAsNumber : null,
     flow_schedule: schedule,
+    probe_points_mm: probePoints(byId(prefix + 'probe-points').value),
   };
+}
+
+// Probe points typed one per line as "x, y, z" in mm (flow_setup.PROBE_LIMIT).
+const PROBE_LIMIT = 8;
+function probePoints(text) {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines.length > PROBE_LIMIT) throw new Error(`관찰 점은 최대 ${PROBE_LIMIT}개까지 지정할 수 있습니다.`);
+  return lines.map((line, index) => {
+    const values = line.split(/[\s,;]+/).filter(Boolean).map(Number);
+    if (values.length !== 3 || !values.every(Number.isFinite)) {
+      throw new Error(`관찰 점 ${index + 1}번째 줄은 "x, y, z" 숫자 세 개(mm)로 입력하세요.`);
+    }
+    return values;
+  });
 }
 
 function showTransientFields(prefix) {
   const transient = byId(prefix + 'mode').value === 'transient';
   byId(prefix + 'transient-fields').hidden = !transient;
-  for (const id of ['end-time', 'time-step-mode', 'time-step', 'save-mode']) byId(prefix + id).disabled = !transient;
+  for (const id of ['end-time', 'time-step-mode', 'time-step', 'save-mode', 'probe-points']) byId(prefix + id).disabled = !transient;
   const fields = byId(prefix + 'schedule-fields');
   fields.disabled = !transient || fields.hidden;
   showTimeStep(prefix);
@@ -2604,6 +2631,11 @@ function openMeshSolveDialog() {
   setInletValue('saved-', setup.inlet_speed_m_s, inletArea);
   showOutletFields('saved-');
   resetSchedule('saved-', setup.flow_schedule);
+  byId('saved-probe-points').value = (setup.probe_points_mm ?? []).map(point => point.join(', ')).join('\n');
+  const bounds = solveSource.mesh?.bounds_mm;
+  byId('saved-probe-bounds').textContent = '입출구 압력차와 입구 유량은 매 스텝 기록합니다. 관찰 점을 적으면 그 위치의 속도·압력도 매 스텝 기록합니다.'
+    + (bounds ? ' 메쉬 범위: ' + 'xyz'.split('').map((axis, i) => axis + ' ' + formatDisplayNumber(bounds[i])
+      + '~' + formatDisplayNumber(bounds[i + 3])).join(', ') + ' mm' : '');
   byId('saved-inlet-condition').options[1].disabled = !(inletArea > 0);
   byId('mesh-solve-source').textContent = solveSource.id + ' · 목표 메쉬 길이 '
     + format(setup.mesh_mm, 'mm') + ' · 입구 면적 ' + format(inletArea, 'mm²');
@@ -2671,6 +2703,7 @@ byId('mesh-fit').onclick = () => meshViewport?.fit();
 byId('mesh-hide-face').onclick = hideMeshFace;
 byId('mesh-show-faces').onclick = showMeshFaces;
 byId('mesh-clip').onchange = () => loadMeshPreview(false);
+byId('quality-threshold').onchange = () => loadMeshPreview(false);
 // H hides the picked mesh face while the mesh step is shown (as in CAD).
 window.addEventListener('keydown', (event) => {
   if (event.key.toLowerCase() !== 'h' || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
@@ -2687,6 +2720,7 @@ byId('mesh-section').onchange = (event) => {
   clearTimeout(previewTimer);
   const section = ['x','y','z'].includes(event.target.value);
   byId('mesh-slice').hidden = !section;
+  byId('quality-threshold-field').hidden = event.target.value !== 'quality';
   byId('mesh-section-view').hidden = !section;
   byId('mesh-patch-key').hidden = section;
   if (section) showSlicePosition();
@@ -2915,7 +2949,16 @@ byId('storage-compact').onclick = async () => {
 };
 refreshStorage();
 
-function renderSpectrum(title, stats, reverse, formatValue = format) {
+// Cells above an angle from the non-orthogonality bands (mesh_quality.ANGLE_BANDS);
+// the map thresholds (20, 45, 65°) are band edges.
+function anglesOver(stats, limit) {
+  const first = stats.bands.indexOf(limit);
+  return first < 0 ? 0 : stats.counts.slice(first).reduce((sum, count) => sum + count, 0);
+}
+
+// Server grades (stats.grades) name each band in order; otherwise five generic
+// grades, best last (reverse: lower values are better).
+function renderSpectrum(title, stats, reverse, formatValue = format, unit = '') {
   const section = document.createElement('section');
   const heading = document.createElement('h4');
   heading.textContent = title;
@@ -2933,10 +2976,13 @@ function renderSpectrum(title, stats, reverse, formatValue = format) {
     const item = document.createElement('li');
     const grade = reverse ? 4 - index : index;
     const label = document.createElement('strong');
-    label.textContent = grades[grade];
+    label.textContent = stats.grades?.[index] ?? grades[grade];
     item.dataset.grade = grade;
     const range = document.createElement('span');
-    range.textContent = format(stats.bands[index]) + '–' + format(stats.bands[index + 1]);
+    // The last band also counts values above it (mesh_quality.spectrum).
+    const open = index === stats.counts.length - 1 && stats.max > stats.bands[index + 1];
+    range.textContent = open ? format(stats.bands[index], unit) + ' 이상'
+      : format(stats.bands[index]) + '–' + format(stats.bands[index + 1], unit);
     const value = document.createElement('span');
     value.className = 'quality-count';
     value.textContent = formatCount(count) + '셀';
@@ -2963,9 +3009,16 @@ async function loadQuality(id) {
   try {
     const q = await request(runPath + '/' + id + '/quality-map');
     if (qualityRun !== id) return;
-    byId('quality-spectrum').replaceChildren(renderSpectrum('Orthogonality (직교성)', q.orthogonality, false, formatOrthogonality),
-      renderSpectrum('Skewness (각도 왜곡도)', q.skewness, true));
-    notice('quality-status', '직교성 0.9 미달 ' + formatCount(q.below) + '셀');
+    const foam = q.skewness.kind === 'openfoam';
+    const angle = q.non_orthogonality;
+    byId('quality-spectrum').replaceChildren(
+      renderSpectrum('Non-orthogonality (비직교각)', angle, true, (value) => format(value, '°'), '°'),
+      renderSpectrum(foam ? 'Skewness (OpenFOAM 왜곡도 · checkMesh 한계 4)' : 'Skewness (각도 왜곡도)', q.skewness, true),
+      renderSpectrum('Size Ratio (이웃 셀 크기 비)', q.size_ratio, true));
+    notice('quality-status', '최대 비직교각 ' + format(q.max_non_orthogonality_deg, '°')
+      + ' · 65° 초과 ' + formatCount(anglesOver(angle, 65)) + '셀 · 70° 초과 ' + formatCount(anglesOver(angle, 70)) + '셀'
+      + ' · 최대 크기 비 ' + format(q.size_ratio.max)
+      + (foam ? ' (비직교각은 checkMesh와 같은 계산)' : ''));
   } catch (error) {
     if (qualityRun === id) notice('quality-status', error.message);
   }
@@ -3089,6 +3142,7 @@ async function loadResiduals(run) {
   }
 }
 const contourPanel = createContourPanel(request, wireframeForRun);
+const timeHistory = createTimeHistory(request);
 window.addEventListener('popstate', () => {
   navigateStep(currentStep(), false);
   chooseRun(new URL(location.href).searchParams.get('run'));

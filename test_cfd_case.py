@@ -1,6 +1,7 @@
 """Regression checks for CAD case setup and post-processing without a solver."""
 
 import csv
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -253,13 +254,77 @@ class CfdCaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "표면 보기"):
             flow_contours.preview(mesh, "wall_shear", "x")
 
+    def test_transient_history_reads_every_step_across_restarts(self):
+        self.assertIsNone(cfd_case.transient_history(self.case, 2))
+        post = self.case / "postProcessing"
+
+        def write(name, start, filename, text):
+            folder = post / name / start
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / filename).write_text(text, encoding="utf-8")
+
+        # A restart at 0.002 s with the inlet flow changed; the overlapping 0.002 s row is the later one.
+        write("flowformInletPressure", "0", "surfaceFieldValue.dat", "# Time areaAverage(p)\n0.001\t5\n0.002\t6\n")
+        write("flowformInletPressure", "0.002", "surfaceFieldValue.dat", "0.002\t7\n0.003\t8\n")
+        write("flowformOutletPressure", "0", "surfaceFieldValue.dat", "0.001 1\n0.002 1\n0.003 1\n")
+        write(cfd_case.FLOW_MONITOR, "0", "surfaceFieldValue.dat", "0.001 -1e-6\n0.002 -1e-6\n")
+        write(cfd_case.FLOW_MONITOR, "0.002", "surfaceFieldValue.dat", "0.002 -2e-6\n0.003 -2e-6\n")
+        header = "# Probe 0 (0.0025 0 0.001)\n# Probe 1 (0.004 0 0.001)\n#  Probe 0 1\n#  Time\n"
+        write(cfd_case.PROBES, "0", "p", header + "0.001 1 2\n0.002 3 4\n")
+        write(cfd_case.PROBES, "0", "U", header + "0.001 (1 2 3) (4 5 6)\n0.002 (1 2 3) (4 5 6)\n")
+        # A point in a solid reads as a huge value; the restart reused the folder name.
+        write(cfd_case.PROBES, "0.002", "U", header + "0.003 (7 8 9) (1e+300 1e+300 1e+300)\n")
+        write(cfd_case.PROBES, "0.002", "p_0.002", header + "0.003 5 1e+300\n")
+        history = cfd_case.transient_history(self.case, 2)
+        self.assertEqual(history["time"], [0.001, 0.002, 0.003])
+        self.assertEqual(history["pressure_drop_pa"], [8, 12, 14])
+        self.assertEqual([round(v, 9) for v in history["ml_min"]], [60, 120, 120])
+        self.assertEqual([probe["point_mm"] for probe in history["probes"]], [[2.5, 0, 1], [4, 0, 1]])
+        first, second = history["probes"]
+        self.assertEqual(first["p_pa"], [2, 6, 10])
+        self.assertEqual(first["uy"], [2, 2, 8])
+        self.assertEqual(second["uz"][:2], [6, 6])
+        self.assertTrue(math.isnan(second["uz"][2]) and math.isnan(second["p_pa"][2]))
+
+    def test_oscillation_frequency_amplitude_and_steady_signals(self):
+        # Adaptive steps: uneven spacing around 0.2 ms; 15 Hz after a decaying start.
+        times, t = [], 0.0
+        while t <= 1.0:
+            times.append(t)
+            t += 0.0002 * (1 + 0.3 * math.sin(40 * t))
+        signal = [7.3 + 0.05 * math.sin(2 * math.pi * 15 * t) + 2 * math.exp(-t / 0.05) for t in times]
+        settled = cfd_case.oscillation(times, signal, start=0.4)
+        self.assertAlmostEqual(settled["frequency_hz"], 15, delta=0.15)
+        self.assertAlmostEqual(settled["amplitude"], 0.05, delta=0.002)
+        self.assertAlmostEqual(settled["mean"], 7.3, delta=0.002)
+        self.assertAlmostEqual(settled["cycles"], 9, delta=0.2)
+        self.assertGreaterEqual(settled["start_s"], 0.4)
+        # A steady or slowly settling signal has no period.
+        self.assertIsNone(cfd_case.oscillation(times, [7.3] * len(times))["frequency_hz"])
+        drift = cfd_case.oscillation(times, [7.3 + math.exp(-t / 0.3) for t in times], start=0.2)
+        self.assertIsNone(drift["frequency_hz"])
+        # Under two cycles in the window: no period either.
+        self.assertIsNone(cfd_case.oscillation(times, signal, start=0.9)["frequency_hz"])
+        self.assertIsNone(cfd_case.oscillation(times, signal, start=2))
+        # Missing values (points in a solid) are skipped.
+        self.assertIsNone(cfd_case.oscillation(times, [math.nan] * len(times)))
+
     def test_steady_pressure_drop_is_monitored_and_its_spread_reported(self):
         cfd_case.prepare(self.case, STEADY)
         functions = self.stored("system/functions")
         self.assertIn("flowformInletPressure", functions)
         self.assertIn("patch outlet;", functions)
+        self.assertNotIn(cfd_case.FLOW_MONITOR, functions)
         cfd_case.prepare(self.case, TRANSIENT)
-        self.assertNotIn("flowformInletPressure", self.stored("system/functions"))
+        # Transient runs log every step too, with the inlet flow; probes only when points are given.
+        functions = self.stored("system/functions")
+        self.assertIn("flowformInletPressure", functions)
+        self.assertIn(cfd_case.FLOW_MONITOR, functions)
+        self.assertNotIn(cfd_case.PROBES, functions)
+        cfd_case.prepare(self.case, {**TRANSIENT, "probe_points_mm": [[2.5, 0, 1], [-1, 0.5, 0]]})
+        self.assertIn("probeLocations ((0.0025 0 0.001) (-0.001 0.0005 0));", self.stored("system/functions"))
+        cfd_case.prepare(self.case, {**STEADY, "probe_points_mm": [[2.5, 0, 1]]})
+        self.assertNotIn(cfd_case.PROBES, self.stored("system/functions"))
         for name, values in (("flowformInletPressure", [12, 11, 10.5, *[10.001] * 97, 10.002]),
                              ("flowformOutletPressure", [0] * 101)):
             folder = self.case / "postProcessing" / name / "0"

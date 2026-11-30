@@ -14,6 +14,9 @@ GDL_PATCHES = frozenset(("channelCouple", "gdlCouple", "gdlWalls"))
 GDL_ZONE = "gdl"
 # surfaceFieldValue function objects of steady runs: name -> patch.
 PRESSURE_MONITORS = {"flowformInletPressure": "inlet", "flowformOutletPressure": "outlet"}
+# Transient runs only: inlet volume flow (sum of phi) and the probe points.
+FLOW_MONITOR = "flowformInletFlow"
+PROBES = "flowformProbes"
 # Share of the last iterations over which the pressure drop's spread is reported.
 BAND_WINDOW = 0.1
 BAND_MIN_ITERATIONS = 50
@@ -168,9 +171,14 @@ runTimeModifiable no;
 {time_controls}{pressure_library}""")
     # flowformStop ends the run now; flowformSegment ends it at the next
     # write so a changed inlet flow can start from a saved time.
-    # Steady runs also log the inlet and outlet mean pressure every iteration,
-    # so a run whose residual stalls can still be judged by its pressure drop.
-    monitors = "" if transient else "".join(f"""{name}
+    # Every step or iteration also logs the inlet and outlet mean pressure, so
+    # a steady run whose residual stalls can still be judged by its pressure
+    # drop. Transient runs add the inlet flow and the probe points: the time
+    # history read by transient_history (HANDOFF T1, 2026-11-30).
+    surface = [(name, patch, "areaAverage", "p") for name, patch in PRESSURE_MONITORS.items()]
+    if transient:
+        surface.append((FLOW_MONITOR, "inlet", "sum", "phi"))
+    monitors = "".join(f"""{name}
 {{
     type surfaceFieldValue;
     libs ("libfieldFunctionObjects.so");
@@ -180,10 +188,24 @@ runTimeModifiable no;
     writeFields no;
     select patch;
     patch {patch};
-    operation areaAverage;
-    fields (p);
+    operation {operation};
+    fields ({field});
 }}
-""" for name, patch in PRESSURE_MONITORS.items())
+""" for name, patch, operation, field in surface)
+    points = setup.get("probe_points_mm") if transient else None
+    if points:
+        locations = " ".join("(" + " ".join(foam_number(v / 1000) for v in point) + ")" for point in points)
+        monitors += f"""{PROBES}
+{{
+    type probes;
+    libs ("libsampling.so");
+    writeControl timeStep;
+    writeInterval 1;
+    log no;
+    fields (p U);
+    probeLocations ({locations});
+}}
+"""
     foam_file(case, "system", "functions", "dictionary", """flowformStop
 {
     type stopAtFile;
@@ -426,6 +448,135 @@ def pressure_drop_history(case, rho):
         series.append(values)
     inlet, outlet = series
     return {step: (inlet[step] - outlet[step]) * rho for step in sorted(inlet.keys() & outlet.keys())}
+
+
+def monitor_files(case, name):
+    """Files of one function object, oldest start time first. A restarted run
+    writes a new start-time folder, and a file that already exists there gets the
+    start time appended to its name; later files win where times overlap."""
+    folders = []
+    for folder in (case / "postProcessing" / name).glob("*"):
+        try:
+            folders.append((float(folder.name), folder))
+        except ValueError:
+            continue
+    files = []
+    for _, folder in sorted(folders, key=lambda item: item[0]):
+        files += sorted((path for path in folder.iterdir() if path.is_file()), key=lambda p: (len(p.name), p.name))
+    return files
+
+
+PROBE_HEADER = re.compile(rf"^#\s*Probe\s+(\d+)\s*\(\s*({NUMBER})\s+({NUMBER})\s+({NUMBER})\s*\)")
+# probes writes a huge value where a point lies outside the mesh.
+UNSET = 1e30
+
+
+def read_columns(path, width):
+    """time -> values per probe (width numbers each, vectors in parentheses)."""
+    rows = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.replace("(", " ").replace(")", " ").split()
+        try:
+            values = [float(part) for part in parts]
+        except ValueError:
+            continue
+        if len(values) < 1 + width or (len(values) - 1) % width:
+            continue
+        rows[values[0]] = [math.nan if not math.isfinite(v) or abs(v) > UNSET else v for v in values[1:]]
+    return rows
+
+
+def transient_history(case, rho):
+    """Every solver step of a transient run from its function objects (write_case):
+    time (s), pressure drop (Pa), inlet flow (mL/min) and, per probe point, p (Pa)
+    and U (m/s). None for runs written before the history existed."""
+    series = {}
+    for name in (*PRESSURE_MONITORS, FLOW_MONITOR):
+        values = {}
+        for path in monitor_files(case, name):
+            values.update({t: row[0] for t, row in read_columns(path, 1).items()})
+        series[name] = values
+    inlet, outlet = (series[name] for name in PRESSURE_MONITORS)
+    times = sorted(inlet.keys() & outlet.keys())
+    if not times:
+        return None
+    flow = series[FLOW_MONITOR]
+    history = {
+        "time": times,
+        "pressure_drop_pa": [(inlet[t] - outlet[t]) * rho for t in times],
+        # phi sums to a negative inflow at the inlet; m³/s to mL/min.
+        "ml_min": [-flow[t] * 6e7 if t in flow else None for t in times],
+        "probes": [],
+    }
+    # Columns follow the header's probe lines, in order.
+    points, fields = [], {"p": {}, "U": {}}
+    for path in monitor_files(case, PROBES):
+        field = path.name.split("_")[0]
+        if field not in fields:
+            continue
+        header = [[round(float(match[i]) * 1000, 9) for i in (2, 3, 4)]
+                  for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[:200]
+                  if (match := PROBE_HEADER.match(line))]
+        points = points or header
+        fields[field].update(read_columns(path, 3 if field == "U" else 1))
+    for index, point in enumerate(points):
+        probe = {"point_mm": point}
+        for key, field, width, offset in (("p_pa", "p", 1, 0), ("ux", "U", 3, 0), ("uy", "U", 3, 1), ("uz", "U", 3, 2)):
+            rows = fields[field]
+            scale = rho if field == "p" else 1
+            probe[key] = [rows[t][index * width + offset] * scale
+                          if t in rows and len(rows[t]) > index * width + offset else None for t in times]
+        history["probes"].append(probe)
+    return history
+
+
+def oscillation(times, values, start=0.0):
+    """Mean, amplitude and dominant frequency of a signal from `start` (s) on.
+
+    amplitude is half the peak-to-peak range. The frequency is the strongest
+    peak of the spectrum of the signal resampled at its median step (adaptive
+    time steps are uneven), refined by a parabola through the peak bins. It is
+    None with fewer than two cycles in the window or when the peak does not
+    stand out (under 3 times the median spectral level): a steady or drifting
+    signal has no period."""
+    import numpy as np
+
+    pairs = [(t, v) for t, v in zip(times, values) if t >= start and v is not None and math.isfinite(v)]
+    if len(pairs) < 3:
+        return None
+    t, v = (np.array(column, dtype=float) for column in zip(*pairs))
+    result = {"start_s": float(t[0]), "end_s": float(t[-1]), "samples": len(t), "mean": float(v.mean()),
+              "amplitude": float((v.max() - v.min()) / 2), "rms": float(v.std()),
+              "frequency_hz": None, "period_s": None, "cycles": None}
+    duration = t[-1] - t[0]
+    steps = np.diff(t)
+    steps = steps[steps > 0]
+    if duration <= 0 or not len(steps) or result["rms"] <= 1e-12 * max(1.0, abs(result["mean"])):
+        return result
+    step = float(np.median(steps))
+    count = min(int(duration / step) + 1, 1 << 18)
+    grid = np.linspace(t[0], t[-1], count)
+    signal = np.interp(grid, t, v)
+    # Remove the mean and a linear drift so a settling signal does not show as a low peak.
+    signal -= np.polyval(np.polyfit(grid, signal, 1), grid)
+    spectrum = np.abs(np.fft.rfft(signal * np.hanning(count)))
+    if len(spectrum) < 4:
+        return result
+    peak = int(np.argmax(spectrum[1:])) + 1
+    if spectrum[peak] < 3 * np.median(spectrum[1:]):
+        return result
+    shift = 0.0
+    if 1 < peak < len(spectrum) - 1:
+        a, b, c = spectrum[peak - 1:peak + 2]
+        denominator = a - 2 * b + c
+        shift = 0.5 * (a - c) / denominator if denominator else 0.0
+    frequency = (peak + shift) / (count * (grid[1] - grid[0]))
+    if frequency <= 0 or frequency * duration < 2:
+        return result
+    result.update(frequency_hz=float(frequency), period_s=float(1 / frequency), cycles=float(frequency * duration))
+    return result
 
 
 def pressure_drop_stability(history):

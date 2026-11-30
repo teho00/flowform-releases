@@ -20,6 +20,16 @@ COMMANDS = ("gmshToFoam", "checkMesh", "foamRun", "foamPostProcess",
 # start-ups (about a second each) outweigh the gain below about 20k cells.
 # channel_ui/run-estimate.js solverProcesses uses the same rule.
 PARALLEL_MIN_CELLS = 20_000
+# Probe points of a transient run (cfd_case.PROBES), flow.js probePoints.
+PROBE_LIMIT = 8
+
+
+def probes_outside(points, bounds):
+    """1-based numbers of probe points (mm) outside the mesh bounds (mm:
+    xmin, ymin, zmin, xmax, ymax, zmax). Points inside the box can still lie in
+    a solid; their values read as missing (cfd_case.UNSET)."""
+    return [index for index, point in enumerate(points, 1)
+            if any(not bounds[axis] <= point[axis] <= bounds[axis + 3] for axis in range(3))]
 # Swept structured hexahedra; "hex-dominant" is the earlier sweep with one
 # prism column (shown as "Hex Sweep + 프리즘 (이전 방식)", kept for saved runs).
 HEX_MESH_METHODS = ("hex-sweep", "hex-dominant")
@@ -212,8 +222,15 @@ def environment(demo):
         "mesh_ready": not mesh_problems, "mesh_problems": mesh_problems,
         "gpu_pressure_ready": gpu_ready, "contour_save_count": True,
         # MPI rule for the run estimate (solver_processes, run-estimate.js solverProcesses).
-        "solver_cores": physical_cores(), "parallel_min_cells": PARALLEL_MIN_CELLS,
+        "solver_cores": solver_cores(wsl=backend == "wsl"), "parallel_min_cells": PARALLEL_MIN_CELLS,
+        "min_cells_per_process": MIN_CELLS_PER_PROCESS, "hybrid_cpu": hybrid_cpu(),
     }
+
+
+def hybrid_cpu():
+    """True on a CPU with performance and efficiency cores (Windows only)."""
+    cores = windows_cores() if os.name == "nt" else None
+    return bool(cores and cores[1] < cores[0])
 
 
 def solver_command(environment, case, name, *arguments):
@@ -254,47 +271,135 @@ def parallel_command(environment, case, run_id, action, name=None, *arguments, p
             str(case), run_id, action, *argv]
 
 
+def core_relationships(buffer):
+    """EfficiencyClass of each physical core in a GetLogicalProcessorInformationEx
+    (RelationProcessorCore) buffer: SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX is
+    Relationship (DWORD), Size (DWORD), then PROCESSOR_RELATIONSHIP whose bytes
+    are Flags and EfficiencyClass."""
+    classes, offset = [], 0
+    while offset + 10 <= len(buffer):
+        relationship = int.from_bytes(buffer[offset:offset + 4], "little")
+        size = int.from_bytes(buffer[offset + 4:offset + 8], "little")
+        if size <= 0:
+            break
+        if relationship == 0:
+            classes.append(buffer[offset + 9])
+        offset += size
+    return classes
+
+
+def performance_cores(classes):
+    """Cores for MPI on a hybrid CPU: only the highest efficiency class (performance
+    cores). Every rank waits for the slowest one at each solver step, so a rank on
+    an efficiency core holds back the whole run. Equal classes: every core."""
+    return classes.count(max(classes)) if classes else 0
+
+
+@lru_cache(maxsize=1)
+def windows_cores():
+    """(physical cores, performance cores) as Windows sees them, or None."""
+    try:
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        size = ctypes.c_ulong(0)
+        kernel.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(size.value)
+        if not size.value or not kernel.GetLogicalProcessorInformationEx(0, buffer, ctypes.byref(size)):
+            return None
+        classes = core_relationships(buffer.raw[:size.value])
+        return (len(classes), performance_cores(classes)) if classes else None
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def cpuinfo_cores(text):
+    """Distinct (physical id, core id) pairs in /proc/cpuinfo, the cores Open MPI
+    gives a slot each (mpirun without --oversubscribe fails past them)."""
+    pairs, physical = set(), None
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() == "physical id":
+            physical = value.strip()
+        elif key.strip() == "core id":
+            pairs.add((physical, value.strip()))
+    return len(pairs)
+
+
 @lru_cache(maxsize=1)
 def physical_cores():
-    """Physical CPU cores of this PC (CFD gains little from hyper-threads)."""
+    """Cores for the solver on this machine (CFD gains little from hyper-threads):
+    Windows performance cores, or /proc/cpuinfo cores within this process's CPUs."""
     count = getattr(os, "cpu_count", None)
     logical = (count() if count else None) or 1
     if os.name == "nt":
-        try:
-            import ctypes
-            kernel = ctypes.windll.kernel32
-            size = ctypes.c_ulong(0)
-            kernel.GetLogicalProcessorInformation(None, ctypes.byref(size))
-            buffer = ctypes.create_string_buffer(size.value)
-            if kernel.GetLogicalProcessorInformation(buffer, ctypes.byref(size)):
-                # SYSTEM_LOGICAL_PROCESSOR_INFORMATION: mask (pointer), relationship (int), 16-byte union.
-                pointer = ctypes.sizeof(ctypes.c_void_p)
-                entry = pointer + 8 + 16 if pointer == 8 else pointer + 4 + 16
-                cores = sum(1 for offset in range(0, size.value - entry + 1, entry)
-                            if int.from_bytes(buffer.raw[offset + pointer:offset + pointer + 4], "little") == 0)
-                if 0 < cores <= logical:
-                    return cores
-        except (OSError, AttributeError, ValueError):
-            pass
-    else:
-        try:
-            pairs = set()
-            physical = None
-            for line in Path("/proc/cpuinfo").read_text().splitlines():
-                key, _, value = line.partition(":")
-                if key.strip() == "physical id":
-                    physical = value.strip()
-                elif key.strip() == "core id":
-                    pairs.add((physical, value.strip()))
-            if 0 < len(pairs) <= logical:
-                return len(pairs)
-        except OSError:
-            pass
-    return logical
+        cores = windows_cores()
+        if cores and 0 < cores[1] <= logical:
+            return cores[1]
+        return logical
+    try:
+        allowed = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        allowed = logical
+    try:
+        cores = cpuinfo_cores(Path("/proc/cpuinfo").read_text())
+    except OSError:
+        cores = 0
+    return max(1, min(cores, allowed) if cores else allowed)
+
+
+# WSL can be limited below the Windows count (.wslconfig processors=N); mpirun
+# then has fewer slots than Windows cores and refuses to start (HANDOFF P4).
+WSL_CORES = 'nproc; cat /proc/cpuinfo'
+_wsl_cores = None
+
+
+def wsl_cores():
+    """Cores mpirun can use inside WSL: /proc/cpuinfo cores, at most `nproc`.
+    None when WSL does not answer (not cached, so a later call tries again)."""
+    global _wsl_cores
+    if _wsl_cores is not None:
+        return _wsl_cores
+    wsl = shutil.which("wsl.exe")
+    if wsl is None:
+        return None
+    try:
+        result = subprocess.run(
+            [wsl, *wsl_distribution_args(), "--cd", "/", "--exec", "bash", "-c", WSL_CORES],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    text = result.stdout.decode("utf-8", errors="replace")
+    first, _, cpuinfo = text.partition("\n")
+    if result.returncode or not first.strip().isdigit():
+        return None
+    allowed = int(first)
+    cores = cpuinfo_cores(cpuinfo)
+    _wsl_cores = max(1, min(cores, allowed) if cores else allowed)
+    return _wsl_cores
+
+
+def solver_cores(wsl=False):
+    """Cores the solver may use: physical_cores, capped by what WSL offers when
+    the solver runs there."""
+    cores = physical_cores()
+    if wsl:
+        inside = wsl_cores()
+        if inside:
+            cores = min(cores, inside)
+    return cores
+
+
+# Each process keeps at least this many cells. The i5-12400F was still faster with
+# 6 processes than 4 at 14,836 cells, about 2,500 cells each (README "CPU 병렬
+# 계산", tools/bench/par.sh); with more cores a small mesh stops splitting further.
+# run-estimate.js solverProcesses gets it from the environment.
+MIN_CELLS_PER_PROCESS = 2_500
 
 
 def solver_processes(setup, cells, cores=None):
-    """MPI processes for a run: physical cores for large CPU runs, else 1.
+    """MPI processes for a run: up to the solver cores for large CPU runs, else 1.
 
     GDL runs (non-conformal couples) and the GPU pressure module stay on one
     process until they are checked in parallel (HANDOFF P2).
@@ -305,7 +410,9 @@ def solver_processes(setup, cells, cores=None):
     cores = cores or physical_cores()
     if requested:
         return max(1, min(int(requested), cores))
-    return cores if cells >= PARALLEL_MIN_CELLS and cores > 1 else 1
+    if cells < PARALLEL_MIN_CELLS or cores <= 1:
+        return 1
+    return max(1, min(cores, cells // MIN_CELLS_PER_PROCESS))
 
 
 def number(body, field, label, *, minimum=None, maximum=None):
@@ -418,6 +525,16 @@ def parse_conditions(body):
                 raise ValueError("유량 변경 시각을 계산 시간 간격의 정수배로 입력하세요.")
             last = t
         if schedule: setup["flow_schedule"] = schedule
+        points = body.get("probe_points_mm") or []
+        if not isinstance(points, list):
+            raise ValueError("관찰 점은 [x, y, z] 좌표(mm)의 목록으로 보내세요.")
+        if len(points) > PROBE_LIMIT:
+            raise ValueError(f"관찰 점은 최대 {PROBE_LIMIT}개까지 지정할 수 있습니다.")
+        for index, point in enumerate(points, 1):
+            if (not isinstance(point, list) or len(point) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e6 for v in point)):
+                raise ValueError(f"관찰 점 {index}의 x, y, z 좌표(mm)를 숫자 세 개로 입력하세요.")
+        if points: setup["probe_points_mm"] = [[float(v) for v in point] for point in points]
         if schedule or save_count or setup.get("save_interval_s"): setup["live"] = True
         setup.update(end_time_s=end, time_step_s=step)
     return setup
@@ -672,7 +789,7 @@ def apply_conditions(saved, changes):
     if "step_count" not in changes and "time_step_s" not in changes and "requested_step_count" in saved:
         conditions["step_count"] = saved["requested_step_count"]
     setup = parse_conditions(conditions)
-    transient_keys = ("live", "flow_schedule", "save_interval_s", "save_count", "step_count", "requested_step_count", "time_step_mode")
+    transient_keys = ("live", "flow_schedule", "probe_points_mm","save_interval_s", "save_count", "step_count", "requested_step_count", "time_step_mode")
     result = {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group")}, **setup, "mesh_only": False}
     check_gdl(result)
     return result

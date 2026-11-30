@@ -227,6 +227,10 @@
                       <button type="button" id="schedule-add">Add Change (변경 시점 추가)</button>
                     </fieldset>
                   </div>
+                  <label class="field probe-field">Probe Points (관찰 점) · x, y, z mm · 한 줄에 하나, 최대 8개
+                    <textarea id="probe-points" rows="2" placeholder="2.5, 0, 2.25" spellcheck="false" disabled></textarea>
+                  </label>
+                  <p class="subtle probe-note">입출구 압력차와 입구 유량은 매 스텝 기록합니다. 관찰 점을 적으면 그 위치의 속도·압력도 매 스텝 기록해 진동 주기를 볼 수 있습니다.</p>
                 </div>
               </fieldset>
             </fieldset>
@@ -346,10 +350,18 @@
                     <label for="mesh-section">메쉬 표시</label>
                     <select id="mesh-section">
                       <option value="">전체 표면</option>
-                      <option value="quality">직교 품질 · 0.9 미달 위치</option>
+                      <option value="quality">비직교각 초과 위치</option>
                       <option value="x">X 단면</option>
                       <option value="y">Y 단면</option>
                       <option value="z">Z 단면</option>
+                    </select>
+                  </div>
+                  <div class="axis-select" id="quality-threshold-field" hidden>
+                    <label for="quality-threshold">기준</label>
+                    <select id="quality-threshold">
+                      <option value="20">20° 초과 (비직교 보정 필요)</option>
+                      <option value="45">45° 초과 (주의)</option>
+                      <option value="65" selected>65° 초과 (위험)</option>
                     </select>
                   </div>
                   <div class="view-buttons" aria-label="메쉬 보기 방향">
@@ -389,7 +401,7 @@
             </div>
             <section class="mesh-assessment" aria-labelledby="quality-title">
               <h3 id="quality-title">Mesh Quality (메쉬 품질 분포)</h3>
-              <p class="subtle">Orthogonality(직교성)는 1에, Skewness(각도 왜곡도)는 0에 가까울수록 좋습니다. 직교성 목표는 0.9 이상입니다.</p>
+              <p class="subtle">Non-orthogonality(비직교각)는 OpenFOAM 정확도와 안정성을 가장 크게 좌우합니다. 20° 이하는 보정이 필요 없고, 45°까지는 비직교 보정으로 충분하며, 65°를 넘으면 위험하고 70°를 넘으면 checkMesh 불합격입니다. 몇 셀만 높은 것은 흔하니 개수와 위치를 함께 봅니다. Size Ratio(이웃 셀 크기 비)는 이웃 셀 부피 비의 세제곱근으로, snappyHexMesh 세분화 경계가 2이고 그보다 크면 급격합니다. Hex Dominant는 checkMesh와 같은 방식으로, 사면체·Hex Sweep은 경계 면을 포함한 셀 각도로 셉니다.</p>
               <p id="quality-status" role="status" class="subtle"></p>
               <div id="quality-spectrum"></div>
             </section>
@@ -541,9 +553,43 @@
                   <div id="contour-colors" class="contour-colors" aria-hidden="true"></div>
                   <div class="contour-values"><span id="contour-min"></span><span id="contour-max"></span></div>
                   <p id="contour-range" class="subtle" hidden></p>
+                  <div class="color-range-tools">
+                    <label for="color-range-mode">Color Range (색 범위)</label>
+                    <select id="color-range-mode">
+                      <option value="auto">Auto (자동)</option>
+                      <option value="manual">Manual (직접 입력)</option>
+                    </select>
+                    <span id="color-range-inputs" hidden>
+                      <label>최소 <input type="number" id="color-range-min" step="any" inputmode="decimal"></label>
+                      <label>최대 <input type="number" id="color-range-max" step="any" inputmode="decimal"></label>
+                      <span id="color-range-unit" class="subtle"></span>
+                    </span>
+                  </div>
+                  <p id="color-range-note" class="subtle" role="status"></p>
                 </div>
               </div>
               <p id="contour-status" class="subtle" role="status"></p>
+            </section>
+            <section id="results-trace" class="chart-section" aria-labelledby="trace-heading" hidden>
+              <div class="section-head">
+                <h3 id="trace-heading">Time History (매 스텝 시간 이력)</h3>
+                <span id="trace-steps" class="subtle"></span>
+              </div>
+              <div class="trace-tools">
+                <label class="field">Signal (신호)
+                  <select id="trace-signal"><option value="pressure_drop_pa">Pressure Drop (입출구 압력차)</option></select>
+                </label>
+                <label class="field">Analysis Start (분석 시작) · s
+                  <input type="number" id="trace-start" min="0" step="any" value="0">
+                </label>
+                <label class="field">Reference Length (기준 길이 L) · mm
+                  <input type="number" id="trace-length" min="0" step="any" placeholder="St 계산용">
+                </label>
+              </div>
+              <svg id="trace-plot" viewBox="0 0 700 200" role="img" aria-labelledby="trace-heading" aria-describedby="trace-note"></svg>
+              <dl class="facts trace-analysis" id="trace-analysis"></dl>
+              <p id="trace-note" class="subtle" role="status"></p>
+              <p class="subtle">그래프를 누르면 그 시각부터 분석합니다. 시작 직후의 과도 구간을 빼야 주기·진폭이 정확합니다.</p>
             </section>
             <div id="result-residuals"></div>
             <details class="dashboard-detail" id="mesh-compare" hidden>
@@ -703,6 +749,10 @@
               <button type="button" id="saved-schedule-add">Add Change (변경 시점 추가)</button>
             </fieldset>
           </div>
+          <label class="field probe-field">Probe Points (관찰 점) · x, y, z mm · 한 줄에 하나, 최대 8개
+            <textarea id="saved-probe-points" rows="2" placeholder="2.5, 0, 2.25" spellcheck="false" disabled></textarea>
+          </label>
+          <p class="subtle probe-note" id="saved-probe-bounds">입출구 압력차와 입구 유량은 매 스텝 기록합니다. 관찰 점을 적으면 그 위치의 속도·압력도 매 스텝 기록해 진동 주기를 볼 수 있습니다.</p>
         </div>
       </fieldset>
       <section class="run-estimate" id="saved-run-estimate" aria-labelledby="saved-run-estimate-title" aria-live="polite" hidden>

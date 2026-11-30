@@ -9,12 +9,16 @@ from unittest.mock import patch
 
 import flow_setup
 
+CPUINFO_2_CORES_4_THREADS = "".join(
+    f"processor\t: {cpu}\nphysical id\t: 0\ncore id\t\t: {cpu // 2}\ncpu cores\t: 2\n\n" for cpu in range(4)
+)
 
 class RuntimeSetupTest(unittest.TestCase):
     def setUp(self):
-        cache = patch.object(flow_setup, "_wsl_environment", None)
-        cache.start()
-        self.addCleanup(cache.stop)
+        for name in ("_wsl_environment", "_wsl_cores"):
+            cache = patch.object(flow_setup, name, None)
+            cache.start()
+            self.addCleanup(cache.stop)
 
     def test_wsl_probe_and_solver_command_when_gmsh_is_unavailable(self):
         wsl = r"C:\Windows\System32\wsl.exe"
@@ -22,11 +26,15 @@ class RuntimeSetupTest(unittest.TestCase):
         results = [
             subprocess.CompletedProcess([], 0, stdout="Ubuntu\r\n".encode("utf-16-le")),
             subprocess.CompletedProcess([], 0, stdout=("\n".join(commands.values()) + "\ngpu-pressure-ready\n").encode()),
+            # .wslconfig processors=4 on a 6-core PC: 2 cores with 2 threads each.
+            subprocess.CompletedProcess([], 0, stdout=b"4\n" + CPUINFO_2_CORES_4_THREADS.encode()),
         ]
         with (
             patch.object(flow_setup, "os", SimpleNamespace(name="nt", environ={})),
             patch.object(flow_setup.shutil, "which", side_effect=lambda name: wsl if name == "wsl.exe" else None),
             patch.object(flow_setup, "gmsh_available", return_value=False),
+            patch.object(flow_setup, "physical_cores", return_value=6),
+            patch.object(flow_setup, "windows_cores", return_value=(6, 6)),
             patch.object(flow_setup.subprocess, "run", side_effect=results) as probe,
         ):
             env = flow_setup.environment(demo=False)
@@ -38,7 +46,11 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertTrue(env["gpu_pressure_ready"])
         self.assertFalse(env["ready"])
         self.assertEqual(env["commands"], commands)
-        self.assertEqual(probe.call_count, 2)
+        # mpirun has one slot per WSL core, so the solver uses 2 and not the 6 Windows cores.
+        self.assertEqual(env["solver_cores"], 2)
+        self.assertFalse(env["hybrid_cpu"])
+        self.assertEqual(env["min_cells_per_process"], flow_setup.MIN_CELLS_PER_PROCESS)
+        self.assertEqual(probe.call_count, 3)
         self.assertEqual(probe.call_args_list[0].args[0], [wsl, "--list", "--quiet"])
         self.assertEqual(probe.call_args_list[1].args[0][-len(flow_setup.COMMANDS):], list(flow_setup.COMMANDS))
         self.assertEqual(argv[:6], [wsl, "--cd", "/", "--exec", "bash", "-c"])
@@ -67,12 +79,66 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(processes({"solver_processes": 2}, 10, cores=6), 2)
         self.assertEqual(processes({"solver_processes": 12}, 10, cores=6), 6)
         self.assertEqual(processes({"solver_processes": 1}, 10 * minimum, cores=6), 1)
-        body = {"mode": "steady", "fluid": "air", "rho": 1.2, "mu": 1.8e-5, "inlet_speed_m_s": 1,
+        # Each process keeps at least MIN_CELLS_PER_PROCESS cells on a many-core PC.
+        per = flow_setup.MIN_CELLS_PER_PROCESS
+        self.assertEqual(processes({}, minimum, cores=16), minimum // per)
+        self.assertEqual(processes({}, 16 * per, cores=16), 16)
+        self.assertEqual(processes({}, 16 * per - 1, cores=16), 15)
+        body ={"mode": "steady", "fluid": "air", "rho": 1.2, "mu": 1.8e-5, "inlet_speed_m_s": 1,
                 "outlet_pressure_pa": 0}
         self.assertEqual(flow_setup.parse_conditions({**body, "solver_processes": 4})["solver_processes"], 4)
         for bad in (0, 65, 2.5, "4", True):
             with self.assertRaisesRegex(ValueError, "프로세스 수"):
                 flow_setup.parse_conditions({**body, "solver_processes": bad})
+
+    def test_probe_points_are_checked_and_kept_for_transient_runs(self):
+        body = {"mode": "transient", "fluid": "water", "rho": 998.2, "mu": 1e-3, "inlet_speed_m_s": 0.1,
+                "outlet_pressure_pa": 0, "end_time_s": 0.1, "step_count": 100}
+        setup = flow_setup.parse_conditions({**body, "probe_points_mm": [[2.5, 0, 2], [4, -1, 1.5]]})
+        self.assertEqual(setup["probe_points_mm"], [[2.5, 0.0, 2.0], [4.0, -1.0, 1.5]])
+        self.assertNotIn("probe_points_mm", flow_setup.parse_conditions(body))
+        self.assertNotIn("probe_points_mm", flow_setup.parse_conditions({**body, "mode": "steady",
+                                                                         "probe_points_mm": [[1, 2, 3]]}))
+        for bad, message in (([[1, 2]], "관찰 점 1"), ([[1, 2, "3"]], "관찰 점 1"), ([[0, 0, 0], [1, 2, math.nan]], "관찰 점 2"),
+                             ([[0, 0, True]], "관찰 점 1"), ([[0, 0, 0]] * 9, "최대 8개"), ("1,2,3", "목록")):
+            with self.assertRaisesRegex(ValueError, message):
+                flow_setup.parse_conditions({**body, "probe_points_mm": bad})
+        # A saved-mesh run keeps the new points only, not those of the run it reuses.
+        saved = {**setup, "mesh_only": True}
+        self.assertNotIn("probe_points_mm", flow_setup.apply_conditions(saved, {"probe_points_mm": []}))
+        bounds = [-6, -3.9, 0.1, 6, 3.9, 4.4]
+        self.assertEqual(flow_setup.probes_outside([[0, 0, 2], [7, 0, 2], [0, 0, 0]], bounds), [2, 3])
+
+    def test_core_counts(self):
+        self.assertEqual(flow_setup.cpuinfo_cores(CPUINFO_2_CORES_4_THREADS), 2)
+        self.assertEqual(flow_setup.cpuinfo_cores(""), 0)
+
+        def entry(relationship, efficiency):
+            # Relationship, Size, then PROCESSOR_RELATIONSHIP Flags, EfficiencyClass, ...
+            body = bytes([0, efficiency]) + bytes(30)
+            return relationship.to_bytes(4, "little") + (8 + len(body)).to_bytes(4, "little") + body
+
+        # 6 performance cores (class 1), 8 efficiency cores (class 0), a cache entry in between.
+        raw = b"".join([entry(0, 1)] * 6 + [entry(2, 0)] + [entry(0, 0)] * 8)
+        classes = flow_setup.core_relationships(raw)
+        self.assertEqual(len(classes), 14)
+        self.assertEqual(flow_setup.performance_cores(classes), 6)
+        self.assertEqual(flow_setup.performance_cores([0] * 6), 6)
+        self.assertEqual(flow_setup.performance_cores([]), 0)
+        # WSL limits the cores only when it answers.
+        with patch.object(flow_setup, "physical_cores", return_value=6):
+            with patch.object(flow_setup, "wsl_cores", return_value=4):
+                self.assertEqual(flow_setup.solver_cores(wsl=True), 4)
+                self.assertEqual(flow_setup.solver_cores(wsl=False), 6)
+            with patch.object(flow_setup, "wsl_cores", return_value=None):
+                self.assertEqual(flow_setup.solver_cores(wsl=True), 6)
+        failed = subprocess.CompletedProcess([], 1, stdout=b"")
+        with (
+            patch.object(flow_setup.shutil, "which", return_value="wsl.exe"),
+            patch.object(flow_setup.subprocess, "run", return_value=failed),
+        ):
+            self.assertIsNone(flow_setup.wsl_cores())
+            self.assertIsNone(flow_setup._wsl_cores)
 
     def test_no_registered_distribution_skips_the_linux_command(self):
         with (

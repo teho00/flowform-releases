@@ -298,6 +298,25 @@ class ParallelSolver(FoamRunEmulator):
         return super().capture(store, command, case, log, on_line=on_line)
 
 
+class TimeHistoryHelpersTest(unittest.TestCase):
+    def test_thinning_keeps_each_bucket_envelope(self):
+        values = [math.sin(i / 3) for i in range(10_000)]
+        kept = app.thin_indices(values, 200)
+        self.assertLessEqual(len(kept), 200)
+        self.assertEqual(kept, sorted(kept))
+        self.assertAlmostEqual(max(values[i] for i in kept), max(values), places=3)
+        self.assertEqual(app.thin_indices([1, None, 3], 10), [0, 1, 2])
+        self.assertNotIn(1, app.thin_indices([0.0, None, *range(400)], 10))
+
+    def test_signals(self):
+        history = {"pressure_drop_pa": [1], "ml_min": [2],
+                   "probes": [{"p_pa": [3], "ux": [3], "uy": [4], "uz": [0]}]}
+        self.assertEqual(app.history_signal(history, "probe0.speed"), [5])
+        self.assertEqual(app.history_signal(history, "ml_min"), [2])
+        for key in ("probe1.ux", "probe0.q", "time", "probes"):
+            self.assertIsNone(app.history_signal(history, key))
+
+
 class SavedMeshFlowTest(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -374,6 +393,50 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertIn("value uniform (1.25 0 0)", (case / "0" / "U").read_text(encoding="utf-8"))
         self.assertIn("maxDeltaT 0.002;", (case / "system" / "controlDict").read_text(encoding="utf-8"))
         self.assertEqual({path: path.read_bytes() for path in self.source.rglob("*") if path.is_file()}, originals)
+
+    def test_probe_points_and_every_step_history(self):
+        (self.source / "case" / "mesh.json").write_text(
+            '{"method": "hex-sweep", "cells": 1, "inlet_area_mm2": 0.5, "bounds_mm": [0, 0, 0, 1, 1, 1]}', encoding="utf-8")
+        solver = FakeSolver()
+        with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, outside = self.start(url, probe_points_mm=[[0.5, 0.5, 0.5], [5, 0, 0]])
+            self.assertEqual(status, 202, outside)
+            failed = self.wait_for_run(url, outside["id"])
+            self.assertEqual(failed["status"], "failed")
+            self.assertIn("관찰 점 2", failed["error"])
+            self.assertIn("0~1, 0~1, 0~1 mm", failed["error"])
+            status, accepted = self.start(url, probe_points_mm=[[0.5, 0.5, 0.5]])
+            detail = self.wait_for_run(url, accepted["id"])
+            self.assertEqual(detail["status"], "complete", detail)
+            history_path = f"{RUNS_PATH}/{accepted['id']}/history"
+            # The fake solver writes no function object output: an older run looks the same.
+            self.assertEqual(get_json(url, history_path)[1], {"available": False, "running": False})
+            case = self.source.parent / accepted["id"] / "case"
+            self.assertIn("probeLocations ((0.0005 0.0005 0.0005));", (case / "system" / "functions").read_text())
+            for name, rows in (("flowformInletPressure", "0.02 6\n0.03 6.5\n0.04 7\n"),
+                               ("flowformOutletPressure", "0.02 1\n0.03 1\n0.04 1\n"),
+                               ("flowformInletFlow", "0.02 -1e-8\n0.04 -1e-8\n")):
+                folder = case / "postProcessing" / name / "0"
+                folder.mkdir(parents=True)
+                (folder / "surfaceFieldValue.dat").write_text(rows, encoding="utf-8")
+            probes = case / "postProcessing" / "flowformProbes" / "0"
+            probes.mkdir(parents=True)
+            (probes / "U").write_text("# Probe 0 (0.0005 0.0005 0.0005)\n0.02 (3 4 0)\n0.04 (6 8 0)\n", encoding="utf-8")
+            status, history = get_json(url, history_path + "?signal=probe0.speed&start=0.03")
+            self.assertEqual(status, 200, history)
+            self.assertEqual((history["steps"], history["end_s"], history["probes"]), (3, 0.04, [[0.5, 0.5, 0.5]]))
+            # No probe row at 0.03 s: a gap, not a zero.
+            self.assertEqual((history["time"], history["values"]), ([0.02, 0.03, 0.04], [5.0, None, 10.0]))
+            self.assertEqual((history["analysis"], history["missing"]), (None, 1))  # One step after 0.03 s.
+            status, drop = get_json(url, history_path)
+            self.assertEqual(drop["values"], [10.0, 11.0, 12.0])  # (p_in - p_out) · ρ with ρ = 2.
+            self.assertEqual(drop["analysis"]["mean"], 11.0)
+            self.assertIsNone(drop["analysis"]["frequency_hz"])
+            self.assertEqual(get_json(url, history_path + "?signal=ml_min")[1]["values"], [0.6, None, 0.6])  # 1e-8 m³/s
+            self.assertEqual(get_json(url, history_path + "?signal=probe0.p_pa")[1]["missing"], 3)
+            self.assertEqual(get_json(url, history_path + "?signal=probe1.ux")[0], 404)
+            self.assertEqual(get_json(url, history_path + "?start=nan")[0], 400)
+            self.assertEqual(get_json(url, f"{RUNS_PATH}/{SOURCE_ID}/history")[0], 404)
 
     def test_parallel_run_decomposes_solves_and_reconstructs(self):
         solver = ParallelSolver()

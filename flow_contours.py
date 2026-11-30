@@ -1,9 +1,13 @@
 """Display OpenFOAM cell and boundary fields on the solved polyMesh."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 import math
 import re
+import threading
+
+import numpy as np
 
 import cfd_case
 from cfd_mesh import MAX_CELLS
@@ -112,18 +116,32 @@ def timeline(case, rho, cells, area):
     return {"frames": frames, "limits": limits}
 
 
-@dataclass
-class SolvedMesh:
+@dataclass(eq=False)  # Hashed by identity: one object per cached mesh (section_layout key).
+class MeshGeometry:
     points: list
     bounds: list
     faces: list
     owners: list
     neighbours: list
     patches: dict
+    cells: int
+
+
+@dataclass
+class SolvedMesh:
+    geometry: MeshGeometry
     time: object
     rho: float
-    cells: int
     loaded: dict = field(default_factory=dict)
+
+    # The mesh is shared by every saved time of a run; only the fields differ.
+    points = property(lambda self: self.geometry.points)
+    bounds = property(lambda self: self.geometry.bounds)
+    faces = property(lambda self: self.geometry.faces)
+    owners = property(lambda self: self.geometry.owners)
+    neighbours = property(lambda self: self.geometry.neighbours)
+    patches = property(lambda self: self.geometry.patches)
+    cells = property(lambda self: self.geometry.cells)
 
 
 def converter(spec, rho):
@@ -136,10 +154,65 @@ def converter(spec, rho):
     return lambda value: value * scale
 
 
+def file_stamp(path):
+    """Change marker for cache keys: a rewritten file gets a new stamp."""
+    try:
+        status = path.stat()
+    except OSError:
+        return None
+    return status.st_mtime_ns, status.st_size
+
+
+# Parsed fields, kept so that replaying a transient run does not re-read the
+# ascii files. Bounded by memory; values are stored as float64 so cached reads
+# return exactly what a fresh parse would.
+FIELD_CACHE_BYTES = 384 * 1024 * 1024
+_field_cache = OrderedDict()
+_field_cache_bytes = 0
+_field_cache_lock = threading.Lock()
+
+
+def _remember_field(key, internal, boundary):
+    global _field_cache_bytes
+    entry = (np.asarray(internal, dtype=float), {name: np.asarray(values, dtype=float) for name, values in boundary.items()})
+    size = entry[0].nbytes + sum(values.nbytes for values in entry[1].values())
+    if size > FIELD_CACHE_BYTES // 4:
+        return
+    with _field_cache_lock:
+        if key in _field_cache:
+            return
+        _field_cache[key] = (entry, size)
+        _field_cache_bytes += size
+        while _field_cache_bytes > FIELD_CACHE_BYTES:
+            _, (_, dropped) = _field_cache.popitem(last=False)
+            _field_cache_bytes -= dropped
+
+
+def clear_field_cache():
+    global _field_cache_bytes
+    with _field_cache_lock:
+        _field_cache.clear()
+        _field_cache_bytes = 0
+
+
 def read_field(time, spec, cells, rho, patches, owners):
     path = time / spec.file
     if not path.is_file():
         raise ValueError("이 결과에는 선택한 물리량이 저장되어 있지 않습니다. 이 기능을 넣은 뒤 계산한 실행에서 볼 수 있습니다.")
+    key = (str(path), file_stamp(path), spec, cells, rho, len(owners), tuple(patches.items()))
+    with _field_cache_lock:
+        cached = _field_cache.get(key)
+        if cached is not None:
+            _field_cache.move_to_end(key)
+    if cached is not None:
+        internal, boundary = cached[0]
+        return internal.tolist(), {name: values.tolist() for name, values in boundary.items()}
+    values, boundary = parse_field(path, spec, cells, rho, patches, owners)
+    _remember_field(key, values, boundary)
+    return values, boundary
+
+
+def parse_field(path, spec, cells, rho, patches, owners):
     text = cfd_case.foam_text(path)
     convert = converter(spec, rho)
     values = [convert(row) for row in cfd_case.field_values(text, "internalField", spec.kind, cells)]
@@ -183,16 +256,29 @@ def available_fields(time):
             and (spec is not None or "U" in present)]
 
 
-@lru_cache(maxsize=1)
-def load(case, time_name, rho, expected_cells, live=False):
-    """Load one result at a time. Completed cases have immutable fields."""
+MESH_FILES = ("points", "faces", "owner", "neighbour", "boundary")
+
+
+_last_geometry = None
+
+
+def geometry(case):
+    """The run's mesh, kept for one run at a time like load() (meshes can be large)."""
+    global _last_geometry
     mesh = case / "constant" / "polyMesh"
-    time = case / "live" / time_name if live else cfd_case.latest_time(case)
-    if time.name != time_name:
-        raise ValueError("저장 결과와 OpenFOAM 필드의 시점이 일치하지 않습니다.")
+    shape = mesh_geometry(mesh, tuple(file_stamp(mesh / name) for name in MESH_FILES))
+    if shape is not _last_geometry:
+        section_layout.cache_clear()  # Its entries hold the previous mesh.
+        _last_geometry = shape
+    return shape
+
+
+@lru_cache(maxsize=1)
+def mesh_geometry(mesh, stamp):
+    """Read and check one polyMesh; stamp makes a rewritten mesh a new entry."""
     owners, neighbours = (cfd_case.labels(mesh / name) for name in ("owner", "neighbour"))
     cells = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
-    if not 0 < cells <= MAX_CELLS or cells != expected_cells or len(neighbours) >= len(owners):
+    if not 0 < cells <= MAX_CELLS or len(neighbours) >= len(owners):
         raise ValueError("저장 결과와 OpenFOAM 메쉬의 셀 수가 일치하지 않습니다.")
     points = [tuple(coordinate * 1000 for coordinate in point) for point in cfd_case.mesh_points(mesh)]
     bounds = [min(axis) for axis in zip(*points)] + [max(axis) for axis in zip(*points)]
@@ -204,10 +290,30 @@ def load(case, time_name, rho, expected_cells, live=False):
     if (not coverage or coverage[0][0] != len(neighbours) or coverage[-1][1] != len(owners)
             or any(first[1] != second[0] for first, second in zip(coverage, coverage[1:]))):
         raise ValueError("OpenFOAM 외곽 메쉬 면이 경계 패치와 일치하지 않습니다.")
-    solved = SolvedMesh(points, bounds, faces, owners, neighbours, patches, time, rho, cells)
+    return MeshGeometry(points, bounds, faces, owners, neighbours, patches, cells)
+
+
+@lru_cache(maxsize=1)
+def load(case, time_name, rho, expected_cells, live=False):
+    """Load one result at a time. Completed cases have immutable fields."""
+    time = case / "live" / time_name if live else cfd_case.latest_time(case)
+    if time.name != time_name:
+        raise ValueError("저장 결과와 OpenFOAM 필드의 시점이 일치하지 않습니다.")
+    shape = geometry(case)
+    if shape.cells != expected_cells:
+        raise ValueError("저장 결과와 OpenFOAM 메쉬의 셀 수가 일치하지 않습니다.")
+    solved = SolvedMesh(shape, time, rho)
     for name in BASE_FIELDS:  # Checked on load so a broken result fails early.
         field_data(solved, name)
     return solved
+
+
+@dataclass
+class Samples:
+    items: list
+    count: int
+    truncated: bool
+
 
 def surface_samples(mesh, field):
     samples = PreviewSample(SURFACE_LIMIT)
@@ -240,14 +346,21 @@ def cell_edges(faces):
 
 
 def section_samples(mesh, field, axis, position):
-    samples = PreviewSample(SECTION_LIMIT)
+    """Cells cut by the plane with this field's values; the cut is reused across saved times."""
+    layout = section_layout(mesh.geometry, axis, position)
     values = field_data(mesh, field)[0]
+    return Samples([(polygon, values[cell]) for polygon, cell in layout.items], layout.count, layout.truncated)
+
+
+@lru_cache(maxsize=16)
+def section_layout(mesh, axis, position):
+    samples = PreviewSample(SECTION_LIMIT)
     delta = mesh.bounds[axis + 3] - mesh.bounds[axis]
     epsilon = max(delta * 1e-12, math.ulp(position) * 8)
     offsets = [point[axis] - position for point in mesh.points]
     offsets = [offset if abs(offset) > epsilon else 0 for offset in offsets]
     coplanar = set()
-    for faces, value in zip(cell_faces(mesh, len(values)), values):
+    for value, faces in enumerate(cell_faces(mesh, mesh.cells)):
         nodes = {node for face in faces for node in face}
         if not nodes or min(offsets[node] for node in nodes) > 0 or max(offsets[node] for node in nodes) < 0:
             continue

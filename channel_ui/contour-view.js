@@ -15,12 +15,13 @@ function colorAt(fraction) {
   return colors[index].map((value, channel) => (value + blend * (colors[index + 1][channel] - value)) / 255).concat(1);
 }
 
-function contourModel(data, axis, wireframe) {
+// low/high: color limits; values outside them take the end colors.
+function contourModel(data, axis, wireframe, low, high) {
   const bins = Array.from({length: colorBins}, () => []);
-  const span = data.maximum - data.minimum;
+  const span = high - low;
   for (let index = 0; index < data.polygons.length; index++) {
     const nodes = data.polygons[index];
-    const fraction = span > 0 ? (data.values[index] - data.minimum) / span : 0.5;
+    const fraction = span > 0 ? (data.values[index] - low) / span : 0.5;
     const bucket = Math.round(Math.max(0, Math.min(1, fraction)) * (colorBins - 1));
     for (let triangle = 1; triangle + 1 < nodes.length; triangle++) {
       const points = data.points_mm;
@@ -63,6 +64,7 @@ export function createContourPanel(request, wireframeForRun) {
 
   function pause() {
     clearTimeout(playbackTimer);
+    if (playing) stopPrefetch();
     playing = false;
     play.textContent = '재생';
   }
@@ -125,7 +127,7 @@ export function createContourPanel(request, wireframeForRun) {
 
   slider.oninput = () => { pause(); draw(false); };
   play.onclick = () => {
-    if (playing) { pause(); return; }
+    if (playing) { pause(); draw(false); return; }  // Finishes a frame cut off by the pause.
     playing = true;
     play.textContent = '일시정지';
     if (+slider.value >= frames.length - 1) slider.value = 0;
@@ -150,27 +152,163 @@ export function createContourPanel(request, wireframeForRun) {
     position.setAttribute('aria-valuetext', label);
   }
 
+  // Manual color limits per quantity, kept while the page is open so that runs, sections and
+  // playback frames share one scale. Auto uses the server's range (flow_contours.contour).
+  const manualRanges = new Map();
+  const rangeMode = byId('color-range-mode');
+  const rangeMin = byId('color-range-min');
+  const rangeMax = byId('color-range-max');
+  const rangeNote = byId('color-range-note');
+  let shown = null;
+
+  function note(text, warning) {
+    rangeNote.textContent = text;
+    if (warning) rangeNote.dataset.tone = 'warning';
+    else delete rangeNote.dataset.tone;
+  }
+
+  function syncRangeControls() {
+    const manual = manualRanges.get(field.value);
+    rangeMode.value = manual ? 'manual' : 'auto';
+    byId('color-range-inputs').hidden = !manual;
+    if (manual && document.activeElement !== rangeMin && document.activeElement !== rangeMax) {
+      [rangeMin.value, rangeMax.value] = manual;
+    }
+  }
+
+  function paint() {
+    const {data, axis: shownAxis, wireframe} = shown;
+    const manual = manualRanges.get(field.value);
+    const [low, high] = manual ?? [data.minimum, data.maximum];
+    const model = contourModel(data, shownAxis, wireframe, low, high);
+    viewport.setModel(model);
+    legend.hidden = !model.domain;
+    byId('contour-legend-label').textContent = field.selectedOptions[0].textContent;
+    const below = manual ? data.values.some(value => value < low) : data.clipped;
+    const above = manual ? data.values.some(value => value > high) : data.clipped;
+    byId('contour-min').textContent = (below ? '≤ ' : '') + format(low) + ' ' + data.unit;
+    byId('contour-max').textContent = (above ? '≥ ' : '') + format(high) + ' ' + data.unit;
+    const whole = '전체 범위 ' + format(data.range_minimum) + ' ~ ' + format(data.range_maximum) + ' ' + data.unit;
+    const range = byId('contour-range');
+    range.hidden = !manual && !data.clipped;
+    range.textContent = manual ? '직접 입력한 범위 · 벗어난 값은 양 끝 색 · ' + whole
+      : data.clipped ? '색 범위는 셀 값의 1–99 백분위입니다. ' + whole : '';
+    colorsBar.style.background = low === high
+      ? 'rgba(' + colorAt(0.5).slice(0, 3).map(component => Math.round(component * 255)).join(', ') + ', 1)'
+      : gradient;
+    byId('color-range-unit').textContent = data.unit;
+    syncRangeControls();
+    return model;
+  }
+
+  function applyRange() {
+    const low = rangeMin.valueAsNumber;
+    const high = rangeMax.valueAsNumber;
+    if (!Number.isFinite(low) || !Number.isFinite(high)) {
+      note('최소와 최대에 숫자를 입력하세요.', true);
+      return;
+    }
+    if (low >= high) {
+      note('최대는 최소보다 커야 합니다. 값을 고치면 바로 적용됩니다.', true);
+      return;
+    }
+    manualRanges.set(field.value, [low, high]);
+    note('');
+    if (shown) paint();
+  }
+
+  rangeMode.onchange = () => {
+    note('');
+    if (rangeMode.value === 'auto') manualRanges.delete(field.value);
+    else if (shown) {
+      // Start from the range on screen, rounded to 3 significant digits.
+      const round = value => Number(value.toPrecision(3));
+      const low = round(shown.data.minimum);
+      let high = round(shown.data.maximum);
+      if (!(low < high)) high = round(low + (Math.abs(low) || 1) * 0.1);
+      manualRanges.set(field.value, [low, high]);
+      [rangeMin.value, rangeMax.value] = [low, high];
+    } else {
+      rangeMode.value = 'auto';
+      return;
+    }
+    if (shown) paint();
+    else syncRangeControls();
+  };
+  rangeMin.onchange = applyRange;
+  rangeMax.onchange = applyRange;
+
+  // Contours already received, so scrubbing back and replaying do not ask the server again.
+  // Playback also asks for the next few frames ahead while the current one is shown.
+  const CACHE_FRAMES = 60;
+  const LOOKAHEAD = 4;
+  const contourCache = new Map();
+  const pending = new Map();
+  let prefetchController = new AbortController();
+
+  function contourParameters(index) {
+    const parameters = new URLSearchParams({field: field.value});
+    // Saved transient frames hold p and U only; derived fields exist at the final time.
+    if (frames.length && !FINAL_ONLY.has(field.value)) parameters.set('time', frames[index].time);
+    if (axis.value) {
+      parameters.set('axis', axis.value);
+      parameters.set('fraction', selectedFraction());
+    }
+    return runId + '/contour?' + parameters;
+  }
+
+  function fetchContour(key, signal) {
+    if (contourCache.has(key)) {
+      const data = contourCache.get(key);
+      contourCache.delete(key);  // Most recently used last.
+      contourCache.set(key, data);
+      return Promise.resolve(data);
+    }
+    if (pending.has(key)) return pending.get(key);
+    // Only saved frames (with a time) are immutable; a running case's contour changes.
+    const saved = key.includes('time=');
+    const promise = request('/api/flow/runs/' + key, undefined, signal).then(data => {
+      if (!saved) return data;
+      contourCache.set(key, data);
+      while (contourCache.size > CACHE_FRAMES) contourCache.delete(contourCache.keys().next().value);
+      return data;
+    }).finally(() => pending.delete(key));
+    pending.set(key, promise);
+    return promise;
+  }
+
+  function prefetchAhead(index) {
+    const last = Math.min(frames.length - 1, index + LOOKAHEAD);
+    for (let next = index + 1; next <= last; next++) {
+      fetchContour(contourParameters(next), prefetchController.signal).catch(() => {});
+    }
+  }
+
+  function stopPrefetch() {
+    prefetchController.abort();
+    prefetchController = new AbortController();
+    pending.clear();
+  }
+
   async function draw(resetView) {
     if (!runId || !viewport) return;
     clearTimeout(playbackTimer);
     requestInFlight?.abort();
     const controller = new AbortController();
     requestInFlight = controller;
+    const started = performance.now();
     const currentAxis = axis.value;
-    const parameters = new URLSearchParams({field: field.value});
-    // Saved transient frames hold p and U only; derived fields exist at the final time.
+    const index = +slider.value;
     if (frames.length && !FINAL_ONLY.has(field.value)) {
-      parameters.set('time', frames[+slider.value].time);
-      slider.setAttribute('aria-valuetext', format(Number(frames[+slider.value].time)) + ' s');
+      slider.setAttribute('aria-valuetext', format(Number(frames[index].time)) + ' s');
     }
-    if (currentAxis) {
-      parameters.set('axis', currentAxis);
-      parameters.set('fraction', selectedFraction());
-    }
-    status.textContent = '컨투어 불러오는 중';
+    const key = contourParameters(index);
+    if (!contourCache.has(key)) status.textContent = '컨투어 불러오는 중';
+    if (playing) prefetchAhead(index);
     try {
       const [data, wireframe] = await Promise.all([
-        request('/api/flow/runs/' + runId + '/contour?' + parameters, undefined, controller.signal),
+        // A playback frame may already be on its way from prefetchAhead.
+        fetchContour(key, playing ? prefetchController.signal : controller.signal),
         currentAxis ? wireframeForRun(runId) : null,
       ]);
       if (controller.signal.aborted) return;
@@ -181,8 +319,8 @@ export function createContourPanel(request, wireframeForRun) {
       }
       bounds = data.bounds_mm;
       updatePosition();
-      const model = contourModel(data, currentAxis, wireframe);
-      viewport.setModel(model);
+      shown = {data, axis: currentAxis, wireframe};
+      const model = paint();
       if (model.domain || model.wireframe) {
         viewport.setFocus('domain');
         if (resetView) {
@@ -195,27 +333,22 @@ export function createContourPanel(request, wireframeForRun) {
       canvas.setAttribute('aria-label', title + ' 컨투어 · ' + placement);
       byId('frame-time').textContent = transient ? '해석 시간 ' + format(Number(data.time_directory)) + ' s' +
         (data.frame_ml_min == null ? '' : ' · 입구 ' + format(data.frame_ml_min) + ' mL/min') : '';
-      legend.hidden = !model.domain;
-      byId('contour-legend-label').textContent = title;
-      byId('contour-min').textContent = (data.clipped ? '≤ ' : '') + format(data.minimum) + ' ' + data.unit;
-      byId('contour-max').textContent = (data.clipped ? '≥ ' : '') + format(data.maximum) + ' ' + data.unit;
-      byId('contour-range').hidden = !data.clipped;
-      byId('contour-range').textContent = data.clipped ? '색 범위는 셀 값의 1–99 백분위입니다. 전체 범위 '
-        + format(data.range_minimum) + ' ~ ' + format(data.range_maximum) + ' ' + data.unit : '';
-      colorsBar.style.background = data.minimum === data.maximum
-        ? 'rgba(' + colorAt(0.5).slice(0, 3).map(component => Math.round(component * 255)).join(', ') + ', 1)'
-        : gradient;
       const description = model.domain
         ? (currentAxis ? '단면의 셀 중심값' : '표면의 경계면 값') + ' · ' + formatCount(data.count) + '개'
         : '선택한 위치를 지나는 메쉬 셀이 없습니다.';
       status.textContent = description + (wireframe ? ' · 전체 외곽 와이어프레임' : '') +
         (data.truncated || wireframe?.truncated ? ' · 화면에 일부 요소 표시' : '');
       if (playing && +slider.value < frames.length - 1) {
-        playbackTimer = setTimeout(() => { slider.stepUp(); draw(false); }, 240 / Number(byId('play-speed').value));
+        // Keep a steady frame rate: time spent loading and drawing counts towards the interval.
+        const interval = 240 / Number(byId('play-speed').value);
+        const wait = Math.max(0, interval - (performance.now() - started));
+        playbackTimer = setTimeout(() => { slider.stepUp(); draw(false); }, wait);
       } else pause();
     } catch (error) {
-      if (controller.signal.aborted) return;
+      // Pausing cancels the playback requests; a newer draw cancels this one.
+      if (controller.signal.aborted || error.name === 'AbortError') return;
       pause();
+      shown = null;
       viewport.setModel(null);
       legend.hidden = true;
       status.textContent = error.message;
@@ -244,6 +377,7 @@ export function createContourPanel(request, wireframeForRun) {
     clearTimeout(timer);
     requestInFlight?.abort();
     viewport?.setModel(null);
+    shown = null;
     bounds = null;
     panel.hidden = !runId;
     legend.hidden = true;
@@ -276,6 +410,8 @@ export function createContourPanel(request, wireframeForRun) {
 
   field.onchange = () => {
     clearTimeout(timer);
+    note('');
+    syncRangeControls();
     const surface = SURFACE_ONLY.has(field.value);
     if (surface && axis.value) {
       axis.value = '';

@@ -179,8 +179,8 @@ html:has(> .flow-workspace) { scrollbar-gutter: stable; }
 .flow-workspace .flow-layout { gap: 14px; }
 .flow-workspace input[type="number"], .flow-workspace output, .flow-workspace .metrics dd,
 .flow-workspace .contour-values, .model-stats dd, #log-text, #frame-time,
-:is(#residual-chart, #velocity-chart, #response-plot) text { font-family: var(--mono); }
-.flow-workspace :is(.field input, .field select, .axis-select select) {
+:is(#residual-chart, #velocity-chart, #response-plot, #trace-plot) text { font-family: var(--mono); }
+.flow-workspace :is(.field input, .field select, .field textarea, .axis-select select, .color-range-tools select, .color-range-tools input) {
   min-height: 36px;
   border-radius: 8px;
   background: var(--field);
@@ -300,6 +300,12 @@ html:has(> .flow-workspace) { scrollbar-gutter: stable; }
 #cap-list label { display:block; padding:5px 0; font-size:.8rem; }
 #response-plot { width:100%; flex-basis:100%; background:var(--field); cursor:crosshair; }
 #response-plot text { fill:var(--muted); font-size:12px; }
+#trace-plot { display:block; width:100%; background:var(--field); cursor:crosshair; border-radius:8px; }
+#trace-plot text { fill:var(--muted); font-size:12px; }
+#trace-plot .trace-axis { stroke:#53616a; fill:none; }
+#trace-plot .trace-line { stroke:#81ddd3; stroke-width:1.5; fill:none; }
+#trace-plot .trace-mean { stroke:#ffbd79; stroke-dasharray:4 4; fill:none; }
+#trace-plot .trace-warmup { fill:var(--muted); opacity:.12; }
 #refine-three { margin:8px 0; }
 #project-name { width: min(65%, 130px); padding:4px; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:4px; }
 .field textarea { background:var(--field); color:var(--text); border:1px solid var(--line); resize:vertical; }

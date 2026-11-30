@@ -8,7 +8,7 @@
 
 ## 공개 통합 설치 파일
 
-`FlowForm-0.5.0-Windows-x64-Setup.exe` 한 파일을 실행합니다. 설치 중 WebView2 또는 WSL2가 필요하면 Microsoft에서 받습니다. 필요한 Windows 구성 요소를 켜고 재시작한 경우 같은 계정으로 로그인하면 자동으로 이어집니다. 가상화가 활성화된 Windows 10(빌드 19041 이상) 또는 Windows 11 x64, 최초 설치 시 인터넷 연결을 사용합니다.
+`FlowForm-0.6.0-Windows-x64-Setup.exe` 한 파일을 실행합니다. 설치 중 WebView2 또는 WSL2가 필요하면 Microsoft에서 받습니다. 필요한 Windows 구성 요소를 켜고 재시작한 경우 같은 계정으로 로그인하면 자동으로 이어집니다. 가상화가 활성화된 Windows 10(빌드 19041 이상) 또는 Windows 11 x64, 최초 설치 시 인터넷 연결을 사용합니다.
 
 Canonical 공식 서버의 Ubuntu 24.04 이미지를 SHA-256으로 확인하고 별도 WSL2 배포판으로 가져옵니다. OpenFOAM Foundation의 공식 저장소에서 v14를 설치합니다. NVIDIA GPU가 감지되고 사용자가 NVIDIA 약관을 확인해 동의하면, 설치 도우미가 고정된 NVIDIA 패키지를 PyPI에서 받고 SHA-256을 확인해 OpenFOAM 압력 모듈을 설치 PC에서 빌드합니다. GPU 검증이 성공하면 GPU 기본값으로 열고, 미설치·실패 시 CPU 계산과 결과 컨투어를 엽니다.
 
@@ -30,7 +30,7 @@ Canonical 공식 서버의 Ubuntu 24.04 이미지를 SHA-256으로 확인하고 
 
 버전 형식은 `주.부.패치`입니다. 호환성을 깨는 변경은 주 버전, 주요 기능 추가와 작업공간 개편은 부 버전, 작은 수정은 패치 버전으로 구분합니다. 공개 버전은 중복 사용하지 않습니다.
 
-통합 설치판 버전은 `0.5.0`입니다. GitHub 태그는 `v0.5.0`, 설치 파일은 `FlowForm-0.5.0-Windows-x64-Setup.exe`, 소스 파일은 `FlowForm-0.5.0-Source.zip`입니다. 연구실용 오프라인 통합 설치 파일은 0.4.4에서 다시 빌드하지 않았습니다.
+통합 설치판 버전은 `0.6.0`입니다. GitHub 태그는 `v0.6.0`, 설치 파일은 `FlowForm-0.6.0-Windows-x64-Setup.exe`, 소스 파일은 `FlowForm-0.6.0-Source.zip`입니다. 연구실용 오프라인 통합 설치 파일은 0.4.4에서 다시 빌드하지 않았습니다.
 
 v0.4.3까지는 마지막 화면에서 OpenFOAM 설치 도우미(`setup-openfoam.ps1`)를 선택할 수 있습니다. 통합 설치판은 설치 도우미(`setup-integrated.ps1`)를 자동으로 실행합니다.
 
@@ -40,7 +40,7 @@ v0.4.3까지는 마지막 화면에서 OpenFOAM 설치 도우미(`setup-openfoam
 
 v0.4.0부터 업데이트 서명 키를 새로 만들었습니다. v0.3.3 이하 설치판은 이전 키를 믿으므로 자동 업데이트로 넘어오지 못합니다. 그 PC에서는 v0.4.0 설치 파일을 한 번 직접 실행하면 데이터가 유지된 채 업데이트되고, 이후 버전은 **업데이트 확인**으로 받습니다. 개인 키를 잃으면 같은 일이 반복되므로 저장소 밖 개인 폴더에 두고 따로 백업합니다. 앱 제목 표시줄과 업데이트 정보에는 설치 파일을 빌드할 때 지정한 버전이 표시됩니다.
 
-GitHub Releases 초안에 설치 파일, 대응 소스 파일, 서명한 `release.json`을 함께 올린 뒤 최신 릴리스로 게시합니다.
+GitHub Releases 초안에 설치 파일, 대응 소스 파일, 서명한 `release.json`을 함께 올린 뒤 최신 릴리스로 게시합니다. 릴리스 노트는 저장소의 `CHANGELOG.md` "릴리스 전" 항목으로 쓰고, 게시 후 그 항목을 새 버전 제목 아래로 옮깁니다.
 
 1. 채널을 처음 만들 때만 `installer/publish_update.py init-key`로 서명 키를 생성합니다. 이후 릴리스에서도 같은 개인 키로 서명합니다. 개인 키는 배포 서버나 설치판에 넣지 않습니다.
 2. `build-windows.ps1`에 `Version`, `ManifestUrl`, `UpdatePublicKey`를 전달합니다. 공개판의 `ManifestUrl`은 `https://github.com/teho00/flowform-releases/releases/latest/download/release.json`입니다.

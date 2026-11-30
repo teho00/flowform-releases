@@ -65,6 +65,7 @@ STATIC = {
     "/flow.css": ("flow.css", "text/css; charset=utf-8"),
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
     "/contour-view.js": ("contour-view.js", "text/javascript; charset=utf-8"),
+    "/time-history.js": ("time-history.js", "text/javascript; charset=utf-8"),
     "/run-estimate.js": ("run-estimate.js", "text/javascript; charset=utf-8"),
     "/fluid-properties.js": ("fluid-properties.js", "text/javascript; charset=utf-8"),
     "/app-shell.js": ("app-shell.js", "text/javascript; charset=utf-8"),
@@ -399,6 +400,47 @@ def fit_overhead(points):
     values = sorted(p[1] for p in points)
     return {"intercept_s": values[len(values) // 2], "per_cell_s": 0.0, "runs": len(points),
             "max_cells": max(p[0] for p in points)}
+
+
+# Points per time history plot; each bucket keeps its lowest and highest value so
+# an oscillation keeps its envelope when thinned.
+HISTORY_PLOT_POINTS = 2000
+
+
+def history_signal(history, key):
+    """Values of one signal of cfd_case.transient_history: pressure_drop_pa,
+    ml_min or probe<N>.<p_pa|ux|uy|uz|speed>; None when there is no such signal."""
+    if key in ("pressure_drop_pa", "ml_min"):
+        return history[key]
+    match = re.fullmatch(r"probe(\d)\.(p_pa|ux|uy|uz|speed)", key)
+    if not match or int(match[1]) >= len(history["probes"]):
+        return None
+    probe = history["probes"][int(match[1])]
+    if match[2] != "speed":
+        return probe[match[2]]
+    return [None if None in parts else math.sqrt(sum(v * v for v in parts))
+            for parts in zip(probe["ux"], probe["uy"], probe["uz"])]
+
+
+def thin_indices(values, limit):
+    """Indices to plot: all of them, or per bucket the first lowest and highest
+    finite value in time order."""
+    count = len(values)
+    if count <= limit:
+        return list(range(count))
+    size = math.ceil(count / (limit // 2))
+    kept = []
+    for first in range(0, count, size):
+        bucket = [i for i in range(first, min(first + size, count))
+                  if values[i] is not None and math.isfinite(values[i])]
+        if bucket:
+            kept += sorted({min(bucket, key=values.__getitem__), max(bucket, key=values.__getitem__)})
+    return kept
+
+
+def plain(value):
+    """JSON number or null (NaN is not JSON)."""
+    return value if value is not None and math.isfinite(value) else None
 
 
 def environment(demo):
@@ -1253,8 +1295,15 @@ class FlowRuns(Runs):
         if method in flow_setup.HEX_MESH_METHODS and tetrahedra and int(tetrahedra[1]) > 0:
             raise ValueError("선택한 헥스 메쉬에 사면체 셀이 포함되어 있습니다.")
         tuned = cfd_case.set_non_orthogonal_correctors(case, mesh_check)
-        cells = json.loads((case / "mesh.json").read_text(encoding="utf-8"))["cells"]
-        processes = flow_setup.solver_processes(setup, cells)
+        mesh_info = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+        cells = mesh_info["cells"]
+        bounds = mesh_info.get("bounds_mm")
+        outside = flow_setup.probes_outside(setup.get("probe_points_mm") or [], bounds) if bounds else []
+        if outside:
+            low, high = bounds[:3], bounds[3:]
+            raise ValueError(f"관찰 점 {', '.join(map(str, outside))}이(가) 메쉬 범위 밖입니다. "
+                             "x, y, z를 " + ", ".join(f"{a:.3g}~{b:.3g}" for a, b in zip(low, high)) + " mm 안으로 입력하세요.")
+        processes =flow_setup.solver_processes(setup, cells, env.get("solver_cores"))
         settings = {"profile": cfd_case.SOLVER_PROFILE, "processes": processes}
         if tuned:
             settings.update(max_non_orthogonality_deg=tuned[0], non_orthogonal_correctors=tuned[1])
@@ -1527,9 +1576,11 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_json(data["residuals"])
                 return
-            if action == "quality-map" and store.download(run,"domain.msh"):
+            # Gmsh meshes from domain.msh, Hex Dominant (snappyHexMesh) from its polyMesh.
+            import mesh_quality
+            if action == "quality-map" and (store.download(run, "domain.msh")
+                                            or mesh_quality.polymesh(store.directory / run["id"] / "case")):
                 try:
-                    import mesh_quality
                     self.send_json(mesh_quality.inspect(store.directory / run["id"] / "case"))
                 except (ValueError,OSError, ImportError) as error:
                     self.send_json({"error":str(error)},422)
@@ -1539,6 +1590,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if action == "contour":
                 self.send_flow_contour(store, run, query)
+                return
+            if action == "history" and run["setup"].get("mode") == "transient" and not run["mesh_only"]:
+                self.send_time_history(store, run, query)
                 return
             if action in ("timeline", "comparison") and run["status"] == "complete" and not run["mesh_only"]:
                 case = store.directory / run["id"] / "case"
@@ -1562,6 +1616,37 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_log(store.log_path(run, action.split("/")[1]))
                 return
         self.send_json({"error": "요청한 유동해석 실행이나 파일을 찾을 수 없습니다."}, 404)
+
+    def send_time_history(self, store, run, query):
+        """One signal of a transient run's every-step history (cfd_case.transient_history),
+        thinned for the plot, with its oscillation analysis over the full data from
+        `start` (s). Works while the run is still going."""
+        try:
+            params = parse_qs(query, max_num_fields=3)
+            key = params.get("signal", ["pressure_drop_pa"])[0]
+            start = float(params.get("start", ["0"])[0])
+            if not math.isfinite(start):
+                raise ValueError
+        except ValueError:
+            self.send_json({"error": "분석 시작 시각을 숫자로 입력하세요."}, 400)
+            return
+        history = cfd_case.transient_history(store.directory / run["id"] / "case", run["setup"]["rho"])
+        if history is None:
+            self.send_json({"available": False, "running": run["status"] in ("running", "queued")})
+            return
+        values = history_signal(history, key)
+        if values is None:
+            self.send_json({"error": "요청한 시간 이력 신호가 없습니다."}, 404)
+            return
+        times = history["time"]
+        indices = thin_indices(values, HISTORY_PLOT_POINTS)
+        self.send_json({
+            "available": True, "signal": key, "steps": len(times), "end_s": times[-1],
+            "probes": [probe["point_mm"] for probe in history["probes"]],
+            "missing": sum(1 for v in values if v is None or not math.isfinite(v)),
+            "time": [times[i] for i in indices], "values": [plain(values[i]) for i in indices],
+            "analysis": cfd_case.oscillation(times, values, start),
+        })
 
     def send_mesh_preview(self, store, run, query):
         mesh_file = store.download(run, "domain.msh")
