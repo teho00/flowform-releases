@@ -18,7 +18,7 @@ def tetra_quality(path):
             if row[1] == "4":
                 nodes.append([int(x) for x in row[-4:]])
     if not nodes:
-        raise ValueError("사면체 격자가 없습니다.")
+        raise ValueError("사면체 메쉬가 없습니다.")
     ids = np.array(nodes)
     coordinates = np.array([[points[i] for i in cell] for cell in nodes])
     centres = coordinates.mean(axis=1)

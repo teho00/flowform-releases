@@ -171,6 +171,33 @@ class CfdCaseTests(unittest.TestCase):
         self.assertEqual(report["max_non_orthogonality_deg"], 25.7524)
         self.assertEqual(report["layers"], {"average": 1.78, "thickness_m": 6.18e-05, "thickness_percent": 29.1})
 
+    def test_snappy_refines_only_curved_walls_and_reports_minimum_layers(self):
+        cfd_case.prepare(self.case, STEADY)
+        (self.case / "constant" / "polyMesh").mkdir()
+        mesh = {"bounds_mm": [0, 2, 2, 27, 5, 3], "inside_mm": [15, 2.6, 2.3],
+                "wall_regions": {"walls": {"kind": "planar"},
+                                 "walls_curve_1": {"kind": "curved", "surface_type": "Cylinder"}}}
+        cfd_case.write_snappy(self.case, {**STEADY, "curvature_refinement": 2}, mesh)
+        dictionary = self.stored("system/snappyHexMeshDict")
+        self.assertIn("walls { level (0 0);", dictionary)
+        self.assertIn("inlet { level (0 0);", dictionary)
+        self.assertIn("walls_curve_1 { level (2 2);", dictionary)
+        self.assertIn("writeFlags (layerFields);", dictionary)
+        cfd_case.foam_file(self.case, "constant/polyMesh", "boundary", "polyBoundaryMesh", """2
+(
+    walls { startFace 0; nFaces 2; }
+    walls_curve_1 { startFace 2; nFaces 3; }
+)""")
+        cfd_case.foam_file(self.case, "0", "nSurfaceLayers", "volScalarField", """boundaryField
+{
+    walls { value uniform 3; }
+    walls_curve_1 { value nonuniform List<scalar> 3 (0 2 1); }
+}""")
+        log = "overall thickness\nwalls 2 3 .0001 100\nwalls_curve_1 3 1 .00005 50\n"
+        planar, curved = cfd_case.snappy_layer_regions(self.case, log, mesh["wall_regions"], 3)
+        self.assertEqual((planar["minimum"], curved["minimum"], curved["average"]), (3, 0, 1))
+        self.assertEqual(curved["faces"], 3)
+
     def test_smooth_regions_split_at_sharp_edges(self):
         import mesh_preview
         # A unit cube's six faces as quads (two triangles on the top): 6 regions, the top one shared.

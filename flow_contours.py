@@ -193,17 +193,17 @@ def load(case, time_name, rho, expected_cells, live=False):
     owners, neighbours = (cfd_case.labels(mesh / name) for name in ("owner", "neighbour"))
     cells = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
     if not 0 < cells <= MAX_CELLS or cells != expected_cells or len(neighbours) >= len(owners):
-        raise ValueError("저장 결과와 OpenFOAM 격자의 셀 수가 일치하지 않습니다.")
+        raise ValueError("저장 결과와 OpenFOAM 메쉬의 셀 수가 일치하지 않습니다.")
     points = [tuple(coordinate * 1000 for coordinate in point) for point in cfd_case.mesh_points(mesh)]
     bounds = [min(axis) for axis in zip(*points)] + [max(axis) for axis in zip(*points)]
     if len(bounds) != 6 or any(not math.isfinite(value) for value in bounds):
-        raise ValueError("OpenFOAM 격자 범위를 읽을 수 없습니다.")
+        raise ValueError("OpenFOAM 메쉬 범위를 읽을 수 없습니다.")
     faces = list(cfd_case.mesh_faces(mesh, len(owners), len(points)))
     patches = cfd_case.boundary_patches(mesh / "boundary")
     coverage = sorted((start, start + size) for start, size in patches.values() if size)
     if (not coverage or coverage[0][0] != len(neighbours) or coverage[-1][1] != len(owners)
             or any(first[1] != second[0] for first, second in zip(coverage, coverage[1:]))):
-        raise ValueError("OpenFOAM 외곽 격자 면이 경계 패치와 일치하지 않습니다.")
+        raise ValueError("OpenFOAM 외곽 메쉬 면이 경계 패치와 일치하지 않습니다.")
     solved = SolvedMesh(points, bounds, faces, owners, neighbours, patches, time, rho, cells)
     for name in BASE_FIELDS:  # Checked on load so a broken result fails early.
         field_data(solved, name)

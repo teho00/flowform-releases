@@ -101,9 +101,9 @@ def generate(gmsh, setup, surfaces, volume, inlet, outlet, size, limit):
                 mid[axis]=slice(1,None)
                 quality[tuple(mid)]=np.minimum(quality[tuple(mid)],align)
     if not np.all(np.isfinite(quality)) or quality.min()<=0 or np.any(volumes<=0):
-        raise ValueError("스윕 격자에 뒤집힌 셀이 있습니다.")
+        raise ValueError("스윕 메쉬에 뒤집힌 셀이 있습니다.")
     exact=model.occ.getMass(3,volume)
-    if abs(volumes.sum()-exact)>0.03*exact: raise ValueError("스윕 격자와 CAD 체적이 일치하지 않습니다. 형상 또는 격자 크기를 확인하세요.")
+    if abs(volumes.sum()-exact)>0.03*exact: raise ValueError("스윕 메쉬와 CAD 체적이 일치하지 않습니다. 형상 또는 메쉬 크기를 확인하세요.")
     # Check all swept layer endpoints against the opposite CAD surface.
     test_points = grid[::max(1,count//40),::max(1,nw//4),-1,:].reshape(-1,3)
     roof = [s for s in surfaces if s!=floor and model.getType(2,s)=="Plane" and edges[s]&edges[inlet] and edges[s]&edges[outlet]]

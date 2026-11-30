@@ -1,0 +1,2 @@
+EXE_INC = -I$(FLOWFORM_AMGX)/include
+LIB_LIBS = -lOpenFOAM -L$(FLOWFORM_AMGX)/lib -Wl,--disable-new-dtags,-rpath,$(FLOWFORM_AMGX)/lib -lamgxsh

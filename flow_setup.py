@@ -11,7 +11,15 @@ from pathlib import Path
 
 COMMANDS = ("gmshToFoam", "checkMesh", "foamRun", "foamPostProcess",
             "topoSet", "createPatch", "blockMesh", "mergeMeshes", "createNonConformalCouples",
-            "surfaceFeatures", "snappyHexMesh")
+            "surfaceFeatures", "snappyHexMesh", "decomposePar", "reconstructPar")
+# CPU runs from this many cells are split over the physical cores (decomposePar,
+# mpirun foamRun -parallel, reconstructPar). Measured 2026-11-30 on an i5-12400F
+# (steady SIMPLEC, decompose and reconstruct included): 1 → 6 processes took
+# 1.85 → 1.26 s at 15k cells, 5.0 → 3.0 s at 32k, 19.0 → 8.8 s at 108k and
+# 87 → 50 s at 313k, with the pressure drop equal to 8 digits. Two extra WSL
+# start-ups (about a second each) outweigh the gain below about 20k cells.
+# channel_ui/run-estimate.js solverProcesses uses the same rule.
+PARALLEL_MIN_CELLS = 20_000
 # Swept structured hexahedra; "hex-dominant" is the earlier sweep with one
 # prism column (shown as "Hex Sweep + 프리즘 (이전 방식)", kept for saved runs).
 HEX_MESH_METHODS = ("hex-sweep", "hex-dominant")
@@ -22,6 +30,12 @@ MESH_METHODS = (*HEX_MESH_METHODS, SNAPPY_METHOD, "gmsh-tetra", "tetra-hxt")
 # API default when a request names no method (the setup screen always does).
 DEFAULT_MESH_METHOD = "hex-dominant"
 BOUNDARY_LAYERS_DEFAULT = 3
+# Curved walls get cells of half the target length by default (user decision 2026-11-30:
+# cylinder example −2.6 % pressure drop vs level 0, within 0.02 % of level 2, +11 % cells;
+# flat-walled channels are unchanged). Older records without the key were meshed at 0,
+# so readers fall back to 0 (app.py, cfd_case.py, cfd_mesh.py). The setup screen default
+# must match (channel_ui, A1).
+CURVATURE_REFINEMENT_DEFAULT = 1
 # Boundary layer growth: each layer 1.2× the one below. Without a set total
 # thickness the outermost layer is 0.3 of the local cell (relative sizes).
 LAYER_EXPANSION = 1.2
@@ -59,6 +73,46 @@ cd -- "$work" || exit 1
 ln -s -- "$case_dir" case || exit 1
 ln -s -- case/domain.msh domain.msh || exit 1
 "$@" -case "$work/case"
+'''.lstrip()
+# MPI runs keep their processorN parts in a WSL-native folder: on the Windows
+# drive (9P) decomposePar and reconstructPar took 6.7 and 12.5 s for 78k cells
+# instead of 0.7 and 0.5 s (2026-11-30). system/ and the stopAtFile markers stay
+# linked to the Windows case, so controlDict edits and stop requests still apply.
+# Actions: prepare (copy the case, run decomposePar; prints the parts folder as
+# a Windows path), run (mpirun foamRun), collect (reconstructPar, copy the new
+# time folders and postProcessing back), finish (collect, then remove the parts),
+# clean (remove the parts of a stopped or failed run).
+WSL_PARALLEL = LOAD_WSL_FOAM + r'''
+ || exit 1
+case_dir=$(wslpath -a "$1") || exit 1
+root=/tmp/flowform-parallel
+mirror=$root/$2
+action=$3
+shift 3
+if [ "$action" = clean ]; then rm -rf -- "$mirror"; exit 0; fi
+link_markers() {
+  for marker in flowformStop flowformSegment; do ln -sfn -- "$case_dir/$marker" "$mirror/$marker" || exit 1; done
+}
+if [ "$action" = prepare ]; then
+  mkdir -p -- "$root" || exit 1
+  find "$root" -mindepth 1 -maxdepth 1 -mmin +720 -exec rm -rf -- {} + 2>/dev/null
+  rm -rf -- "$mirror" && mkdir -p -- "$mirror" || exit 1
+  cp -r -- "$case_dir/constant" "$case_dir/0" "$mirror/" || exit 1
+  ln -s -- "$case_dir/system" "$mirror/system" || exit 1
+  echo "FLOWFORM_PARTS $(wslpath -w "$mirror")"
+fi
+cd -- "$mirror" || exit 1
+[ "$action" = run ] && link_markers
+"$@" -case "$mirror" || exit $?
+if [ "$action" = collect ] || [ "$action" = finish ]; then
+  for folder in [0-9]*; do
+    [ -d "$folder" ] && [ "$folder" != 0 ] || continue
+    cp -r -- "$folder" "$case_dir/" && rm -rf -- "$folder" || exit 1
+  done
+  if [ -d postProcessing ]; then cp -r -- postProcessing "$case_dir/" || exit 1; fi
+fi
+if [ "$action" = finish ]; then cd / && rm -rf -- "$mirror"; fi
+exit 0
 '''.lstrip()
 
 
@@ -157,6 +211,8 @@ def environment(demo):
         "ready": backend is not None and not mesh_problems, "problems": solver_problems,
         "mesh_ready": not mesh_problems, "mesh_problems": mesh_problems,
         "gpu_pressure_ready": gpu_ready, "contour_save_count": True,
+        # MPI rule for the run estimate (solver_processes, run-estimate.js solverProcesses).
+        "solver_cores": physical_cores(), "parallel_min_cells": PARALLEL_MIN_CELLS,
     }
 
 
@@ -168,6 +224,88 @@ def solver_command(environment, case, name, *arguments):
             raise RuntimeError("WSL 실행 파일을 찾을 수 없습니다.")
         return [wsl, *wsl_distribution_args(), "--cd", "/", "--exec", "bash", "-c", WSL_RUN, "openfoam", str(case), executable, *arguments]
     return [executable, *arguments]
+
+
+PARTS_LINE = "FLOWFORM_PARTS "
+
+
+def parallel_command(environment, case, run_id, action, name=None, *arguments, processes=None):
+    """One step of an MPI run: action prepare (decomposePar), run (with `processes`:
+    mpirun ... -parallel), collect or finish (reconstructPar), clean; see WSL_PARALLEL.
+
+    In WSL the parts live in /tmp/flowform-parallel/<run_id>; the prepare step
+    prints PARTS_LINE and their Windows path. A native OpenFOAM keeps them in the
+    case, where clean has nothing to run (None).
+    """
+    wsl = environment["solver_backend"] == "wsl"
+    if name is None and not wsl:
+        return None
+    argv = [environment["commands"][name], *arguments] if name else []
+    if processes:
+        # The WSL default user is root; mpirun is on PATH once OpenFOAM is loaded.
+        launcher = ["mpirun", "--allow-run-as-root"] if wsl else [shutil.which("mpirun") or "mpirun"]
+        argv = [*launcher, "-np", str(processes), *argv, "-parallel"]
+    if not wsl:
+        return argv
+    executable = shutil.which("wsl.exe")
+    if executable is None:
+        raise RuntimeError("WSL 실행 파일을 찾을 수 없습니다.")
+    return [executable, *wsl_distribution_args(), "--cd", "/", "--exec", "bash", "-c", WSL_PARALLEL, "openfoam",
+            str(case), run_id, action, *argv]
+
+
+@lru_cache(maxsize=1)
+def physical_cores():
+    """Physical CPU cores of this PC (CFD gains little from hyper-threads)."""
+    count = getattr(os, "cpu_count", None)
+    logical = (count() if count else None) or 1
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            size = ctypes.c_ulong(0)
+            kernel.GetLogicalProcessorInformation(None, ctypes.byref(size))
+            buffer = ctypes.create_string_buffer(size.value)
+            if kernel.GetLogicalProcessorInformation(buffer, ctypes.byref(size)):
+                # SYSTEM_LOGICAL_PROCESSOR_INFORMATION: mask (pointer), relationship (int), 16-byte union.
+                pointer = ctypes.sizeof(ctypes.c_void_p)
+                entry = pointer + 8 + 16 if pointer == 8 else pointer + 4 + 16
+                cores = sum(1 for offset in range(0, size.value - entry + 1, entry)
+                            if int.from_bytes(buffer.raw[offset + pointer:offset + pointer + 4], "little") == 0)
+                if 0 < cores <= logical:
+                    return cores
+        except (OSError, AttributeError, ValueError):
+            pass
+    else:
+        try:
+            pairs = set()
+            physical = None
+            for line in Path("/proc/cpuinfo").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() == "physical id":
+                    physical = value.strip()
+                elif key.strip() == "core id":
+                    pairs.add((physical, value.strip()))
+            if 0 < len(pairs) <= logical:
+                return len(pairs)
+        except OSError:
+            pass
+    return logical
+
+
+def solver_processes(setup, cells, cores=None):
+    """MPI processes for a run: physical cores for large CPU runs, else 1.
+
+    GDL runs (non-conformal couples) and the GPU pressure module stay on one
+    process until they are checked in parallel (HANDOFF P2).
+    """
+    requested = setup.get("solver_processes")
+    if setup.get("gdl") or setup.get("compute_backend", "cpu") != "cpu":
+        return 1
+    cores = cores or physical_cores()
+    if requested:
+        return max(1, min(int(requested), cores))
+    return cores if cells >= PARALLEL_MIN_CELLS and cores > 1 else 1
 
 
 def number(body, field, label, *, minimum=None, maximum=None):
@@ -204,6 +342,12 @@ def parse_conditions(body):
         raise ValueError("해석 계산 장치를 선택하세요.")
     if "compute_backend" in body:
         setup["compute_backend"] = compute
+    # Optional fixed MPI process count (validation runs); otherwise solver_processes decides.
+    if body.get("solver_processes") is not None:
+        processes = body["solver_processes"]
+        if type(processes) is not int or not 1 <= processes <= 64:
+            raise ValueError("계산 프로세스 수는 1에서 64 사이의 정수로 입력하세요.")
+        setup["solver_processes"] = processes
     if "outlet_mode" in body:
         setup["outlet_mode"] = outlet_mode
     if "flow_model" in body:
@@ -281,7 +425,7 @@ def parse_conditions(body):
 
 def require_mesh_method(method):
     if method not in MESH_METHODS:
-        raise ValueError("지원하지 않는 격자 방식입니다.")
+        raise ValueError("지원하지 않는 메쉬 방식입니다.")
     return method
 
 
@@ -312,6 +456,10 @@ def parse(body):
     setup = parse_conditions(body)
     setup["mesh_method"] = require_mesh_method(body.get("mesh_method", DEFAULT_MESH_METHOD))
     if setup["mesh_method"] == SNAPPY_METHOD:
+        refinement = body.get("curvature_refinement", CURVATURE_REFINEMENT_DEFAULT)
+        if type(refinement) is not int or not 0 <= refinement <= 2:
+            raise ValueError("곡면 세분화는 0~2 사이의 정수로 입력하세요.")
+        setup["curvature_refinement"] = refinement
         layers = body.get("boundary_layers", BOUNDARY_LAYERS_DEFAULT)
         if type(layers) is not int or not 0 <= layers <= 10:
             raise ValueError("경계층 수는 0~10 사이의 정수로 입력하세요.")
@@ -326,7 +474,7 @@ def parse(body):
                 if type(count) is not int or not 2 <= count <= 512:
                     raise ValueError("단면 분할 수는 2~512 정수로 입력하세요.")
                 setup[key] = count
-    setup.update(mesh_only=mesh_only, mesh_mm=number(body, "mesh_mm", "목표 격자 크기 (mm)", minimum=0.0001))
+    setup.update(mesh_only=mesh_only, mesh_mm=number(body, "mesh_mm", "목표 메쉬 크기 (mm)", minimum=0.0001))
     gdl = parse_gdl(body.get("gdl"))
     if gdl is None:
         return setup, (inlet, outlet)
@@ -414,7 +562,7 @@ def gdl_block(setup):
     if any(upper[i] - lower[i] <= 0 for i in range(3) if i != axis):
         raise ValueError("GDL 접촉 면이 평면 영역을 이루지 않습니다.")
     if math.prod(counts) > GDL_CELL_LIMIT:
-        raise ValueError(f"GDL 격자가 {math.prod(counts):,}셀로 너무 큽니다. 목표 격자 길이를 키우거나 GDL 셀 수를 줄이세요.")
+        raise ValueError(f"GDL 메쉬가 {math.prod(counts):,}셀로 너무 큽니다. 목표 메쉬 길이를 키우거나 GDL 셀 수를 줄이세요.")
     return {"axis": axis, "sign": sign, "plane": plane, "lower": lower, "upper": upper, "counts": counts}
 
 

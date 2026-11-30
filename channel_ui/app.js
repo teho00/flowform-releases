@@ -139,7 +139,7 @@ function showProgress(run) {
   badge(byId("run-status"), ...(run ? statuses[run.status] : ["대기"]));
   byId("run-description").textContent = run
     ? "실행 " + run.id + " · nᵧ " + run.ny + (run.demo ? " · 테스트 데이터" : "")
-    : "격자를 선택하고 케이스를 실행하세요.";
+    : "메쉬를 선택하고 케이스를 실행하세요.";
   const currentStep = steps.findIndex((step) => step.dataset.stage === run?.stage);
   const environmentFailure = run?.stage === "environment" && run.status === "failed";
   steps.forEach((step, index) => {

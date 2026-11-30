@@ -479,6 +479,17 @@ boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 
     foam_file(case, "system", "surfaceFeaturesDict", "dictionary",
               'surfaces ("domain.stl");\nincludedAngle 150;\n')
     layers = int(setup.get("boundary_layers", 3))
+    wall_regions = mesh.get("wall_regions", {"walls": {"kind": "planar"}})
+    ports = {"inlet": "patch", "outlet": "patch"}
+    regions = {**ports, **dict.fromkeys(wall_regions, "wall")}
+    aliases = " ".join(f"{name} {{ name {name}; }}" for name in regions)
+    refinement = setup.get("curvature_refinement", 0)
+    levels = []
+    for name, kind in regions.items():
+        level = refinement if wall_regions.get(name, {}).get("kind") == "curved" else 0
+        levels.append(f"{name} {{ level ({level} {level}); patchInfo {{ type {kind}; }} }}")
+    surfaces = "\n                ".join(levels)
+    wall_layers = " ".join(f"{name} {{ nSurfaceLayers {layers}; }}" for name in wall_regions)
     inside = " ".join(foam_number(value / 1000) for value in mesh["inside_mm"])
     from flow_setup import LAYER_EXPANSION, LAYER_FINAL_RELATIVE, first_layer_mm  # Lazy, as in write_gdl.
     if setup.get("layer_thickness_mm") is not None and layers:
@@ -493,10 +504,11 @@ boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 
     foam_file(case, "system", "snappyHexMeshDict", "dictionary", f"""castellatedMesh true;
 snap true;
 addLayers {"true" if layers else "false"};
+writeFlags (layerFields);
 geometry
 {{
     domain {{ type triSurface; file "domain.stl";
-        regions {{ inlet {{ name inlet; }} outlet {{ name outlet; }} walls {{ name walls; }} }} }}
+        regions {{ {aliases} }} }}
 }};
 castellatedMeshControls
 {{
@@ -513,9 +525,7 @@ castellatedMeshControls
             level (0 0);
             regions
             {{
-                inlet {{ level (0 0); patchInfo {{ type patch; }} }}
-                outlet {{ level (0 0); patchInfo {{ type patch; }} }}
-                walls {{ level (0 0); patchInfo {{ type wall; }} }}
+                {surfaces}
             }}
         }}
     }}
@@ -536,7 +546,7 @@ snapControls
 }}
 addLayersControls
 {{
-    layers {{ walls {{ nSurfaceLayers {layers}; }} }}
+    layers {{ {wall_layers} }}
     {sizing}
     nGrow 0;
     featureAngle 60;
@@ -560,6 +570,12 @@ mergeTolerance 1e-6;
     source = case / "domain.stl"
     if source.is_file():
         (geometry / "domain.stl").write_bytes(source.read_bytes())
+    if any(name != "walls" for name in wall_regions):
+        foam_file(case, "system", "mergeWallsDict", "dictionary", """patches
+(
+    { name walls; patchInfo { type wall; } constructFrom patches; patches ("walls.*"); }
+);
+""")
 
 
 def snappy_report(snappy_log, check_log):
@@ -576,12 +592,55 @@ def snappy_report(snappy_log, check_log):
     if angle:
         report["max_non_orthogonality_deg"] = float(angle[1])
     # The log lists the requested layers first and the achieved ones last.
-    tables = snappy_log.split("overall thickness")
-    layer = re.search(r"^walls\s+\d+\s+(" + NUMBER + r")\s+(" + NUMBER + r")\s+(" + NUMBER + ")",
-                      tables[-1], re.MULTILINE) if len(tables) > 1 else None
-    if layer:
-        report["layers"] = {"average": float(layer[1]), "thickness_m": float(layer[2]), "thickness_percent": float(layer[3])}
+    rows = snappy_layer_rows(snappy_log)
+    if rows:
+        faces = sum(row["faces"] for row in rows.values())
+        if faces:
+            report["layers"] = {key: sum(row[key] * row["faces"] for row in rows.values() if row["faces"]) / faces
+                                for key in ("average", "thickness_m", "thickness_percent")}
     return report
+
+
+def snappy_layer_rows(log):
+    """The last layer table reports achieved coverage, including faces with zero layers."""
+    tables = log.split("overall thickness")
+    if len(tables) == 1:
+        return {}
+    pattern = rf"^(walls\w*)[ \t]+(\d+)[ \t]+({NUMBER})[ \t]+({NUMBER})[ \t]+({NUMBER})"
+    return {name: {"faces": int(faces), "average": float(mean), "thickness_m": float(thickness),
+                   "thickness_percent": float(percent)}
+            for name, faces, mean, thickness, percent in re.findall(pattern, tables[-1], re.MULTILINE)}
+
+
+def snappy_layer_regions(case, log, wall_regions, requested):
+    """Summarize the layer field before merging temporary CAD wall patches."""
+    patches = read_boundary_patches(case / "constant" / "polyMesh" / "boundary")
+    rows = snappy_layer_rows(log)
+    path = next((case / time / "nSurfaceLayers" for time in ("0", "constant")
+                 if (case / time / "nSurfaceLayers").is_file()), None)
+    values = dict(PATCH_BLOCK.findall(foam_text(path))) if path else {}
+    regions = []
+    for name, metadata in wall_regions.items():
+        count = patches.get(name, (0, 0))[1]
+        row = {**metadata, "name": name, "faces": count, "minimum": None,
+               "average": None, "thickness_m": None, "thickness_percent": None}
+        if count:
+            if name in rows:
+                row.update({key: value for key, value in rows[name].items() if key != "faces"})
+            if not requested or row["average"] == 0:
+                row.update(minimum=0, average=0, thickness_m=0, thickness_percent=0)
+            else:
+                field = values.get(name, "")
+                uniform = re.search(rf"\bvalue\s+uniform\s+({NUMBER})\s*;", field)
+                listing = re.search(r"\bvalue\s+nonuniform\s+List<scalar>\s+(\d+)\s*\(([^()]*)\)", field)
+                if uniform:
+                    row["minimum"] = int(float(uniform[1]))
+                elif listing and int(listing[1]) == count:
+                    counts = listing[2].split()
+                    if len(counts) == count:
+                        row["minimum"] = int(min(map(float, counts)))
+        regions.append(row)
+    return regions
 
 
 def gdl_flux(case, time):
@@ -608,6 +667,18 @@ def non_orthogonal_correctors(max_angle):
     same pressure drop within 1.4e-7.
     """
     return 0 if max_angle <= 20 else 2
+
+
+def write_decomposition(case, processes):
+    """decomposeParDict splitting the mesh into `processes` parts (scotch: no geometry input)."""
+    foam_file(case, "system", "decomposeParDict", "dictionary",
+              f"numberOfSubdomains {int(processes)};\ndecomposer scotch;\n")
+
+
+def processor_folders(case):
+    """processorN folders of a decomposed case, in N order."""
+    folders = [folder for folder in case.glob("processor*") if folder.is_dir() and folder.name[9:].isdigit()]
+    return sorted(folders, key=lambda folder: int(folder.name[9:]))
 
 
 def same_solver_settings(settings):
@@ -646,7 +717,7 @@ def mesh_list(path):
     return int(match[2]), match[3], match[4]
 
 
-def boundary_patches(path):
+def read_boundary_patches(path):
     count, opening, block = mesh_list(path)
     patches = {}
     for patch in PATCH_BLOCK.finditer(block):
@@ -656,12 +727,19 @@ def boundary_patches(path):
         if start is None or size is None or name in patches:
             raise ValueError(f"{name} 경계 패치를 읽을 수 없습니다.")
         patches[name] = (int(start[1]), int(size[1]))
-    if opening != "(" or count != len(patches) or any(not patches.get(name, (0, 0))[1] for name in PATCHES):
-        raise ValueError("격자에서 입구, 출구 또는 벽 패치를 찾을 수 없습니다.")
+    if opening != "(" or count != len(patches):
+        raise ValueError("메쉬의 경계 패치 목록을 읽을 수 없습니다.")
+    return patches
+
+
+def boundary_patches(path):
+    patches = read_boundary_patches(path)
+    if any(not patches.get(name, (0, 0))[1] for name in PATCHES):
+        raise ValueError("메쉬에서 입구, 출구 또는 벽 패치를 찾을 수 없습니다.")
     extra = {name for name in set(patches) - PATCHES - {"defaultFaces"}
              if name not in GDL_PATCHES and not name.startswith("nonConformal")}
     if extra or patches.get("defaultFaces", (0, 0))[1]:
-        raise ValueError("입구, 출구, 벽 이외에 할당되지 않은 격자 경계가 있습니다.")
+        raise ValueError("입구, 출구, 벽 이외에 할당되지 않은 메쉬 경계가 있습니다.")
     return patches
 
 
@@ -687,7 +765,7 @@ def labels(path):
     else:
         parsed = list(map(int, values.split()))
     if len(parsed) != count or (parsed and min(parsed) < 0):
-        raise ValueError(f"{path.name} 격자 번호 목록이 올바르지 않습니다.")
+        raise ValueError(f"{path.name} 메쉬 번호 목록이 올바르지 않습니다.")
     return parsed
 
 
@@ -749,23 +827,23 @@ def face_area(points, ids):
 def mesh_points(mesh):
     count, opening, rows = mesh_list(mesh / "points")
     if opening != "(":
-        raise ValueError("OpenFOAM 격자 점 목록을 읽을 수 없습니다.")
+        raise ValueError("OpenFOAM 메쉬 점 목록을 읽을 수 없습니다.")
     return vector_rows(rows, count)
 
 
 def mesh_faces(mesh, owner_count, point_count):
     count, opening, text = mesh_list(mesh / "faces")
     if opening != "(" or count != owner_count:
-        raise ValueError("격자 면과 소유 셀 목록의 길이가 일치하지 않습니다.")
+        raise ValueError("메쉬 면과 소유 셀 목록의 길이가 일치하지 않습니다.")
     parsed = 0
     for face in FACE.finditer(text):
         ids = tuple(map(int, face[2].split()))
         if len(ids) < 3 or len(ids) != int(face[1]) or max(ids) >= point_count:
-            raise ValueError("격자 면의 점 목록이 올바르지 않습니다.")
+            raise ValueError("메쉬 면의 점 목록이 올바르지 않습니다.")
         parsed += 1
         yield ids
     if parsed != count:
-        raise ValueError("OpenFOAM 격자 면 목록을 읽을 수 없습니다.")
+        raise ValueError("OpenFOAM 메쉬 면 목록을 읽을 수 없습니다.")
 
 
 def mesh_geometry(case):
@@ -775,11 +853,11 @@ def mesh_geometry(case):
     neighbours = labels(mesh / "neighbour")
     cells = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
     if not cells:
-        raise ValueError("OpenFOAM 격자에 계산 셀이 없습니다.")
+        raise ValueError("OpenFOAM 메쉬에 계산 셀이 없습니다.")
     end_patches = ("inlet", "outlet")
     spans = {name: range(start, start + size) for name, (start, size) in patches.items() if name in end_patches}
     if any(span.stop > len(owners) for span in spans.values()):
-        raise ValueError("격자 면과 경계 패치 범위가 일치하지 않습니다.")
+        raise ValueError("메쉬 면과 경계 패치 범위가 일치하지 않습니다.")
     points = mesh_points(mesh)
     areas = {name: [] for name in end_patches}
     for face_index, ids in enumerate(mesh_faces(mesh, len(owners), len(points))):
@@ -787,10 +865,10 @@ def mesh_geometry(case):
             if face_index in span:
                 area = face_area(points, ids)
                 if not math.isfinite(area) or area <= 0:
-                    raise ValueError("입구 또는 출구에서 유효하지 않은 격자 면을 찾았습니다.")
+                    raise ValueError("입구 또는 출구에서 유효하지 않은 메쉬 면을 찾았습니다.")
                 areas[name].append((owners[face_index], area))
     if any(len(areas[name]) != len(spans[name]) for name in end_patches):
-        raise ValueError("입구 또는 출구의 격자 면을 읽을 수 없습니다.")
+        raise ValueError("입구 또는 출구의 메쉬 면을 읽을 수 없습니다.")
     return cells, areas
 
 
@@ -888,7 +966,7 @@ def read_results(case):
     profile = json.loads((analysis / "profile.json").read_text(encoding="utf-8"))
     cells = summary["cells"]
     if type(cells) is not int or cells < 1 or len(profile) != min(cells, PROFILE_LIMIT):
-        raise ValueError("저장된 격자 수와 속도 표본이 일치하지 않습니다.")
+        raise ValueError("저장된 메쉬 수와 속도 표본이 일치하지 않습니다.")
     values = [summary[key] for key in NUMERIC_SUMMARY_FIELDS]
     values.extend(summary[key] for key in OPTIONAL_SUMMARY_FIELDS if summary[key] is not None)
     values.extend(point[key] for point in profile for key in PROFILE_FIELDS)

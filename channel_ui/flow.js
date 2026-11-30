@@ -1,6 +1,6 @@
-import {createViewport, formatCount, formatDisplayNumber} from '/cad-view.js';
+import {createViewport, formatCount, formatDisplayNumber, niceStep} from '/cad-view.js';
 import {createContourPanel} from '/contour-view.js';
-import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides} from '/run-estimate.js';
+import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
 import {CUSTOM_FLUID, FLUIDS as fluidModels, fluidProperties} from '/fluid-properties.js';
 
 const byId = (id) => document.getElementById(id);
@@ -24,9 +24,13 @@ const logForStage = {
   gdlMerge: 'log.mergeMeshes', gdlCouple: 'log.createNonConformalCouples',
   fields: 'log.fieldFunctions',
   background: 'log.blockMeshBackground', features: 'log.surfaceFeatures', snappy: 'log.snappyHexMesh',
+  mergeWalls: 'log.mergeWalls',
+  // MPI runs (app.FLOW_LOGS): shown under the solver and post-processing stages.
+  decompose: 'log.decomposePar', reconstruct: 'log.reconstructPar',
 };
-const stageShownAs = (stage) => stage?.startsWith('gdl') ? 'convert' : stage === 'fields' ? 'postprocess'
-  : ['background', 'features', 'snappy'].includes(stage) ? 'mesh' : stage;
+const stageShownAs = (stage) => stage?.startsWith('gdl') ? 'convert'
+  : ['fields', 'reconstruct'].includes(stage) ? 'postprocess' : stage === 'decompose' ? 'foamRun'
+  : ['background', 'features', 'snappy', 'mergeWalls'].includes(stage) ? 'mesh' : stage;
 const runPath = '/api/flow/runs';
 const projectKey = 'openfoam-cad-project-v1';
 // Last inlet/outlet picks, so a CAD dimension edit does not reset them.
@@ -156,11 +160,15 @@ function sweepEstimate() {
   byId('layer-note').hidden = !snappy;
   byId('boundary-layers').disabled = !snappy;
   byId('layer-thickness').disabled = !snappy;
+  byId('curvature-field').hidden = !snappy;
+  byId('curvature-refinement').disabled = !snappy;
   if (snappy) updateLayerNote();
-  byId('mesh-method-note').textContent = snappy
-    ? '어떤 형상이든 목표 길이의 육면체로 채우고 벽에 맞춰 다듬은 뒤 벽 경계층을 넣습니다(OpenFOAM snappyHexMesh, WSL 필요). 좁은 유로의 90° 모서리에서는 경계층이 얇아지거나 빠질 수 있으며, 실제로 들어간 평균 층 수는 생성된 격자 정보에 나옵니다.'
-    : hex ? '일정한 직사각 단면의 유로를 입구에서 출구까지 쓸어 만든 구조 격자입니다.'
-      : '사면체 격자입니다. 비직교각이 커서 같은 셀 수에서 육면체보다 오차가 큽니다.';
+  const note = byId('mesh-method-note');
+  note.dataset.tone = method === 'tetra-hxt' ? 'warning' : '';
+  note.textContent = snappy
+    ? '설계 비교의 표준 메쉬입니다. 어떤 형상이든 목표 길이의 육면체로 채우고 벽에 맞춰 다듬은 뒤 벽 경계층을 넣습니다(OpenFOAM snappyHexMesh, WSL 필요). 곡면 세분화는 원통·원호 같은 곡면 벽 근처만 잘게 나누며, 평면 벽만 있는 형상에는 영향이 없습니다. 좁은 유로의 90° 모서리에서는 경계층이 얇아지거나 빠질 수 있습니다.'
+    : hex ? '일정한 직사각 단면이 직선·원호로만 이어진 유로를 입구에서 출구까지 쓸어 만든 구조 메쉬입니다. 직각으로 꺾이는 턴, 단면 변화, 분기에는 쓸 수 없고 경계층이 없습니다. 원호 턴 형상의 검산용으로 씁니다.'
+      : '검산·미리보기용 사면체 메쉬입니다. 경계층이 없고, 같은 목표 길이에서 Hex Dominant보다 압력차가 크게 나옵니다(U자 유로 약 35 %). 설계 비교에는 Hex Dominant를 쓰세요.';
   byId('sweep-settings').hidden=!hex;
   if (!hex) return;
   const sweep=sweepDivisions();
@@ -183,8 +191,8 @@ function refreshButtons() {
   byId('mesh-button').classList.toggle('mesh-secondary', hasSolver);
   let text = '';
   if (environment) {
-    if (!hasMesh) text = '격자를 생성하려면 Gmsh 실행 환경이 필요합니다.';
-    else if (!hasSolver) text = '이 환경에서는 격자를 만들고 케이스 파일을 저장할 수 있습니다. 솔버 실행에는 OpenFOAM v14가 필요합니다.';
+    if (!hasMesh) text = '메쉬를 생성하려면 Gmsh 실행 환경이 필요합니다.';
+    else if (!hasSolver) text = '이 환경에서는 메쉬를 만들고 케이스 파일을 저장할 수 있습니다. 솔버 실행에는 OpenFOAM v14가 필요합니다.';
     else if (setUp && !selected) text = '입구와 출구를 서로 다른 면으로 지정하세요.';
   }
   byId('flow-availability').textContent = text;
@@ -196,11 +204,11 @@ function refreshButtons() {
   byId('mesh-solve-cancel').disabled = submitting;
   byId('mesh-solve-submit').disabled = submitting || !solverReady;
   byId('mesh-solve-availability').textContent = !savedGrid
-    ? shownRun?.files?.mesh ? '저장 격자의 생성 방식을 확인할 수 없습니다. 새 격자를 생성하세요.'
-      : '격자가 저장되면 이 격자로 해석할 수 있습니다.'
+    ? shownRun?.files?.mesh ? '저장 메쉬의 생성 방식을 확인할 수 없습니다. 새 메쉬를 생성하세요.'
+      : '메쉬가 저장되면 이 메쉬로 해석할 수 있습니다.'
     : !environment ? 'OpenFOAM 실행 환경 확인 중'
-    : solverReady ? '선택한 격자와 입구·출구를 그대로 사용합니다.'
-    : environment.solver_problems?.[0] || 'OpenFOAM Foundation v14가 준비되면 이 격자로 해석할 수 있습니다.';
+    : solverReady ? '선택한 메쉬와 입구·출구를 그대로 사용합니다.'
+    : environment.solver_problems?.[0] || 'OpenFOAM Foundation v14가 준비되면 이 메쉬로 해석할 수 있습니다.';
 }
 
 function canRunSolver() {
@@ -211,8 +219,13 @@ function canReuseMesh(run) {
   return run?.mesh_reusable === true;
 }
 
+// CPU is the default (2026-11-30, P2): with the current solver settings the GPU pressure
+// module was 1.6-2.9 times slower than one CPU core and cannot run in parallel, while
+// CPU runs from flow_setup.PARALLEL_MIN_CELLS use every physical core (README "GPU와 병렬").
+const BACKEND_DEFAULT_VERSION = 2;
+
 function defaultComputeBackend() {
-  return environment?.gpu_pressure_ready ? 'gpu-pressure' : 'cpu';
+  return 'cpu';
 }
 
 function showEnvironment(value) {
@@ -228,11 +241,11 @@ function showEnvironment(value) {
   updateGdlNote();
   const {ready, version, commands, mesh_ready: meshReady} = value;
   const solverReady = canRunSolver();
-  const label = ready ? 'OpenFOAM v14 준비됨' : solverReady ? '저장 격자 해석 가능'
-    : meshReady ? '격자 생성 가능' : '실행 환경 미준비';
+  const label = ready ? 'OpenFOAM v14 준비됨' : solverReady ? '저장 메쉬 해석 가능'
+    : meshReady ? '메쉬 생성 가능' : '실행 환경 미준비';
   badge(byId('environment-badge'), label, solverReady ? 'success' : 'warning');
-  byId('environment-caption').textContent = ready ? '격자와 솔버 사용 가능'
-    : solverReady ? '저장된 격자로 해석 가능' : '환경 세부 정보';
+  byId('environment-caption').textContent = ready ? '메쉬와 솔버 사용 가능'
+    : solverReady ? '저장된 메쉬로 해석 가능' : '환경 세부 정보';
   const rows = [
     ['Gmsh', meshReady ? '사용 가능' : '미준비'],
     ['CUDA 압력 가속', value.gpu_pressure_ready ? '사용 가능' : '미준비'],
@@ -274,6 +287,7 @@ function gdlEnabled() {
 function showGdlFields() {
   const on = gdlEnabled();
   byId('gdl-fields').hidden = !on;
+  byId('gdl-porous-fields').hidden = !on;
   byId('pick-gdl').hidden = !on;
   if (!on && activePort === 'gdl') setActivePort('inlet');
   for (const id of gdlInputs) byId(id).disabled = !on;
@@ -523,9 +537,13 @@ function estimateInput(prefix) {
   const end = byId(prefix + 'end-time').valueAsNumber;
   const stepCount = byId(prefix + 'time-step').valueAsNumber;
   const schedule = scheduleRows(prefix);
+  const gdl = prefix ? Boolean(solveSource?.setup?.gdl) : gdlEnabled();
   return {
     mode: transient ? 'transient' : 'steady', model: byId(prefix + 'flow-model').value,
     backend, cells, cellsExact, volumeMm3: volume, sizeMm, acrossCells, wallLayerMm,
+    processes: solverProcesses({backend, cells, gdl, cores: environment?.solver_cores,
+      minCells: environment?.parallel_min_cells}),
+    meshMethod: prefix ? null : byId('mesh-method').value, gdl,
     inletAreaMm2: area, inletFace: face && {...face, area_mm2: area},
     hydraulicDiameterMm: hydraulicDiameter(face && {...face, area_mm2: area})[0],
     rho: byId(prefix + 'rho').valueAsNumber, mu: byId(prefix + 'mu').valueAsNumber,
@@ -552,8 +570,23 @@ function estimateItem(term, value, note) {
   return item;
 }
 
+// How the solver will run, under Compute Device (flow_setup.solver_processes).
+function updateComputeNote(prefix, input) {
+  const note = byId(prefix + 'compute-note');
+  const gpu = byId(prefix + 'compute-backend').value !== 'cpu';
+  const cells = !(input?.cells > 0) ? ''
+    : (input.cellsExact ? formatCount(input.cells) : '약 ' + roughCount(input.cells)) + '셀: ';
+  note.textContent = gpu ? 'GPU 압력 계산은 1프로세스로 풉니다. 지금 솔버 설정에서는 CPU보다 느립니다.'
+    : !cells ? ''
+    : input.processes > 1 ? cells + 'CPU 물리 코어 ' + input.processes + '개로 나눠 동시에 계산합니다.'
+    : input.gdl ? cells + 'GDL 다공층이 있어 CPU 1코어로 계산합니다(병렬 미검증).'
+    : cells + formatCount(environment?.parallel_min_cells ?? 20000) + '셀 미만이라 CPU 1코어로 계산합니다(나누는 비용이 더 큼).';
+  note.hidden = !note.textContent;
+}
+
 function updateEstimate(prefix) {
   const input = estimateInput(prefix);
+  updateComputeNote(prefix, input);
   const estimate = input && estimateRun(input);
   const panel = byId(prefix + 'run-estimate');
   const summary = byId(prefix ? 'saved-estimate-summary' : 'estimate-summary');
@@ -564,7 +597,7 @@ function updateEstimate(prefix) {
   const tone = estimate.warnings.length ? 'warning' : '';
   panel.dataset.tone = tone;
   const transient = input.mode === 'transient';
-  const overheadNote = {reuse: '저장 격자 변환', snappy: 'snappyHexMesh 격자 생성', gmsh: 'Gmsh 격자 생성'}[input.overheadKey]
+  const overheadNote = {reuse: '저장 메쉬 변환', snappy: 'snappyHexMesh 메쉬 생성', gmsh: 'Gmsh 메쉬 생성'}[input.overheadKey]
     + '·검사·후처리 약 ' + formatClock(estimate.overhead.seconds).replace('약 ', '')
     + (estimate.overhead.learned ? ' (이 PC 기록 ' + estimate.overhead.learned.runs + '건)' : ' (기준 측정값)');
   const rows = [['Estimated Total Wait (예상 총 대기 시간)', formatClock(estimate.totalSeconds), overheadNote + ' 포함']];
@@ -592,7 +625,7 @@ function updateEstimate(prefix) {
     );
   }
   rows.push(
-    ['Cells (셀 수)', estimate.cellsExact ? formatCount(estimate.cells) : '약 ' + roughCount(estimate.cells), estimate.cellsExact ? '저장 격자' : '목표 격자 길이 기준'],
+    ['Cells (셀 수)', estimate.cellsExact ? formatCount(estimate.cells) : '약 ' + roughCount(estimate.cells), estimate.cellsExact ? '저장 메쉬' : '목표 메쉬 길이 기준'],
     ['Flow-through Time (유로 통과 시간)', estimate.throughTime ? formatPhysicalTime(estimate.throughTime) : '—', '유체 체적 ÷ 입구 면적 ÷ 평균속도'],
   );
   if (input.model === 'kOmegaSST') {
@@ -601,7 +634,7 @@ function updateEstimate(prefix) {
       : yPlus <= 2 ? '점성저층까지 해상 · 가장 정확'
       : yPlus < 30 ? '완충층 · Spalding 벽함수로 근사'
       : yPlus <= 300 ? '벽함수 범위 · 압력강하 근사 가능'
-      : '너무 큼 · 격자 길이를 줄이세요';
+      : '너무 큼 · 메쉬 길이를 줄이세요';
     rows.push(['First-cell y⁺ (벽 첫 셀 y⁺)', Number.isFinite(yPlus) ? '약 ' + format(yPlus) : '—',
       band + ' · 매끈한 관 마찰계수 기준 추정']);
   }
@@ -617,13 +650,17 @@ function updateEstimate(prefix) {
   const learned = estimate.step.learned;
   const sst = input.model === 'kOmegaSST';
   const mode = (transient ? '비정상' : '정상') + (sst ? ' k-ω SST' : '');
+  const device = backendNames[input.backend] + (input.processes > 1 ? ' ' + input.processes + '코어 병렬' : '');
   byId(prefix + 'estimate-basis').textContent = (learned
-    ? '계산 시간은 이 PC의 ' + backendNames[input.backend] + ' ' + mode + ' 해석 기록 ' + learned.runs + '건 기준입니다'
-    : '현재 솔버 설정으로 끝난 ' + backendNames[input.backend] + ' ' + mode + ' 해석 기록이 아직 없어 '
+    ? '계산 시간은 이 PC의 ' + device + ' ' + mode + ' 해석 기록 ' + learned.runs + '건 기준입니다'
+    : '현재 솔버 설정으로 끝난 ' + device + ' ' + mode + ' 해석 기록이 아직 없어 '
       + (sst ? '층류 기준 측정값의 1.4배로 ' : '기준 측정값으로 ') + '추정했습니다')
-    + ' (셀당 ' + Number((estimate.step.perCell * 1e6).toPrecision(2)) + ' µs/' + (transient ? '스텝' : '반복') + '). 총 대기 시간에는 격자 생성·변환·후처리 시간을 더했습니다.'
+    + ' (셀당 ' + Number((estimate.step.perCell * 1e6).toPrecision(2)) + ' µs/' + (transient ? '스텝' : '반복') + ').'
+    + (input.processes > 1 ? ' ' + formatCount(environment.parallel_min_cells) + '셀 이상 CPU 계산은 물리 코어 '
+      + input.processes + '개로 나눠 동시에 풉니다.' : '')
+    + ' 총 대기 시간에는 메쉬 생성·변환·후처리 시간을 더했습니다.'
     + (learned && estimate.cells > 3 * learned.max_cells
-      ? ' 기록된 가장 큰 격자(' + formatCount(learned.max_cells) + '셀)보다 커서 오차가 클 수 있습니다.' : '')
+      ? ' 기록된 가장 큰 메쉬(' + formatCount(learned.max_cells) + '셀)보다 커서 오차가 클 수 있습니다.' : '')
     + (transient ? ' 국소 최대 속도를 평균의 ' + PEAK_SPEED_FACTOR + '배로 본 근사치입니다.' : '');
   summary.textContent = '예상 총 대기 시간 ' + formatClock(estimate.totalSeconds)
     + ' (계산 ' + formatClock(estimate.seconds).replace('약 ', '') + ')'
@@ -655,9 +692,9 @@ function showSetupTab(name, focus = false) {
 // flow model mismatch, or estimate warnings.
 function updateSetupAlerts() {
   const alerts = {
-    boundary: Boolean(documentState) && (!ports.inlet.value || !ports.outlet.value
-      || byId('reynolds-note').dataset.tone === 'warning'
-      || (gdlEnabled() && (!byId('gdl-face').value || byId('gdl-note').dataset.tone === 'warning'))),
+    mesh: Boolean(documentState) && (!ports.inlet.value || !ports.outlet.value || (gdlEnabled() && !byId('gdl-face').value)),
+    fluid: gdlEnabled() && byId('gdl-note').dataset.tone === 'warning',
+    boundary: byId('reynolds-note').dataset.tone === 'warning',
     solver: byId('flow-model-note').dataset.tone === 'warning',
     estimate: byId('run-estimate').dataset.tone === 'warning' && !byId('run-estimate').hidden,
   };
@@ -768,7 +805,7 @@ const conditionProjects = 20;
 const conditionFields = ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'inlet-condition', 'inlet-unit',
   'inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'compute-backend', 'end-time',
   'time-step-mode', 'time-step', 'save-mode', 'save-count', 'save-interval', 'mesh-size', 'mesh-method',
-  'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'gdl-enabled', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through'];
+  'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'gdl-enabled', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through'];
 let restoredBackend = null;
 
 function storedConditions() {
@@ -786,6 +823,7 @@ function rememberConditions() {
   values['gdl-enabled'] = gdlEnabled();
   values['gdl-face'] = byId('gdl-face').value;
   values.model_chosen = modelChosen[''];
+  values.backend_default = BACKEND_DEFAULT_VERSION;
   values.schedule = byId('schedule-fields').hidden ? [] : [...byId('schedule').children].map(row => ({
     time_s: row.querySelector('input[name="time_s"]').value, ml_min: row.querySelector('input[name="ml_min"]').value,
   }));
@@ -809,11 +847,13 @@ function restoreConditions(source) {
   showInletUnits('', values['inlet-unit']);
   for (const id of ['inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'end-time', 'time-step-mode',
     'time-step', 'save-mode', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness',
-    'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through', 'gdl-face']) set(id);
+    'curvature-refinement', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through', 'gdl-face']) set(id);
   byId('gdl-enabled').checked = values['gdl-enabled'] === true;
   modelChosen[''] = values.model_chosen === true;
   // The GPU option is enabled only once the environment answers (showEnvironment).
   restoredBackend = typeof values['compute-backend'] === 'string' ? values['compute-backend'] : null;
+  // GPU was the default before BACKEND_DEFAULT_VERSION 2, so a stored GPU then was usually not a choice.
+  if (restoredBackend === 'gpu-pressure' && values.backend_default !== BACKEND_DEFAULT_VERSION) restoredBackend = null;
   if (restoredBackend && !byId('compute-backend').querySelector(`option[value="${restoredBackend}"]`)?.disabled) {
     byId('compute-backend').value = restoredBackend;
   }
@@ -908,7 +948,7 @@ async function loadDomain(source) {
       if (documentState) {
         const restored = restoreConditions(source);
         restorePorts(found);
-        if (restored) byId('pick-status').textContent += ' 지난 해석 조건(유체·입구·솔버·격자)을 불러왔습니다.';
+        if (restored) byId('pick-status').textContent += ' 지난 해석 조건(유체·입구·솔버·메쉬)를 불러왔습니다.';
       }
       showProgress(shownRun);
     }
@@ -926,7 +966,7 @@ function runLabel(run) {
   const sst = !run.mesh_only && run.setup?.flow_model === 'kOmegaSST' ? ' · 난류 SST' : '';
   const gdl = run.setup?.gdl ? ' · GDL ' + format(run.setup.gdl.thickness_mm, 'mm') : '';
   const inlet = inletSizeText(run.setup?.inlet);
-  return (inlet ? inlet + ' · ' : '') + type + sst + gdl + gpu + ' · ' + format(run.setup?.mesh_mm, 'mm') + (run.source_mesh_id ? ' · 저장 격자 사용' : '');
+  return (inlet ? inlet + ' · ' : '') + type + sst + gdl + gpu + ' · ' + format(run.setup?.mesh_mm, 'mm') + (run.source_mesh_id ? ' · 저장 메쉬 사용' : '');
 }
 
 // "입구 2 × 1 mm": what tells otherwise same-named design runs apart.
@@ -976,16 +1016,16 @@ function shapeFacts(run) {
   if (inlet) parts.push(inlet);
   if (brief.volume_mm3 > 0) parts.push('체적 ' + format(brief.volume_mm3, 'mm³'));
   const method = brief.mesh_method ?? setup.mesh_method;
-  parts.push((meshShortNames[method] ?? '격자') + ' ' + format(setup.mesh_mm, 'mm')
+  parts.push((meshShortNames[method] ?? '메쉬') + ' ' + format(setup.mesh_mm, 'mm')
     + (brief.cells > 0 ? ' · ' + formatCount(brief.cells) + '셀' : '')
-    + (run.source_mesh_id ? ' (저장 격자)' : ''));
+    + (run.source_mesh_id ? ' (저장 메쉬)' : ''));
   return parts.join(' · ');
 }
 
 function conditionFacts(run) {
   const setup = run.setup ?? {};
   const brief = run.brief ?? {};
-  if (run.mesh_only || setup.mesh_only) return '격자만 생성';
+  if (run.mesh_only || setup.mesh_only) return '메쉬만 생성';
   const parts = [shortFluid(setup.fluid),
     (setup.mode === 'transient' ? '비정상' : '정상') + ' ' + (setup.flow_model === 'kOmegaSST' ? 'k-ω SST' : '층류')];
   if (brief.flow_ml_min > 0) parts.push(format(brief.flow_ml_min, 'mL/min') + ' (' + format(brief.mean_speed_m_s, 'm/s') + ')');
@@ -994,6 +1034,8 @@ function conditionFacts(run) {
   if (setup.mode === 'transient' && setup.end_time_s > 0) parts.push(format(setup.end_time_s, 's') + '까지');
   if (setup.gdl) parts.push('GDL ' + format(setup.gdl.thickness_mm, 'mm'));
   if (setup.compute_backend === 'gpu-pressure') parts.push('GPU');
+  const processes = run.solver_settings?.processes;
+  if (processes > 1) parts.push('CPU ' + processes + '코어 병렬');
   return parts.filter(Boolean).join(' · ');
 }
 
@@ -1002,11 +1044,11 @@ function resultFacts(run) {
   const brief = run.brief;
   if (run.status === 'failed') return ['실패: ' + (run.error || '로그를 확인하세요.').split('\n')[0].slice(0, 140), 'error'];
   if (run.status === 'stopped') return ['사용자가 중지함', 'warning'];
-  if (run.status === 'running') return ['진행 중 · ' + ({prepare: '준비', mesh: '격자 생성', convert: '격자 변환',
-    checkMesh: '격자 검사', foamRun: '계산', postprocess: '후처리'}[stageShownAs(run.stage)] ?? run.stage ?? ''), ''];
+  if (run.status === 'running') return ['진행 중 · ' + ({prepare: '준비', mesh: '메쉬 생성', convert: '메쉬 변환',
+    checkMesh: '메쉬 검사', foamRun: '계산', postprocess: '후처리'}[stageShownAs(run.stage)] ?? run.stage ?? ''), ''];
   if (run.status === 'queued') return ['실행 대기 중', ''];
   if (run.result_source === 'sample') return ['컨투어 예시 · 시험용 데이터', ''];
-  if (run.mesh_only || run.setup?.mesh_only) return [brief?.cells > 0 ? '격자 ' + formatCount(brief.cells) + '셀 생성' : '격자 생성 완료', ''];
+  if (run.mesh_only || run.setup?.mesh_only) return [brief?.cells > 0 ? '메쉬 ' + formatCount(brief.cells) + '셀 생성' : '메쉬 생성 완료', ''];
   if (!brief) return ['결과 요약을 읽지 못했습니다. 실행을 열어 확인하세요.', 'warning'];
   const parts = ['ΔP ' + format(brief.pressure_drop_pa, 'Pa'), '최대 속도 ' + format(brief.max_speed_m_s, 'm/s')];
   if (brief.result_time_s > 0) parts.push(format(brief.result_time_s, 's') + ' 시점');
@@ -1058,99 +1100,188 @@ function startRename(run, title) {
   input.select();
 }
 
+// History search and filters: every search word must appear in the card's text or ID.
+let historyRuns = [];
+const isMeshRun = (run) => Boolean(run.mesh_only || run.setup?.mesh_only);
+const PROBLEM_STATES = ['failed', 'stopped'];
+const ACTIVE_STATES = ['queued', 'running'];
+
+function historyFilters() {
+  return {
+    words: byId('history-search').value.toLowerCase().split(/\s+/).filter(Boolean),
+    kind: byId('history-kind').value,
+    state: byId('history-state').value,
+  };
+}
+
+function historyMatches(run, {words, kind, state}) {
+  if (kind === 'mesh' ? !isMeshRun(run) : kind && (isMeshRun(run) || run.setup?.mode !== kind)) return false;
+  if (state === 'complete' && run.status !== 'complete') return false;
+  if (state === 'problem' && !PROBLEM_STATES.includes(run.status)) return false;
+  if (state === 'active' && !ACTIVE_STATES.includes(run.status)) return false;
+  if (!words.length) return true;
+  const text = [runTitle(run), run.label, run.setup?.project_name, run.id, shapeFacts(run), conditionFacts(run),
+    resultFacts(run)[0]].join(' ').toLowerCase();
+  return words.every((word) => text.includes(word));
+}
+
+const DAY = new Intl.DateTimeFormat('ko-KR', {month: 'long', day: 'numeric', weekday: 'short'});
+function runDay(run) {
+  const date = new Date(run.created_at);
+  return Number.isNaN(date.valueOf()) ? '날짜 없음' : DAY.format(date);
+}
+
+// One bulk action per view: failed and stopped runs to the deleted view, or the shown deleted runs for good.
+function updateHistoryBulk(shown) {
+  const button = byId('history-bulk');
+  const archived = byId('archived-runs').checked;
+  const targets = shown.filter((run) => archived ? !ACTIVE_STATES.includes(run.status) : PROBLEM_STATES.includes(run.status));
+  button.hidden = !targets.length;
+  button.className = archived ? 'secondary-button danger' : 'secondary-button';
+  button.textContent = archived ? '표시된 ' + formatCount(targets.length) + '건 영구 삭제'
+    : '실패·중지 ' + formatCount(targets.length) + '건 삭제';
+  button.title = archived ? '메쉬·결과·로그 파일을 지웁니다. 되돌릴 수 없습니다.'
+    : '삭제된 기록으로 옮깁니다. "삭제된 기록 보기"에서 복원할 수 있습니다.';
+  button.onclick = async () => {
+    if (archived && !confirm('삭제된 기록 ' + formatCount(targets.length)
+      + '건의 메쉬·결과·로그 파일을 지웁니다. 되돌릴 수 없습니다. 계속할까요?')) return;
+    button.disabled = true;
+    notice('request-error', '');
+    let failed = 0;
+    for (const run of targets) {
+      try {
+        await request(runPath + '/' + run.id + '/' + (archived ? 'purge' : 'archive'), {});
+        if (run.id === chosen) chooseRun(null, 'replaceState');
+      } catch { failed += 1; }
+    }
+    button.disabled = false;
+    if (failed) notice('request-error', formatCount(failed) + '건을 처리하지 못했습니다. 진행 중인 실행이 아닌지 확인하고 다시 시도하세요.');
+    historyKey = '';
+    await refresh();
+    refreshStorage();
+  };
+}
+
 function showHistory(runs) {
   if (renamingRun) return;
-  const key = JSON.stringify([byId('archived-runs').checked, chosen, compareIds,
+  historyRuns = runs;
+  const filters = historyFilters();
+  const key = JSON.stringify([byId('archived-runs').checked, chosen, compareIds, filters,
     runs.map((run) => [run.id, run.status, run.stage, run.label, run.stop_requested, Boolean(run.brief)])]);
   if (key === historyKey) return;
   historyKey = key;
-  byId('history-empty').hidden = runs.length > 0;
+  const shown = runs.filter((run) => historyMatches(run, filters));
+  const filtered = filters.words.length || filters.kind || filters.state;
+  const empty = byId('history-empty');
+  empty.hidden = shown.length > 0;
+  empty.textContent = runs.length ? '조건에 맞는 실행이 없습니다. 검색어나 필터를 바꿔 보세요.'
+    : byId('archived-runs').checked ? '삭제된 기록이 없습니다.' : '저장된 실행이 없습니다.';
+  byId('history-count').textContent = filtered ? formatCount(runs.length) + '건 중 ' + formatCount(shown.length) + '건'
+    : formatCount(runs.length) + '건';
+  updateHistoryBulk(shown);
   const list = byId('history-list');
   const focused = list.contains(document.activeElement) && document.activeElement.dataset.run;
   const scroll = list.scrollTop;
-  list.replaceChildren(...runs.map((run) => {
-    const item = document.createElement('li');
-    item.className = 'run-card';
-    item.dataset.status = run.status;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'run-open';
-    button.dataset.run = run.id;
-    button.setAttribute('aria-current', String(run.id === chosen));
-    const head = document.createElement('div');
-    head.className = 'run-head';
-    const title = document.createElement('span');
-    title.className = 'run-title';
-    title.textContent = runTitle(run);
-    const status = document.createElement('span');
-    status.className = 'badge';
-    badge(status, ...(states[run.status] ?? states.queued));
-    const when = document.createElement('time');
-    when.textContent = runWhen(run);
-    when.dateTime = run.created_at ?? '';
-    when.title = run.id;
-    head.append(title, status, when);
-    const facts = document.createElement('dl');
-    facts.className = 'run-facts';
-    const [result, tone] = resultFacts(run);
-    facts.append(historyFact('형상', shapeFacts(run)), historyFact('조건', conditionFacts(run)),
-      historyFact('결과', result, tone));
-    button.append(head, facts);
-    if (!run.archived) {
-      button.onclick = () => {
-        chooseRun(run.id, 'pushState');
-        navigateStep(run.status === 'complete' ? (run.mesh_only ? 'mesh' : 'results') : 'run');
-        refresh();
-      };
-      button.setAttribute('aria-label', runTitle(run) + ' 열기');
-    } else button.disabled = true;
-    const actions = document.createElement('div');
-    actions.className = 'history-actions';
-    if (!run.archived) {
-      const rename = document.createElement('button');
-      rename.type = 'button';
-      rename.className = 'quiet';
-      rename.textContent = '✎ 이름';
-      rename.title = '실행 이름 바꾸기';
-      rename.onclick = () => startRename(run, title);
-      actions.append(rename);
-      if (comparableRun(run)) {
-        const pick = document.createElement('label');
-        pick.className = 'compare-pick';
-        const box = document.createElement('input');
-        box.type = 'checkbox';
-        box.checked = compareIds.includes(run.id);
-        box.onchange = () => setCompared(run.id, box.checked);
-        pick.append(box, ' 비교');
-        pick.title = 'Design Comparison (설계 비교) 표에 추가';
-        actions.append(pick);
-      }
+  let day = null;
+  list.replaceChildren(...shown.flatMap((run) => {
+    const items = [];
+    if (runDay(run) !== day) {
+      day = runDay(run);
+      const heading = document.createElement('li');
+      heading.className = 'history-day';
+      heading.textContent = day;
+      items.push(heading);
     }
-    const archive = document.createElement('button');
-    archive.type = 'button';
-    archive.textContent = run.archived ? '복원' : '삭제';
-    archive.className = 'quiet';
-    archive.title = run.archived ? '실행 기록으로 되돌립니다.' : '삭제된 기록으로 옮깁니다. 파일은 영구 삭제 전까지 남습니다.';
-    archive.disabled = ['queued', 'running'].includes(run.status);
-    archive.onclick = () => changeHistoryRun(run.id, run.archived ? 'restore' : 'archive', {});
-    actions.append(archive);
-    if (run.archived) {
-      const purge = document.createElement('button');
-      purge.type = 'button';
-      purge.textContent = '영구 삭제';
-      purge.className = 'danger';
-      purge.disabled = archive.disabled;
-      purge.onclick = () => {
-        if (!confirm((run.label || run.setup?.project_name || run.id) + ' 실행의 격자·결과·로그 파일을 지웁니다. 되돌릴 수 없습니다. 계속할까요?')) return;
-        changeHistoryRun(run.id, 'purge', {});
-      };
-      actions.append(purge);
-    }
-    item.append(button, actions);
-    return item;
+    return [...items, runCard(run)];
   }));
   list.scrollTop = scroll;
   if (focused) [...list.querySelectorAll('button')].find((button) => button.dataset.run === focused)?.focus({preventScroll: true});
+}
+
+for (const id of ['history-search', 'history-kind', 'history-state']) {
+  byId(id).addEventListener(id === 'history-search' ? 'input' : 'change', () => showHistory(historyRuns));
+}
+
+function runCard(run) {
+  const item = document.createElement('li');
+  item.className = 'run-card';
+  item.dataset.status = run.status;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'run-open';
+  button.dataset.run = run.id;
+  button.setAttribute('aria-current', String(run.id === chosen));
+  const head = document.createElement('div');
+  head.className = 'run-head';
+  const title = document.createElement('span');
+  title.className = 'run-title';
+  title.textContent = runTitle(run);
+  const status = document.createElement('span');
+  status.className = 'badge';
+  badge(status, ...(states[run.status] ?? states.queued));
+  const when = document.createElement('time');
+  when.textContent = runWhen(run);
+  when.dateTime = run.created_at ?? '';
+  when.title = run.id;
+  head.append(title, status, when);
+  const facts = document.createElement('dl');
+  facts.className = 'run-facts';
+  const [result, tone] = resultFacts(run);
+  facts.append(historyFact('형상', shapeFacts(run)), historyFact('조건', conditionFacts(run)),
+    historyFact('결과', result, tone));
+  button.append(head, facts);
+  if (!run.archived) {
+    button.onclick = () => {
+      chooseRun(run.id, 'pushState');
+      navigateStep(run.status === 'complete' ? (run.mesh_only ? 'mesh' : 'results') : 'run');
+      refresh();
+    };
+    button.setAttribute('aria-label', runTitle(run) + ' 열기');
+  } else button.disabled = true;
+  const actions = document.createElement('div');
+  actions.className = 'history-actions';
+  if (!run.archived) {
+    const rename = document.createElement('button');
+    rename.type = 'button';
+    rename.className = 'quiet';
+    rename.textContent = '✎ 이름';
+    rename.title = '실행 이름 바꾸기';
+    rename.onclick = () => startRename(run, title);
+    actions.append(rename);
+    if (comparableRun(run)) {
+      const pick = document.createElement('label');
+      pick.className = 'compare-pick';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = compareIds.includes(run.id);
+      box.onchange = () => setCompared(run.id, box.checked);
+      pick.append(box, ' 비교');
+      pick.title = 'Design Comparison (설계 비교) 표에 추가';
+      actions.append(pick);
+    }
+  }
+  const archive = document.createElement('button');
+  archive.type = 'button';
+  archive.textContent = run.archived ? '복원' : '삭제';
+  archive.className = 'quiet';
+  archive.title = run.archived ? '실행 기록으로 되돌립니다.' : '삭제된 기록으로 옮깁니다. 파일은 영구 삭제 전까지 남습니다.';
+  archive.disabled = ['queued', 'running'].includes(run.status);
+  archive.onclick = () => changeHistoryRun(run.id, run.archived ? 'restore' : 'archive', {});
+  actions.append(archive);
+  if (run.archived) {
+    const purge = document.createElement('button');
+    purge.type = 'button';
+    purge.textContent = '영구 삭제';
+    purge.className = 'danger';
+    purge.disabled = archive.disabled;
+    purge.onclick = () => {
+      if (!confirm((run.label || run.setup?.project_name || run.id) + ' 실행의 메쉬·결과·로그 파일을 지웁니다. 되돌릴 수 없습니다. 계속할까요?')) return;
+      changeHistoryRun(run.id, 'purge', {});
+    };
+    actions.append(purge);
+  }
+  item.append(button, actions);
+  return item;
 }
 
 // Design comparison: chosen finished runs side by side (app.design_comparison).
@@ -1203,7 +1334,7 @@ function compareNotes(rows) {
     + '건 있습니다. 이 실행의 압력차로 결론을 내지 마세요.');
   if (distinct('flow_model')) notes.push('층류와 k-ω SST 결과가 섞여 있어 압력차 차이에 유동 모델 차이가 함께 들어 있습니다.');
   if (distinct('mesh_method') || distinct('mesh_mm')) {
-    notes.push('격자 방식이나 목표 격자 길이가 다른 실행이 섞여 있어 압력차 차이에 격자 영향이 함께 들어 있습니다.');
+    notes.push('메쉬 방식이나 목표 메쉬 길이가 다른 실행이 섞여 있어 압력차 차이에 메쉬 영향이 함께 들어 있습니다.');
   }
   if (distinct('fluid') || distinct('rho') || distinct('mu')) notes.push('유체 물성이 다른 실행이 섞여 있습니다.');
   if (distinct('gdl_thickness_mm') || distinct('gdl_permeability_in_plane_m2') || distinct('gdl_permeability_through_m2')) {
@@ -1213,7 +1344,7 @@ function compareNotes(rows) {
   const unsettled = rows.filter(row => row.mode === 'steady' && row.converged === false
     && !(row.pressure_drop_band_percent <= SETTLED_BAND_PERCENT));
   if (unsettled.length) notes.push('압력차가 고정되지 않은 정상 해석이 ' + unsettled.length + '건 있습니다. 수렴 칸의 흔들림 폭보다 작은 차이로 결론을 내지 마세요.');
-  if (rows.some(row => row.current_solver === false)) notes.push('이전 솔버 설정(2026-11-28 이전 PIMPLE·SIMPLE, 또는 비직교 보정이 부족했던 사면체 격자)으로 계산한 실행이 있습니다. 같은 조건으로 다시 계산하면 압력차가 조금 다를 수 있습니다.');
+  if (rows.some(row => row.current_solver === false)) notes.push('이전 솔버 설정(2026-11-28 이전 PIMPLE·SIMPLE, 또는 비직교 보정이 부족했던 사면체 메쉬)로 계산한 실행이 있습니다. 같은 조건으로 다시 계산하면 압력차가 조금 다를 수 있습니다.');
   return notes;
 }
 
@@ -1245,7 +1376,7 @@ async function showDesignComparison() {
   const table = document.createElement('table');
   const header = table.createTHead().insertRow();
   for (const title of ['실행', '형상', '해석', '모델', 'GDL', '유체', '입구 유량 (mL/min)', '평균 속도 (m/s)', 'Re',
-    '격자', '목표 길이 (mm)', '셀 수', '압력차 (Pa)', '기준 대비', '최대 속력 (m/s)', '수렴', '']) {
+    '메쉬', '목표 길이 (mm)', '셀 수', '압력차 (Pa)', '기준 대비', '최대 속력 (m/s)', '수렴', '']) {
     const th = document.createElement('th');
     th.textContent = title;
     header.append(th);
@@ -1294,7 +1425,7 @@ async function showDesignComparison() {
   }
   const meshes = [...new Set(valid.map(row => (meshNames[row.mesh_method] ?? row.mesh_method) + ' ' + format(row.mesh_mm, 'mm')))];
   const basis = byId('design-compare-basis');
-  basis.textContent = '격자 조건: ' + (meshes.join(', ') || '—') + '. 격자 독립성은 아직 확인되지 않았습니다. '
+  basis.textContent = '메쉬 조건: ' + (meshes.join(', ') || '—') + '. 메쉬 독립성은 아직 확인되지 않았습니다. '
     + '입구 유량은 결과 시점에 입구를 지난 유량이고, Re는 그 유량과 입구 수력직경 기준입니다.';
   basis.hidden = !valid.length;
   out.replaceChildren(table);
@@ -1338,6 +1469,20 @@ function saveComparisonCsv() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// Wall parts of a Hex Dominant mesh (mesh.json layer_regions, cfd_case.snappy_layer_regions):
+// "walls" is every flat wall together, "walls_curve_N" one curved wall each.
+function layerRegionName(region) {
+  const curve = /^walls_curve_(\d+)$/.exec(region.name);
+  return curve ? '곡면 벽 ' + curve[1] + (region.center_mm ? ' (중심 ' + region.center_mm.map(v => format(v)).join(', ') + ' mm)' : '')
+    : region.name === 'walls' ? '평면 벽' : region.name;
+}
+function layerRegionRows(mesh) {
+  const regions = (mesh.layer_regions ?? []).filter(region => region.faces);
+  if (regions.length < 2) return [];
+  return regions.map(region => ['경계층 · ' + layerRegionName(region) + ' (평균 / 최소)',
+    format(region.average) + ' / ' + (region.minimum == null ? '—' : formatCount(region.minimum)) + '층 · 면 ' + formatCount(region.faces)]);
+}
+
 function showRunFailure(run) {
   const panel = byId('run-error');
   panel.hidden = run?.status !== 'failed';
@@ -1366,12 +1511,14 @@ function showRunFailure(run) {
   const setup = byId('run-error-setup');
   setup.hidden = !tab;
   setup.dataset.tab = tab ?? '';
-  setup.textContent = tab === 'boundary' ? 'GDL 설정으로' : '격자 설정으로';
+  setup.dataset.gdl = String(Boolean(run.stage?.startsWith('gdl')));
+  setup.textContent = setup.dataset.gdl === 'true' ? 'GDL 설정으로' : '메쉬 설정으로';
 }
 
 function failureSetupTab(stage) {
-  if (['mesh', 'convert', 'checkMesh', 'background', 'features', 'snappy'].includes(stage)) return 'mesh';
-  return stage?.startsWith('gdl') ? 'boundary' : null;
+  // GDL face, thickness and layers all sit in the Mesh tab now.
+  if (['mesh', 'convert', 'checkMesh', 'background', 'features', 'snappy', 'mergeWalls'].includes(stage)) return 'mesh';
+  return stage?.startsWith('gdl') ? 'mesh' : null;
 }
 
 const runTimeFormat = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'medium', timeStyle: 'short'});
@@ -1474,7 +1621,7 @@ function showRunTiming(run, update) {
 function showProgress(run) {
   const output = byId('open-run-output');
   output.hidden = run?.status !== 'complete';
-  output.textContent = run?.mesh_only ? '생성 격자 보기' : '해석 결과 보기';
+  output.textContent = run?.mesh_only ? '생성 메쉬 보기' : '해석 결과 보기';
   output.onclick = () => navigateStep(run.mesh_only ? 'mesh' : 'results');
   const sample = run?.result_source === 'sample';
   const status = run?.status === 'complete' && run.finished_early ? ['조기 완료', 'success']
@@ -1483,7 +1630,7 @@ function showProgress(run) {
   byId('flow-stages').hidden = sample;
   byId('run-description').textContent = run
     ? runTitle(run) + ' · ' + runLabel(run)
-    : '입구와 출구를 지정한 뒤 격자를 생성하거나 유동해석을 실행하세요.';
+    : '입구와 출구를 지정한 뒤 메쉬를 생성하거나 유동해석을 실행하세요.';
   const manage=byId('run-management');
   manage.hidden = !run;
   byId('stop-run').hidden=!run || !['running','queued'].includes(run.status);
@@ -1503,7 +1650,7 @@ function showProgress(run) {
     let label = '대기';
     let state = '';
     if (run?.source_mesh_id && step.dataset.stage === 'mesh') {
-      label = '저장 격자 사용';
+      label = '저장 메쉬 사용';
       if (index < current || run.status === 'complete') state = 'done';
     } else if (gridOnly && index > 1) label = '생략';
     else if (run && (run.status === 'complete' || index < current)) [label, state] = ['완료', 'done'];
@@ -1703,7 +1850,7 @@ async function loadMeshPreview(resetView) {
   const fraction = sliceFraction();
   const clip = axis && axis !== 'quality' && byId('mesh-clip').checked;
   const parameters = axis ? '?' + new URLSearchParams({axis, fraction, ...(clip ? {clip: 1} : {})}) : '';
-  notice('mesh-preview-status', axis ? '단면 계산 중' : '격자 불러오는 중');
+  notice('mesh-preview-status', axis ? '단면 계산 중' : '메쉬 불러오는 중');
   try {
     if (axis==='quality') {
       const [q,surface]=await Promise.all([request(runPath+'/'+meshRunId+'/quality-map',undefined,controller.signal),meshSurface(meshRunId)]);
@@ -1745,14 +1892,14 @@ async function loadMeshPreview(resetView) {
     }
     const canvas = byId('mesh-canvas');
     const counts = data.cell_counts;
-    const label = counts?.hexahedra ? ((counts.tetrahedra || counts.prisms) ? '혼합 격자' : '육면체 격자') : '사면체 격자';
+    const label = counts?.hexahedra ? ((counts.tetrahedra || counts.prisms) ? '혼합 메쉬' : '육면체 메쉬') : '사면체 메쉬';
     canvas.setAttribute('aria-label', axis
       ? label + ' 단면, ' + byId('mesh-position-value').textContent : '입구·출구·벽 ' + label + ' 표면');
     let message = '';
-    if (!model.domain) message = '현재 위치를 지나는 격자 셀이 없습니다.';
-    else if (axis) message = '단면의 격자 셀 ' + formatCount(data.section_cells) + '개';
+    if (!model.domain) message = '현재 위치를 지나는 메쉬 셀이 없습니다.';
+    else if (axis) message = '단면의 메쉬 셀 ' + formatCount(data.section_cells) + '개';
     if (axis && wireframe) message += ' · 전체 외곽 와이어프레임';
-    if (data.truncated || wireframe?.truncated) message += (message ? ' · ' : '') + '화면에 격자의 일부를 표시합니다.';
+    if (data.truncated || wireframe?.truncated) message += (message ? ' · ' : '') + '화면에 메쉬의 일부를 표시합니다.';
     notice('mesh-preview-status', message);
   } catch (error) {
     if (controller.signal.aborted) return;
@@ -1780,7 +1927,7 @@ function showMeshPreview(run) {
       meshViewport = createViewport(byId('mesh-canvas'), {inspectMesh: true, onPick: selectMeshFace});
     } catch {
       byId('mesh-preview').hidden = true;
-      notice('mesh-preview-status', '이 브라우저에서 3D 격자 보기를 열 수 없습니다.');
+      notice('mesh-preview-status', '이 브라우저에서 3D 메쉬 보기를 열 수 없습니다.');
       return;
     }
   }
@@ -1802,7 +1949,7 @@ function showMesh(run) {
   loadQuality(run?.files?.msh ? run.id : '');
   if (run?.mesh?.method === 'snappy-hex' && run.files?.mesh) {
     // No Gmsh file to map cell by cell; checkMesh's summary stands in.
-    notice('quality-status', 'Hex Dominant 격자의 품질은 OpenFOAM checkMesh 기준입니다. 최대 비직교각 '
+    notice('quality-status', 'Hex Dominant 메쉬의 품질은 OpenFOAM checkMesh 기준입니다. 최대 비직교각 '
       + format(run.mesh.max_non_orthogonality_deg, '°') + ' (20° 이하는 보정 0회, 그보다 크면 2회).');
   }
   if (card.hidden) return;
@@ -1819,15 +1966,16 @@ function showMesh(run) {
   if (mesh) {
     const measurements = [
       ['Total Cells (전체 셀)', formatCount(mesh.cells)],
-      mesh.layers ? ['Boundary Layers (경계층 평균)', format(mesh.layers.average) + ' / ' + formatCount(mesh.boundary_layers) + '층']
-        : ['Nodes (격자점)', formatCount(mesh.nodes)],
+      mesh.layers ? ['Boundary Layers (경계층 평균)', format(mesh.layers.average) + ' / ' + formatCount(mesh.boundary_layers) + '층'
+        + (mesh.layers.minimum != null ? ' · 최소 ' + formatCount(mesh.layers.minimum) : '')]
+        : ['Nodes (절점)', formatCount(mesh.nodes)],
     quality ? ['Minimum Orthogonality (최소 직교성)', formatOrthogonality(quality.min)]
         : ['Inlet Area (입구 면적)', format(mesh.inlet_area_mm2, 'mm²')],
     ];
     readouts.replaceChildren(...measurements.map(([term, value]) => description(term, value)));
   }
   const rows = mesh ? [
-    ['Mesh Method (격자 방식)', meshNames[mesh.method] || mesh.method],
+    ['Mesh Method (메쉬 방식)', meshNames[mesh.method] || mesh.method],
     [isHex ? 'Hex Cells (육면체 셀)' : 'Total Cells (전체 셀)', formatCount(mesh.cells)],
     ...(mesh.cell_types ? [[mesh.cell_types.polyhedra != null ? '육면체 / 삼각기둥 / 다면체' : '육면체 / 삼각기둥',
       [mesh.cell_types.hexahedra, mesh.cell_types.prisms, ...(mesh.cell_types.polyhedra != null ? [mesh.cell_types.polyhedra] : [])].map(formatCount).join(' / ')]] : []),
@@ -1835,22 +1983,32 @@ function showMesh(run) {
       + format(mesh.layers.thickness_m * 1000, 'mm') + ' (목표의 ' + format(mesh.layers.thickness_percent, '%') + ')'
       + (mesh.first_layer_mm ? ' · 첫 층 ' + format(mesh.first_layer_mm, 'mm') : '')
       + (mesh.layer_thickness_mm ? ' · 지정 전체 ' + format(mesh.layer_thickness_mm, 'mm') : ' · 자동')]] : []),
+    ...(mesh.curvature_refinement != null ? [['곡면 세분화', mesh.curvature_refinement ? formatCount(mesh.curvature_refinement) + '단계 (곡면 셀 1/' + 2 ** mesh.curvature_refinement + ')' : '끔']] : []),
+    ...layerRegionRows(mesh),
     ...(mesh.max_non_orthogonality_deg != null ? [['최대 비직교각', format(mesh.max_non_orthogonality_deg, '°')]] : []),
-    ['격자점', formatCount(mesh.nodes)],
+    ['절점', formatCount(mesh.nodes)],
     ['입구 면적', format(mesh.inlet_area_mm2, 'mm²')],
     ['출구 면적', format(mesh.outlet_area_mm2, 'mm²')],
-    ['입구 / 출구 / 벽 격자면', [faces?.inlet, faces?.outlet, faces?.walls].map(formatCount).join(' / ')],
+    ['입구 / 출구 / 벽 메쉬면', [faces?.inlet, faces?.outlet, faces?.walls].map(formatCount).join(' / ')],
     ...(quality ? [
       ['직교 품질 평균', formatOrthogonality(quality.average)],
       ['직교 품질 최댓값', formatOrthogonality(quality.max)],
       ['직교성 ' + format(quality.target_min) + ' 미달 셀', formatCount(quality.below_target)],
-    ] : [['최소 격자 품질 (SICN)', format(mesh.quality_min_sicn)]]),
+    ] : [['최소 메쉬 품질 (SICN)', format(mesh.quality_min_sicn)]]),
   ] : [];
   // Rows a mesh kind does not record (e.g. Gmsh-only figures for Hex Dominant) are left out.
   byId('mesh-data').replaceChildren(...rows.filter(([, value]) => !/^[—\s/]+$/.test(value))
     .map(([term, value]) => description(term, value)));
+  // The overall average hides a wall part with no layers (e.g. a small cylinder): say where.
+  const bare = (mesh?.layer_regions ?? []).filter(region => region.faces && region.minimum === 0);
+  const layerNote = byId('mesh-layer-note');
+  layerNote.dataset.tone = bare.length ? 'warning' : '';
+  layerNote.hidden = !mesh?.layers;
+  layerNote.textContent = !mesh?.layers ? ''
+    : (bare.length ? '경계층이 빠진 면이 있는 벽: ' + bare.map(layerRegionName).join(', ') + '. 목표 길이를 줄이거나 곡면 세분화를 올려 보세요. ' : '')
+      + '경계층은 첫 층이 ' + format(mesh.first_layer_mm, 'mm') + '로 얇아 전체 표면 보기에서는 벽 선에 묻힙니다. 메쉬 표시를 X/Y/Z 단면으로 바꾸고 단면 정면에서 확대해 보세요.';
   byId('mesh-note').textContent = run.setup?.mesh_only || run.mesh_only
-    ? 'OpenFOAM 격자 검사는 해석 실행 시 진행됩니다.' : '';
+    ? 'OpenFOAM 메쉬 검사는 해석 실행 시 진행됩니다.' : '';
 }
 
 function svgNode(name, attributes, value) {
@@ -1858,6 +2016,14 @@ function svgNode(name, attributes, value) {
   for (const [key, attribute] of Object.entries(attributes)) node.setAttribute(key, attribute);
   if (value !== undefined) node.textContent = value;
   return node;
+}
+
+// Round axis ticks (1-2-5 steps) covering [min, max]: about `count` intervals.
+function niceTicks(min, max, count = 5) {
+  const step = niceStep((max - min) / count);
+  const first = Math.floor(min / step + 1e-9), last = Math.ceil(max / step - 1e-9);
+  // toPrecision drops floating-point noise such as 0.30000000000000004.
+  return Array.from({length: last - first + 1}, (_, i) => Number(((first + i) * step).toPrecision(12)));
 }
 
 function drawChart(profile) {
@@ -1879,18 +2045,23 @@ function drawChart(profile) {
     min -= pad;
     max += pad;
   }
+  const xTicks = niceTicks(min, max, 8);
+  const yTicks = niceTicks(0, Math.max(...points.map((point) => point.speed_m_s)) || 1, 6);
+  [min, max] = [xTicks[0], xTicks.at(-1)];
+  const speedMax = yTicks.at(-1);
   const top = 20, bottom = 251, left = 101, right = 647;
-  const speedMax = Math.max(...points.map((point) => point.speed_m_s)) || 1;
   const projectX = (x) => left + (x - min) / (max - min) * (right - left);
   const projectY = (y) => bottom - y / speedMax * (bottom - top);
   const line = (x1, y1, x2, y2, className) => svgNode('line', {x1, y1, x2, y2, class: className});
   const nodes = [];
-  for (let index = 0; index <= 4; index++) {
-    const fraction = index / 4;
-    const xValue = min + fraction * (max - min), yValue = fraction * speedMax;
-    const x = projectX(xValue), y = projectY(yValue);
-    nodes.push(line(x, top, x, bottom, 'grid-line'), line(left, y, right, y, 'grid-line'));
+  for (const xValue of xTicks) {
+    const x = projectX(xValue);
+    nodes.push(line(x, top, x, bottom, 'grid-line'));
     nodes.push(svgNode('text', {x, y: 276, 'text-anchor': 'middle'}, formatDisplayNumber(xValue)));
+  }
+  for (const yValue of yTicks) {
+    const y = projectY(yValue);
+    nodes.push(line(left, y, right, y, 'grid-line'));
     nodes.push(svgNode('text', {x: 90, y: y + 5, 'text-anchor': 'end'}, formatDisplayNumber(yValue)));
   }
   nodes.push(line(left, bottom, right, bottom, 'axis-line'), line(left, top, left, bottom, 'axis-line'));
@@ -1911,7 +2082,7 @@ function showResults(run) {
   panel.hidden = !summary && !live;
   empty.hidden = Boolean(summary) || live;
   empty.textContent = run?.result_error || (run?.setup?.mesh_only || run?.mesh_only
-    ? '격자 생성 실행에는 계산한 압력과 속도 값이 없습니다.'
+    ? '메쉬 생성 실행에는 계산한 압력과 속도 값이 없습니다.'
     : '유동해석이 완료되면 입구와 출구의 평균 압력 및 셀별 속도를 표시합니다.');
   download('csv-link', run, 'csv', 'profile.csv');
   notice('sample-result-note', summary && run.result_source === 'sample'
@@ -1949,17 +2120,17 @@ function showResults(run) {
   ];
   const imbalance = summary.flux_imbalance_percent;
   const facts = [
-    ['전체 격자 수', formatCount(summary.cells)],
+    ['Cells (셀 수)', formatCount(summary.cells)],
     ['Maximum Speed (최대 속력)', format(summary.max_speed_m_s, 'm/s')],
-    ['셀 평균 속력', format(summary.mean_speed_m_s, 'm/s')],
-    ['경계 유량 불일치율', format(imbalance, '%')],
+    ['Mean Speed (셀 평균 속력)', format(summary.mean_speed_m_s, 'm/s')],
+    ['Flux Imbalance (경계 유량 불일치율)', format(imbalance, '%')],
     ...(run.setup?.gdl ? [
       ['GDL Inflow (GDL 유입 유량)', summary.gdl_inflow_m3_s == null ? '미기록'
         : format(summary.gdl_inflow_percent, '%') + ' · ' + format(summary.gdl_inflow_m3_s * 6e7, 'mL/min')],
       ['GDL (두께 · K 면/두께)', format(run.setup.gdl.thickness_mm, 'mm') + ' · ' + format(run.setup.gdl.permeability_in_plane_m2)
         + ' / ' + format(run.setup.gdl.permeability_through_m2, 'm²')],
     ] : []),
-    [summary.mode === 'transient' ? '최종 해석 시간' : '최종 반복', summary.mode === 'transient' ? format(Number(summary.time_directory), 's') : formatCount(Number(summary.time_directory))],
+    [summary.mode === 'transient' ? 'Final Time (최종 해석 시간)' : 'Final Iteration (최종 반복)', summary.mode === 'transient' ? format(Number(summary.time_directory), 's') : formatCount(Number(summary.time_directory))],
   ];
   byId('pressure-data').replaceChildren(...pressure.map(([term, value]) => description(term, value)));
   byId('field-data').replaceChildren(...facts.map(([term, value]) => description(term, value)));
@@ -1993,24 +2164,24 @@ const comparison = byId('mesh-compare');
 function convergenceLines(c, rows) {
   if (!c) return [];
   const fineSize = rows?.find((row) => row.id === c.ids?.[0])?.size;
-  const fineText = fineSize > 0 ? '미세 격자 길이(' + format(fineSize) + ' mm)' : '미세 격자 길이';
+  const fineText = fineSize > 0 ? '미세 메쉬 길이(' + format(fineSize) + ' mm)' : '미세 메쉬 길이';
   const pct = (value) => '±' + format(value) + ' %';
   const lines = [];
   if (c.status === 'converged') {
-    lines.push('세 격자의 압력차가 같습니다. 격자 오차는 무시할 수 있습니다.');
+    lines.push('세 메쉬의 압력차가 같습니다. 메쉬 오차는 무시할 수 있습니다.');
   } else if (c.status === 'monotonic') {
-    lines.push('격자 수렴 지수 GCI (압력차): 중간 격자 ' + pct(c.gci_medium) + ' · 미세 격자 ' + pct(c.gci_fine)
-      + ' · 관측 차수 p ' + format(c.order) + ' · 격자 무한 세분 외삽값 ' + format(c.extrapolated) + ' Pa');
-    lines.push(c.gci_medium <= 2 ? '중간 격자(3단계 계산의 기준 크기)로도 형상 비교에 충분합니다.'
-      : c.gci_medium <= 5 ? '형상끼리 압력차가 중간 격자 GCI의 2배(약 ' + format(2 * c.gci_medium) + ' %) 넘게 달라야 의미 있는 차이입니다.'
-        : c.gci_fine <= 5 ? '중간 격자의 격자 오차가 큽니다. 목표 격자 길이를 ' + fineText + ' 이하로 두고 형상을 비교하세요.'
-          : '미세 격자도 격자 오차가 큽니다. 목표 격자 길이를 ' + fineText + '보다 작게 하고 3단계 계산을 다시 하세요.');
+    lines.push('메쉬 수렴 지수 GCI (압력차): 중간 메쉬 ' + pct(c.gci_medium) + ' · 미세 메쉬 ' + pct(c.gci_fine)
+      + ' · 관측 차수 p ' + format(c.order) + ' · 메쉬 무한 세분 외삽값 ' + format(c.extrapolated) + ' Pa');
+    lines.push(c.gci_medium <= 2 ? '중간 메쉬(3단계 계산의 기준 크기)로도 형상 비교에 충분합니다.'
+      : c.gci_medium <= 5 ? '형상끼리 압력차가 중간 메쉬 GCI의 2배(약 ' + format(2 * c.gci_medium) + ' %) 넘게 달라야 의미 있는 차이입니다.'
+        : c.gci_fine <= 5 ? '중간 메쉬의 메쉬 오차가 큽니다. 목표 메쉬 길이를 ' + fineText + ' 이하로 두고 형상을 비교하세요.'
+          : '미세 메쉬도 메쉬 오차가 큽니다. 목표 메쉬 길이를 ' + fineText + '보다 작게 하고 3단계 계산을 다시 하세요.');
     if (c.order > c.order_used) lines.push('관측 차수가 2보다 커서 오차 범위는 차수 2로 보수적으로 계산했습니다.');
-    if (c.order < 0.5) lines.push('관측 차수가 낮아 아직 점근 범위 밖일 수 있습니다. 더 촘촘한 격자로 다시 확인하세요.');
+    if (c.order < 0.5) lines.push('관측 차수가 낮아 아직 점근 범위 밖일 수 있습니다. 더 촘촘한 메쉬로 다시 확인하세요.');
   } else if (c.status === 'oscillatory') {
-    lines.push('격자를 바꿀 때 압력차가 오르내립니다(진동 수렴). 세 값 범위의 절반, 중간 격자 기준 ' + pct(c.gci_medium) + '를 불확도로 봅니다.');
+    lines.push('메쉬를 바꿀 때 압력차가 오르내립니다(진동 수렴). 세 값 범위의 절반, 중간 메쉬 기준 ' + pct(c.gci_medium) + '를 불확도로 봅니다.');
   } else {
-    lines.push('격자를 촘촘히 해도 압력차 변화가 줄지 않아 격자 오차를 추정할 수 없습니다. 목표 격자 길이를 줄여 다시 3단계 계산하세요.');
+    lines.push('메쉬를 촘촘히 해도 압력차 변화가 줄지 않아 메쉬 오차를 추정할 수 없습니다. 목표 메쉬 길이를 줄여 다시 3단계 계산하세요.');
   }
   if (!c.all_converged) lines.push('일부 실행이 잔차 수렴 기준에 도달하지 못해 이 판정은 신뢰하기 어렵습니다.');
   if (!c.own_group) lines.push('이 실행이 속하지 않은 가장 최근 3단계 계산 결과로 판정했습니다.');
@@ -2024,44 +2195,65 @@ function showConvergence(c, rows) {
     : c.status === 'monotonic' && c.gci_medium <= 5 ? 'fair' : 'poor';
   box.replaceChildren(...lines.map((line) => Object.assign(document.createElement('p'), {textContent: line})));
 }
+// Same-condition steady runs (app.mesh_comparison), coarse to fine. The same mesh solved
+// again (CPU cores, GPU) has its own row, told apart by start time and compute device.
+function comparisonTable(rows, currentId) {
+  const prior = new Map();
+  const previous = rows.map((row) => {
+    const value = row.group ? prior.get(row.group) : undefined;
+    if (row.group) prior.set(row.group, row.pressure);
+    return value;
+  });
+  const device = (row) => row.backend === 'gpu-pressure' ? 'GPU 압력'
+    : row.processes > 1 ? 'CPU ' + row.processes + '코어' : 'CPU 1코어';
+  const columns = [
+    ['Mesh (메쉬)', (row) => {
+      const link = document.createElement('a');
+      link.href = '/flow?run=' + row.id + '#results-title';
+      link.textContent = meshNames[row.method] || row.method;
+      return link;
+    }],
+    ['Run (실행)', (row) => runWhen(row) + ' · ' + device(row)],
+    ['목표 길이 (mm)', (row) => format(row.size)],
+    ['셀 수', (row) => formatCount(row.cells)],
+    ['최소 직교 품질', (row) => row.quality == null ? '미기록' : formatOrthogonality(row.quality)],
+    ['최대 비직교각 (°)', (row) => row.max_angle == null ? '미기록' : format(row.max_angle)],
+    ['Pressure Drop (압력차, Pa)', (row) => format(row.pressure)],
+    ...(previous.some(Boolean) ? [['이전 단계 대비', (row, i) => previous[i]
+      ? format(100 * (row.pressure - previous[i]) / Math.abs(previous[i])) + ' %' : '—']] : []),
+    ...(rows.some((row) => row.divisions) ? [['폭 × 두께 × 길이', (row) => row.divisions
+      ? [row.divisions.width, row.divisions.thickness, row.divisions.length].join(' × ') : '—']] : []),
+    ['유량 불일치 (%)', (row) => format(row.imbalance)],
+    ['수렴', (row) => convergenceCell({...row, mode: 'steady'})],
+  ];
+  const table = document.createElement('table');
+  const header = table.createTHead().insertRow();
+  for (const [title] of columns) header.append(Object.assign(document.createElement('th'), {textContent: title}));
+  const body = table.createTBody();
+  rows.forEach((row, i) => {
+    const tr = body.insertRow();
+    if (row.id === currentId) {
+      tr.className = 'current-run';
+      tr.setAttribute('aria-current', 'true');
+    }
+    for (const [, cell] of columns) tr.insertCell().append(cell(row, i));
+  });
+  return table;
+}
+
 async function compareMeshes() {
   const id = comparison.dataset.run;
   if (!comparison.open || !id) return;
   const out = byId('compare-data');
-  out.textContent = '격자 결과 불러오는 중';
+  out.textContent = '메쉬 결과 불러오는 중';
   try {
     const {rows, convergence} = await request(runPath + '/' + id + '/comparison');
     if (comparison.dataset.run !== id) return;
     showConvergence(convergence, rows);
-    const table = document.createElement('table');
-    const header = table.createTHead().insertRow();
-    for (const title of ['격자', '목표 길이 (mm)', '셀 수', '최소 직교 품질', '최대 비직교각 (°)', '압력차 (Pa)', '이전 단계 대비', '폭 × 두께 × 길이', '유량 불일치 (%)', '수렴']) {
-      const th = document.createElement('th');
-      th.textContent = title;
-      header.append(th);
-    }
-    const body = table.createTBody();
-    const prior = new Map();
-    for (const row of rows) {
-      const previous = row.group && prior.get(row.group);
-      if (row.group) prior.set(row.group,row.pressure);
-      const tr = body.insertRow();
-      if (row.id === id) tr.className = 'current-run';
-      const link = document.createElement('a');
-      link.href = '/flow?run=' + row.id + '#results-title';
-      link.textContent = meshNames[row.method] || row.method;
-      tr.insertCell().append(link);
-      for (const value of [format(row.size), formatCount(row.cells), row.quality == null ? '미기록' : formatOrthogonality(row.quality),
-        row.max_angle == null ? '미기록' : format(row.max_angle), format(row.pressure),
-        previous ? format(100*(row.pressure-previous)/Math.abs(previous))+' %' : '—',
-        row.divisions ? [row.divisions.width,row.divisions.thickness,row.divisions.length].join(' × ') : '—',
-        format(row.imbalance),
-        row.converged == null ? '미기록' : row.converged ? '수렴' : '미수렴']) tr.insertCell().textContent = value;
-    }
-    out.replaceChildren(table);
+    out.replaceChildren(comparisonTable(rows, id));
     if (byId('profiles-compare').checked) {
       const profiles=document.createElement('table'), headings=profiles.createTHead().insertRow();
-      for(const title of ['격자 · 셀 수',...Array.from({length:8},(_,i)=>(i*12.5)+'–'+((i+1)*12.5)+'%')]){
+      for(const title of ['메쉬 · 셀 수',...Array.from({length:8},(_,i)=>(i*12.5)+'–'+((i+1)*12.5)+'%')]){
         const cell=document.createElement('th');cell.textContent=title;headings.append(cell);
       }
       const caption=profiles.createCaption(); caption.textContent='전체 Z 높이 구간별 단면적 가중 평균 속력 (m/s)';
@@ -2074,7 +2266,7 @@ async function compareMeshes() {
       }
       if(comparison.dataset.run===id && byId('profiles-compare').checked) out.append(profiles);
     }
-    if (rows.length === 1) out.append('같은 유로와 경계조건으로 다른 격자를 계산하면 여기에 추가됩니다.');
+    if (rows.length === 1) out.append('같은 유로와 경계조건으로 다른 메쉬를 계산하면 여기에 추가됩니다.');
   } catch (error) {
     if (comparison.dataset.run === id) {
       showConvergence(null);
@@ -2090,7 +2282,7 @@ byId('refine-three').onclick = async event => {
   button.disabled = true;
   try {
     const result = await request(runPath + '/' + comparison.dataset.run + '/solve', {refine:true});
-    byId('refine-status').textContent = '거친·중간·미세 격자 순으로 계산합니다. 실행 기록 ' + result.ids.join(' · ');
+    byId('refine-status').textContent = '거친·중간·미세 메쉬 순으로 계산합니다. 실행 기록 ' + result.ids.join(' · ');
     refresh();
   } catch (error) { byId('refine-status').textContent = error.message; }
   finally { refreshButtons(); }
@@ -2105,7 +2297,7 @@ function showRun(run) {
     compareMeshes();
   }
   shownRun = run;
-  const solverStarted = ['foamRun', 'postprocess'].includes(run?.stage) || run?.logs?.includes('log.foamRun');
+  const solverStarted = ['foamRun', 'postprocess'].includes(stageShownAs(run?.stage)) || run?.logs?.includes('log.foamRun');
   loadResiduals(solverStarted && run.result_source !== 'sample' && !run.mesh_only ? run : null);
   showProgress(run);
   updateLogs(run);
@@ -2168,7 +2360,8 @@ async function submitRun(event) {
     ...boundaryInputs('', inletArea()), mesh_mm: byId('mesh-size').valueAsNumber, mesh_method: byId('mesh-method').value,
     width_cells:byId('width-cells').valueAsNumber || null,height_cells:byId('height-cells').valueAsNumber || null,
     ...(byId('mesh-method').value === 'snappy-hex' ? {boundary_layers: byId('boundary-layers').valueAsNumber,
-      layer_thickness_mm: byId('layer-thickness').valueAsNumber || null} : {}),
+      layer_thickness_mm: byId('layer-thickness').valueAsNumber || null,
+      curvature_refinement: Number(byId('curvature-refinement').value)} : {}),
     compute_backend: byId('compute-backend').value,
     mode: byId('mode').value,
     live: byId('mode').value === 'transient',
@@ -2412,7 +2605,7 @@ function openMeshSolveDialog() {
   showOutletFields('saved-');
   resetSchedule('saved-', setup.flow_schedule);
   byId('saved-inlet-condition').options[1].disabled = !(inletArea > 0);
-  byId('mesh-solve-source').textContent = solveSource.id + ' · 목표 격자 길이 '
+  byId('mesh-solve-source').textContent = solveSource.id + ' · 목표 메쉬 길이 '
     + format(setup.mesh_mm, 'mm') + ' · 입구 면적 ' + format(inletArea, 'mm²');
   showTransientFields('saved-');
   updateConditionNotes('saved-');
@@ -2612,7 +2805,7 @@ byId('run-error-setup').onclick = event => {
   if (!tab) return;
   navigateStep('setup');
   showSetupTab(tab, true);
-  byId(tab === 'boundary' ? 'gdl-fields' : 'setup-mesh').scrollIntoView({block: 'center'});
+  byId(event.currentTarget.dataset.gdl === 'true' ? 'gdl-fields' : 'setup-mesh').scrollIntoView({block: 'center'});
 };
 byId('run-error-log').onclick = event => {
   const log = event.currentTarget.dataset.log;
@@ -2765,7 +2958,7 @@ async function loadQuality(id) {
   if (qualityRun === id) return;
   qualityRun = id;
   byId('quality-spectrum').replaceChildren();
-  notice('quality-status', id ? '격자 전체 셀의 품질을 계산하는 중…' : '');
+  notice('quality-status', id ? '메쉬 전체 셀의 품질을 계산하는 중…' : '');
   if (!id) return;
   try {
     const q = await request(runPath + '/' + id + '/quality-map');
@@ -2863,9 +3056,20 @@ async function loadResiduals(run) {
       svg.append(svgNode('line',{x1:x0,y1:y(e),x2:x1,y2:y(e),stroke:'currentColor',opacity:0.3}),
         svgNode('text',{x:x0-8,y:y(e)+4,fill:'currentColor','text-anchor':'end'},format(10 ** e)));
     }
-    const formatAxis = run.setup.mode === 'steady' ? formatCount : formatDisplayNumber;
-    svg.append(svgNode('text',{x:(x0+x1)/2,y:252,fill:'currentColor','text-anchor':'middle'},
-      (run.setup.mode === 'steady' ? '반복 단계' : '해석 시간 (s)') + ' · ' + formatAxis(rows[0].time) + '–' + formatAxis(rows.at(-1).time)));
+    const steady = run.setup.mode === 'steady';
+    const formatAxis = steady ? formatCount : formatDisplayNumber;
+    const [first, last] = [rows[0].time, rows.at(-1).time];
+    const ticks = last > first ? niceTicks(first, last, 6).filter(t => t >= first - 1e-12 && t <= last + 1e-12
+      && (!steady || Number.isInteger(t))) : [first];
+    svg.append(svgNode('line',{x1:x0,y1:y1,x2:x1,y2:y1,stroke:'currentColor',opacity:0.6}));
+    for (const t of ticks) {
+      svg.append(svgNode('line',{x1:x(t),y1:y1,x2:x(t),y2:y1+5,stroke:'currentColor',opacity:0.6}),
+        svgNode('text',{x:x(t),y:y1+20,fill:'currentColor','text-anchor':'middle'},formatAxis(t)));
+    }
+    svg.append(svgNode('text',{x:x0,y:266,fill:'currentColor'},steady ? 'Iteration (반복 단계)' : 'Time (해석 시간, s)'));
+    const shown = fields.filter(([field]) => rows.some(row => row[field] != null));
+    shown.forEach(([field,color], i) => svg.append(svgNode('text',
+      {x:x1 - (shown.length-1-i)*55,y:266,fill:color,'text-anchor':'end'},field === 'omega' ? 'ω' : field)));
     for (const [field,color] of fields) {
       const points = rows.filter(row => row[field] != null);
       const windowSize = Math.max(1, Math.ceil(points.length / 1200));
@@ -2876,7 +3080,6 @@ async function loadResiduals(run) {
       svg.append(svgNode('polyline',{points:plotted.map(row=>x(row.time)+','+y(exponent(row[field]))).join(' '),
         fill:'none',stroke:color,'stroke-width':2}));
       if (plotted.length === 1) svg.append(svgNode('circle',{cx:x(plotted[0].time),cy:y(exponent(plotted[0][field])),r:3,fill:color}));
-      if (points.length) svg.append(svgNode('text',{x:340 + fields.findIndex(item=>item[0] === field)*55,y:271,fill:color},field === 'omega' ? 'ω' : field));
     }
     chart.replaceChildren(svg);
   } catch (error) {

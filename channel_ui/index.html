@@ -38,7 +38,7 @@
           <h2 id="run-title">케이스 설정</h2>
           <form id="run-form">
             <fieldset>
-              <legend>평판 간격 방향 격자 수 <var>n<sub>y</sub></var></legend>
+              <legend>평판 간격 방향 메쉬 수 <var>n<sub>y</sub></var></legend>
               <label class="mesh-option">
                 <input type="radio" name="ny" value="20" checked>
                 <span><strong>20</strong><small>200 × 20 × 1</small></span>
@@ -71,11 +71,11 @@
             <h2 id="progress-title">실행 상태</h2>
             <span id="run-status" class="badge" role="status">대기</span>
           </div>
-          <p id="run-description" class="subtle">격자를 선택하고 케이스를 실행하세요.</p>
+          <p id="run-description" class="subtle">메쉬를 선택하고 케이스를 실행하세요.</p>
           <ol id="stages" class="steps" aria-label="실행 단계">
             <li data-stage="prepare"><span>케이스 생성</span><small>대기</small></li>
-            <li data-stage="blockMesh"><span>격자 생성</span><small>대기</small></li>
-            <li data-stage="checkMesh"><span>격자 검사</span><small>대기</small></li>
+            <li data-stage="blockMesh"><span>메쉬 생성</span><small>대기</small></li>
+            <li data-stage="checkMesh"><span>메쉬 검사</span><small>대기</small></li>
             <li data-stage="foamRun"><span>솔버 실행</span><small>대기</small></li>
             <li data-stage="postprocess"><span>후처리</span><small>대기</small></li>
           </ol>
@@ -103,7 +103,7 @@
             </dl>
             <dl class="facts">
               <div><dt>압력 측정 위치</dt><dd id="pressure-taps"></dd></div>
-              <div><dt>전체 격자 수</dt><dd id="cell-count"></dd></div>
+              <div><dt>전체 메쉬 수</dt><dd id="cell-count"></dd></div>
               <div><dt>속도 분포 상대 L₂ 오차</dt><dd id="profile-error"></dd></div>
               <div><dt>경계 유량 불일치율</dt><dd id="flux-error"></dd></div>
             </dl>

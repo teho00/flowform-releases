@@ -95,6 +95,22 @@ class MeshTests(unittest.TestCase):
             xs = [float(line.split()[1]) for line in stl.splitlines() if line.strip().startswith("vertex")]
             self.assertAlmostEqual(max(xs), 0.003)
 
+    def test_snappy_surface_rejects_meshes_over_the_hex_dominant_limit(self):
+        import cfd_mesh
+
+        with tempfile.TemporaryDirectory() as directory:
+            case = Path(directory)
+            # 1.5 mm3 / 0.008**3 is about 2.9 million cells, over the 1.6 million estimate limit.
+            setup = {**self.make_input(case), "mesh_method": "snappy-hex", "mesh_mm": 0.008}
+            result = self.generate(case, setup)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Hex Dominant 상한", result.stdout + result.stderr)
+            self.assertFalse((case / "domain.stl").exists())
+        # The standard mesh allows far larger meshes than the one-core Gmsh methods.
+        self.assertGreater(cfd_mesh.SNAPPY_ESTIMATED_CELL_LIMIT, cfd_mesh.TETRA_MAX_CELLS)
+        self.assertLessEqual(cfd_mesh.SNAPPY_ESTIMATED_CELL_LIMIT, cfd_mesh.SNAPPY_MAX_CELLS)
+        self.assertEqual(cfd_mesh.MAX_CELLS, cfd_mesh.SNAPPY_MAX_CELLS)
+
     def test_explicit_tetrahedral_mesh_methods(self):
         with tempfile.TemporaryDirectory() as directory:
             case = Path(directory)

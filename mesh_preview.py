@@ -275,10 +275,10 @@ def preview_polymesh(mesh_dir, axis=None, fraction=0.5, clip=False):
         points = [tuple(1000 * value for value in point) for point in cfd_case.mesh_points(mesh_dir)]
         faces = list(cfd_case.mesh_faces(mesh_dir, len(owners), len(points)))
     except (ValueError, OSError) as error:
-        raise ValueError("저장된 OpenFOAM 격자를 읽을 수 없습니다.") from error
+        raise ValueError("저장된 OpenFOAM 메쉬를 읽을 수 없습니다.") from error
     count = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
     if not 0 < count <= MAX_CELLS:
-        raise ValueError("저장된 OpenFOAM 격자의 셀 수가 올바르지 않습니다.")
+        raise ValueError("저장된 OpenFOAM 메쉬의 셀 수가 올바르지 않습니다.")
     bounds = [min(axis_values) for axis_values in zip(*points)] + [max(axis_values) for axis_values in zip(*points)]
     by_cell = [[] for _ in range(count)]
     for index, cell in enumerate(owners):
@@ -346,5 +346,5 @@ def preview(path, axis=None, fraction=0.5, clip=False):
             points, bounds = read_points(source)
             patches, section, position, cells = read_elements(source, groups, points, bounds, axis_index, fraction, clip)
     except (ValueError, KeyError, IndexError, OverflowError) as error:
-        raise ValueError("저장된 Gmsh 격자 파일을 읽을 수 없습니다.") from error
+        raise ValueError("저장된 Gmsh 메쉬 파일을 읽을 수 없습니다.") from error
     return compact(points, bounds, patches, section, position, cells)

@@ -43,6 +43,36 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(probe.call_args_list[1].args[0][-len(flow_setup.COMMANDS):], list(flow_setup.COMMANDS))
         self.assertEqual(argv[:6], [wsl, "--cd", "/", "--exec", "bash", "-c"])
         self.assertEqual(argv[-3:], [str(case), commands["gmshToFoam"], "domain.msh"])
+        with patch.object(flow_setup.shutil, "which", return_value=wsl):
+            parallel = flow_setup.parallel_command(env, case, "0123456789ab", "run", "foamRun", processes=6)
+            prepare = flow_setup.parallel_command(env, case, "0123456789ab", "prepare", "decomposePar", "-force")
+            clean = flow_setup.parallel_command(env, case, "0123456789ab", "clean")
+        self.assertEqual(clean[-3:], [str(case), "0123456789ab", "clean"])
+        self.assertIsNone(flow_setup.parallel_command({**env, "solver_backend": "native"}, case, "0123456789ab", "clean"))
+        # WSL_PARALLEL appends -case <parts folder> after the arguments, so foamRun gets both.
+        self.assertEqual(parallel[5:7], ["-c", flow_setup.WSL_PARALLEL])
+        self.assertEqual(parallel[-9:], [str(case), "0123456789ab", "run", "mpirun", "--allow-run-as-root",
+                                         "-np", "6", commands["foamRun"], "-parallel"])
+        self.assertEqual(prepare[-5:], [str(case), "0123456789ab", "prepare", commands["decomposePar"], "-force"])
+
+    def test_solver_processes_split_large_cpu_runs_only(self):
+        processes = flow_setup.solver_processes
+        minimum = flow_setup.PARALLEL_MIN_CELLS
+        self.assertEqual(processes({}, minimum - 1, cores=6), 1)
+        self.assertEqual(processes({}, minimum, cores=6), 6)
+        self.assertEqual(processes({"compute_backend": "cpu"}, 10 * minimum, cores=1), 1)
+        self.assertEqual(processes({"compute_backend": "gpu-pressure"}, 10 * minimum, cores=6), 1)
+        self.assertEqual(processes({"gdl": {"thickness_mm": 0.2}}, 10 * minimum, cores=6), 1)
+        # A fixed count (validation runs) applies to small meshes too, capped at the cores.
+        self.assertEqual(processes({"solver_processes": 2}, 10, cores=6), 2)
+        self.assertEqual(processes({"solver_processes": 12}, 10, cores=6), 6)
+        self.assertEqual(processes({"solver_processes": 1}, 10 * minimum, cores=6), 1)
+        body = {"mode": "steady", "fluid": "air", "rho": 1.2, "mu": 1.8e-5, "inlet_speed_m_s": 1,
+                "outlet_pressure_pa": 0}
+        self.assertEqual(flow_setup.parse_conditions({**body, "solver_processes": 4})["solver_processes"], 4)
+        for bad in (0, 65, 2.5, "4", True):
+            with self.assertRaisesRegex(ValueError, "프로세스 수"):
+                flow_setup.parse_conditions({**body, "solver_processes": bad})
 
     def test_no_registered_distribution_skips_the_linux_command(self):
         with (
@@ -171,6 +201,13 @@ class RuntimeSetupTest(unittest.TestCase):
         # Hex Dominant (snappyHexMesh) carries its boundary layer count.
         snappy, _ = flow_setup.parse({**body, "mesh_method": "snappy-hex"})
         self.assertEqual(snappy["boundary_layers"], 3)
+        self.assertEqual(snappy["curvature_refinement"], flow_setup.CURVATURE_REFINEMENT_DEFAULT)
+        for level in (0, 1, 2):
+            parsed, _ = flow_setup.parse({**body, "mesh_method": "snappy-hex", "curvature_refinement": level})
+            self.assertEqual(parsed["curvature_refinement"], level)
+        for level in (-1, 3, True, 1.0, "2"):
+            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "곡면 세분화"):
+                flow_setup.parse({**body, "mesh_method": "snappy-hex", "curvature_refinement": level})
         self.assertEqual(flow_setup.parse({**body, "mesh_method": "snappy-hex", "boundary_layers": 0})[0]["boundary_layers"], 0)
         with self.assertRaisesRegex(ValueError, "경계층"):
             flow_setup.parse({**body, "mesh_method": "snappy-hex", "boundary_layers": 11})

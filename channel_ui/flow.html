@@ -20,14 +20,14 @@
   <main class="wrap"><div class="workspace-title"><h1>Flow Analysis (유동해석)</h1>
     <nav class="section-jumps" aria-label="CFD 작업 단계">
       <a href="#setup-title" data-step="setup"><span class="step-index" aria-hidden="true">01</span><span class="step-name">Setup <small>(형상·조건)</small></span></a>
-      <a href="#mesh-results" data-step="mesh"><span class="step-index" aria-hidden="true">02</span><span class="step-name">Mesh <small>(격자)</small></span></a>
+      <a href="#mesh-results" data-step="mesh"><span class="step-index" aria-hidden="true">02</span><span class="step-name">Mesh <small>(메쉬)</small></span></a>
       <a href="#run-progress" data-step="run"><span class="step-index" aria-hidden="true">03</span><span class="step-name">Run <small>(실행)</small></span></a>
       <a href="#results-title" data-step="results"><span class="step-index" aria-hidden="true">04</span><span class="step-name">Results <small>(결과)</small></span></a>
       <a href="#history-title" data-step="history"><span class="step-index" aria-hidden="true">05</span><span class="step-name">History <small>(실행 기록)</small></span></a>
     </nav></div>
     <p id="request-error" class="notice error" role="alert" hidden></p>
 
-    <p id="mesh-empty-step" class="card panel" data-page="mesh" hidden>형상·조건에서 격자를 생성하거나 실행 기록에서 기존 격자를 불러오세요.</p>
+    <p id="mesh-empty-step" class="card panel" data-page="mesh" hidden>형상·조건에서 메쉬를 생성하거나 실행 기록에서 기존 메쉬를 불러오세요.</p>
     <div class="layout flow-layout">
       <div class="sidebar">
         <section class="card panel" data-page="setup" aria-labelledby="setup-title">
@@ -35,16 +35,17 @@
             <h2 id="setup-title">Simulation Setup <small>(해석 조건)</small></h2>
           </div>
           <form id="flow-form">
-            <div class="setup-tabs" role="tablist" aria-label="해석 조건 항목">
-              <button type="button" role="tab" id="setup-tab-boundary" data-setup-tab="boundary" aria-controls="setup-boundary" aria-selected="true">Boundary<small>경계 조건</small></button>
+            <div class="setup-tabs" role="tablist" aria-label="해석 조건 항목 (작업 순서)">
+              <button type="button" role="tab" id="setup-tab-mesh" data-setup-tab="mesh" aria-controls="setup-mesh" aria-selected="true">Mesh<small>메쉬</small></button>
               <button type="button" role="tab" id="setup-tab-fluid" data-setup-tab="fluid" aria-controls="setup-fluid" aria-selected="false" tabindex="-1">Fluid<small>물성</small></button>
-              <button type="button" role="tab" id="setup-tab-mesh" data-setup-tab="mesh" aria-controls="setup-mesh" aria-selected="false" tabindex="-1">Mesh<small>격자</small></button>
+              <button type="button" role="tab" id="setup-tab-boundary" data-setup-tab="boundary" aria-controls="setup-boundary" aria-selected="false" tabindex="-1">Boundary<small>경계 조건</small></button>
               <button type="button" role="tab" id="setup-tab-solver" data-setup-tab="solver" aria-controls="setup-solver" aria-selected="false" tabindex="-1">Solver<small>솔버</small></button>
               <button type="button" role="tab" id="setup-tab-estimate" data-setup-tab="estimate" aria-controls="setup-estimate" aria-selected="false" tabindex="-1">Estimate<small>예상</small></button>
             </div>
             <fieldset id="setup-fields" disabled>
-              <fieldset class="condition-group boundary-group active" id="setup-boundary" data-setup-panel="boundary" role="tabpanel" aria-labelledby="setup-tab-boundary">
-                <legend>Boundary Conditions (경계 조건)</legend>
+              <fieldset class="condition-group mesh-group active" id="setup-mesh" data-setup-panel="mesh" role="tabpanel" aria-labelledby="setup-tab-mesh">
+                <legend>Mesh (메쉬)</legend>
+                <h3 class="group-title">Named Boundaries (경계 면 지정)</h3>
                 <label class="field">
                   <span><i class="port-color inlet" aria-hidden="true"></i>Inlet (입구 면)</span>
                   <select id="inlet-face" required></select>
@@ -58,33 +59,40 @@
                   <select id="gdl-face" aria-label="GDL Contact Face (GDL 접촉 면)" disabled></select>
                 </div>
                 <p class="subtle" id="wall-note">나머지 면에는 고정 벽과 무미끄럼 조건을 적용합니다.</p>
-                <div class="field-pair inlet-controls">
-                  <label class="field">Inlet Condition (입구 조건)
-                    <select id="inlet-condition">
-                      <option value="speed">Velocity (속도)</option>
-                      <option value="flow">Volumetric Flow Rate (체적 유량)</option>
-                    </select>
+                <h3 class="group-title">Mesh Settings (메쉬 설정)</h3>
+                <label class="field">Mesh Method (메쉬 방식)
+                  <select id="mesh-method">
+                    <option value="snappy-hex" selected>Hex Dominant (헥스 도미넌트 · snappyHexMesh)</option>
+                    <option value="hex-sweep">Hex Sweep (육면체 스윕)</option>
+                    <option value="tetra-hxt">Tetrahedral HXT (사면체 · 검산용)</option>
+                  </select>
+                </label>
+                <p class="subtle" id="mesh-method-note"></p>
+                <label class="field">Target Size (목표 메쉬 길이) · mm
+                  <input type="number" id="mesh-size" min="0.0001" step="any" value="0.2" required>
+                </label>
+                <label class="field" id="curvature-field">Curvature Refinement (곡면 세분화)
+                  <!-- Default 1 = flow_setup.CURVATURE_REFINEMENT_DEFAULT -->
+                  <select id="curvature-refinement">
+                    <option value="0">0 · Off (끔)</option>
+                    <option value="1" selected>1 · 곡면 셀 1/2 (기본)</option>
+                    <option value="2">2 · 곡면 셀 1/4</option>
+                  </select>
+                </label>
+                <div class="field-pair" id="layers-field">
+                  <label class="field">Boundary Layers (벽 경계층 수)
+                    <input type="number" id="boundary-layers" min="0" max="10" step="1" value="3" required>
                   </label>
-                  <label class="field"><span id="inlet-value-label">입구 속도</span>
-                    <input type="number" id="inlet-value" min="0" step="any" value="1" required>
+                  <label class="field">Layer Thickness (경계층 전체 두께, mm)
+                    <input type="number" id="layer-thickness" min="0.0001" max="10" step="any" placeholder="자동">
                   </label>
-                  <label class="field">Unit (단위)<select id="inlet-unit"></select></label>
                 </div>
-                <p class="subtle" id="inlet-equivalent" hidden></p>
-                <p class="subtle reynolds-note" id="reynolds-note" role="status" hidden></p>
-                <div class="field-pair outlet-controls">
-                  <label class="field">Outlet Condition (출구 조건)
-                    <select id="outlet-mode">
-                      <option value="ambient">Ambient Pressure (대기압 경계)</option>
-                      <option value="target">Static Pressure (목표 정압)</option>
-                    </select>
-                  </label>
-                  <label class="field" id="outlet-target" hidden>출구 게이지 압력 (Pa)
-                    <input type="number" id="outlet-pressure" step="any" value="0" required disabled>
-                  </label>
-                </div>
+                <p class="subtle" id="layer-note"></p>
+                <div id="sweep-settings" hidden><div class="field-pair"><label class="field">폭 방향 셀 수<input id="width-cells" type="number" min="2" max="512" placeholder="자동"></label>
+                <label class="field">두께 방향 셀 수<input id="height-cells" type="number" min="2" max="512" placeholder="자동"></label></div>
+                <p class="subtle" id="sweep-estimate"></p></div>
                 <div class="gdl-controls" id="gdl-fields" hidden>
-                  <h3 class="group-title">GDL Properties (GDL 물성)</h3>
+                  <h3 class="group-title">GDL Mesh (GDL 메쉬)</h3>
                   <div class="field-pair">
                     <label class="field">Thickness (두께, mm)
                       <input type="number" id="gdl-thickness" min="0.01" max="5" step="any" value="0.2" required disabled>
@@ -93,15 +101,6 @@
                       <input type="number" id="gdl-layers" min="3" max="40" step="1" value="8" required disabled>
                     </label>
                   </div>
-                  <div class="field-pair">
-                    <label class="field">In-plane K (면 방향 투과도, m²)
-                      <input type="number" id="gdl-k-in" min="1e-16" max="1e-6" step="any" value="1e-11" required disabled>
-                    </label>
-                    <label class="field">Through-plane K (두께 방향 투과도, m²)
-                      <input type="number" id="gdl-k-through" min="1e-16" max="1e-6" step="any" value="5e-12" required disabled>
-                    </label>
-                  </div>
-                  <p class="subtle" id="gdl-note"></p>
                 </div>
               </fieldset>
               <fieldset class="condition-group fluid-group" id="setup-fluid" data-setup-panel="fluid" role="tabpanel" aria-labelledby="setup-tab-fluid">
@@ -129,6 +128,47 @@
                   </label>
                 </div>
                 <p class="subtle fluid-note" id="fluid-note"></p>
+                <div class="gdl-controls" id="gdl-porous-fields" hidden>
+                  <h3 class="group-title">Porous Media (다공층 · GDL)</h3>
+                  <div class="field-pair">
+                    <label class="field">In-plane K (면 방향 투과도, m²)
+                      <input type="number" id="gdl-k-in" min="1e-16" max="1e-6" step="any" value="1e-11" required disabled>
+                    </label>
+                    <label class="field">Through-plane K (두께 방향 투과도, m²)
+                      <input type="number" id="gdl-k-through" min="1e-16" max="1e-6" step="any" value="5e-12" required disabled>
+                    </label>
+                  </div>
+                  <p class="subtle" id="gdl-note"></p>
+                </div>
+              </fieldset>
+              <fieldset class="condition-group boundary-group" id="setup-boundary" data-setup-panel="boundary" role="tabpanel" aria-labelledby="setup-tab-boundary">
+                <legend>Boundary Conditions (경계 조건)</legend>
+                <p class="subtle" id="boundary-faces-note">입구·출구 면은 Mesh (메쉬) 탭에서 지정합니다.</p>
+                <div class="field-pair inlet-controls">
+                  <label class="field">Inlet Condition (입구 조건)
+                    <select id="inlet-condition">
+                      <option value="speed">Velocity (속도)</option>
+                      <option value="flow">Volumetric Flow Rate (체적 유량)</option>
+                    </select>
+                  </label>
+                  <label class="field"><span id="inlet-value-label">입구 속도</span>
+                    <input type="number" id="inlet-value" min="0" step="any" value="1" required>
+                  </label>
+                  <label class="field">Unit (단위)<select id="inlet-unit"></select></label>
+                </div>
+                <p class="subtle" id="inlet-equivalent" hidden></p>
+                <p class="subtle reynolds-note" id="reynolds-note" role="status" hidden></p>
+                <div class="field-pair outlet-controls">
+                  <label class="field">Outlet Condition (출구 조건)
+                    <select id="outlet-mode">
+                      <option value="ambient">Ambient Pressure (대기압 경계)</option>
+                      <option value="target">Static Pressure (목표 정압)</option>
+                    </select>
+                  </label>
+                  <label class="field" id="outlet-target" hidden>출구 게이지 압력 (Pa)
+                    <input type="number" id="outlet-pressure" step="any" value="0" required disabled>
+                  </label>
+                </div>
               </fieldset>
               <fieldset class="condition-group solver-group" id="setup-solver" data-setup-panel="solver" role="tabpanel" aria-labelledby="setup-tab-solver">
                 <legend>Solver (해석)</legend>
@@ -145,12 +185,13 @@
                   </select>
                 </label>
                 <p class="subtle reynolds-note" id="flow-model-note" role="status"></p>
-                <label class="field">계산 장치
+                <label class="field">Compute Device (계산 장치)
                   <select id="compute-backend">
-                    <option value="cpu">CPU</option>
-                    <option value="gpu-pressure" disabled>GPU Pressure (GPU 압력 계산) · CUDA</option>
+                    <option value="cpu">CPU (권장 · 2만 셀 이상 다중 코어)</option>
+                    <option value="gpu-pressure" disabled>GPU Pressure (GPU 압력 계산) · CUDA · 1프로세스</option>
                   </select>
                 </label>
+                <p class="subtle" id="compute-note" role="status"></p>
                 <div class="field-pair" id="transient-fields" hidden>
                   <label class="field">End Time (종료 시간) · s
                     <input type="number" id="end-time" min="0.000000001" step="any" value="0.1" required disabled>
@@ -188,32 +229,6 @@
                   </div>
                 </div>
               </fieldset>
-              <fieldset class="condition-group mesh-group" id="setup-mesh" data-setup-panel="mesh" role="tabpanel" aria-labelledby="setup-tab-mesh">
-                <legend>Mesh (격자)</legend>
-                <label class="field">Target Size (목표 격자 길이) · mm
-                  <input type="number" id="mesh-size" min="0.0001" step="any" value="0.2" required>
-                </label>
-                <label class="field">Mesh Method (격자 방식)
-                  <select id="mesh-method">
-                    <option value="snappy-hex" selected>Hex Dominant (헥스 도미넌트 · snappyHexMesh)</option>
-                    <option value="hex-sweep">Hex Sweep (육면체 스윕)</option>
-                    <option value="tetra-hxt">Tetrahedral HXT (사면체)</option>
-                  </select>
-                </label>
-                <p class="subtle" id="mesh-method-note"></p>
-                <div class="field-pair" id="layers-field">
-                  <label class="field">Boundary Layers (벽 경계층 수)
-                    <input type="number" id="boundary-layers" min="0" max="10" step="1" value="3" required>
-                  </label>
-                  <label class="field">Layer Thickness (경계층 전체 두께, mm)
-                    <input type="number" id="layer-thickness" min="0.0001" max="10" step="any" placeholder="자동">
-                  </label>
-                </div>
-                <p class="subtle" id="layer-note"></p>
-                <div id="sweep-settings" hidden><div class="field-pair"><label class="field">폭 방향 셀 수<input id="width-cells" type="number" min="2" max="512" placeholder="자동"></label>
-                <label class="field">두께 방향 셀 수<input id="height-cells" type="number" min="2" max="512" placeholder="자동"></label></div>
-                <p class="subtle" id="sweep-estimate"></p></div>
-              </fieldset>
             </fieldset>
             <div id="setup-estimate" data-setup-panel="estimate" role="tabpanel" aria-labelledby="setup-tab-estimate">
               <p id="estimate-empty" class="subtle">입구와 출구를 지정하면 예상 계산 시간, 스텝, 셀 수가 나옵니다.</p>
@@ -226,8 +241,8 @@
             </div>
             <p id="estimate-summary" class="estimate-summary" hidden></p>
             <div class="run-actions">
-              <button id="mesh-button" type="submit" class="primary" disabled>격자 생성</button>
-              <button id="solve-button" type="submit" class="primary" disabled>격자 생성 후 해석</button>
+              <button id="mesh-button" type="submit" class="primary" disabled>메쉬 생성</button>
+              <button id="solve-button" type="submit" class="primary" disabled>메쉬 생성 후 해석</button>
             </div>
             <p id="flow-availability" class="subtle"></p>
             <p id="project-name-note" class="subtle" hidden>CAD 프로젝트 이름이 비어 있어 실행 기록에 "CAD 프로젝트"로 남습니다. 3D CAD 왼쪽 위 <strong>프로젝트 이름</strong>에 형상 이름을 적으면 기록과 설계 비교에서 구분하기 쉽습니다.</p>
@@ -240,9 +255,26 @@
           </div>
           <div class="history-storage">
             <span id="storage-summary" class="subtle"></span>
-            <button type="button" id="storage-compact" hidden title="완료된 실행에서 결과 화면이 읽지 않는 중간 시점 폴더를 지웁니다. 결과·컨투어·격자는 그대로입니다.">Clean Up (기록 정리)</button>
+            <button type="button" id="storage-compact" hidden title="완료된 실행에서 결과 화면이 읽지 않는 중간 시점 폴더를 지웁니다. 결과·컨투어·메쉬는 그대로입니다.">Clean Up (기록 정리)</button>
           </div>
-          <p class="subtle history-hint">카드를 누르면 그 실행의 결과(격자만 만든 실행은 격자)를 엽니다. 형상·조건이 같은 실행은 <b>비교</b>에 체크해 아래 설계 비교 표에서 나란히 봅니다.</p>
+          <p class="subtle history-hint">카드를 누르면 그 실행의 결과(메쉬만 만든 실행은 메쉬)를 엽니다. 형상·조건이 같은 실행은 <b>비교</b>에 체크해 아래 설계 비교 표에서 나란히 봅니다. <b>✎ 이름</b>으로 이름을 붙여 두면 검색으로 바로 찾을 수 있습니다.</p>
+          <div class="history-filters" role="search" aria-label="실행 기록 찾기">
+            <input type="search" id="history-search" placeholder="이름·프로젝트·메쉬·ID 검색" aria-label="실행 기록 검색">
+            <select id="history-kind" aria-label="실행 종류">
+              <option value="">All Runs (전체)</option>
+              <option value="steady">Steady (정상)</option>
+              <option value="transient">Transient (비정상)</option>
+              <option value="mesh">Mesh Only (메쉬만)</option>
+            </select>
+            <select id="history-state" aria-label="실행 상태">
+              <option value="">모든 상태</option>
+              <option value="complete">완료</option>
+              <option value="problem">실패·중지</option>
+              <option value="active">진행·대기 중</option>
+            </select>
+            <span id="history-count" class="subtle" role="status"></span>
+            <button type="button" class="secondary-button" id="history-bulk" hidden></button>
+          </div>
           <p id="history-empty" class="subtle">저장된 실행이 없습니다.</p>
           <ul id="history-list" class="history" aria-label="실행 목록"></ul>
         </section>
@@ -254,7 +286,7 @@
               <button type="button" class="secondary-button" id="design-compare-clear" disabled>선택 해제</button>
             </div>
           </div>
-          <p id="design-compare-help" class="subtle">실행 기록에서 완료된 유동해석의 <strong>비교</strong>를 체크하면 형상, 유량, 격자, 압력차, Re를 한 표로 봅니다. 처음 고른 실행이 기준(차이 0%)입니다.</p>
+          <p id="design-compare-help" class="subtle">실행 기록에서 완료된 유동해석의 <strong>비교</strong>를 체크하면 형상, 유량, 메쉬, 압력차, Re를 한 표로 봅니다. 처음 고른 실행이 기준(차이 0%)입니다.</p>
           <div id="design-compare-data" class="comparison" aria-live="polite"></div>
           <p id="design-compare-basis" class="subtle" hidden></p>
           <ul id="design-compare-notes" class="estimate-warnings" hidden></ul>
@@ -297,20 +329,21 @@
 
         <section class="card panel" id="mesh-results" data-page="mesh" aria-labelledby="mesh-title" hidden>
           <div class="section-head mesh-heading">
-            <h2 id="mesh-title">Generated Mesh (생성된 격자)</h2>
+            <h2 id="mesh-title">Generated Mesh (생성된 메쉬)</h2>
             <div class="downloads">
-              <a id="mesh-link" class="download" download hidden>격자 다운로드</a>
+              <a id="mesh-link" class="download" download hidden>메쉬 다운로드</a>
               <a id="quality-link" class="download" download hidden>직교 품질 CSV</a>
               <a id="case-link" class="download" download hidden>OpenFOAM 케이스 다운로드</a>
             </div>
           </div>
           <dl id="mesh-quality-summary" class="metrics mesh-readouts" hidden></dl>
+          <p class="subtle" id="mesh-layer-note" role="status" hidden></p>
           <div class="mesh-review-grid">
             <div class="mesh-geometry">
               <div id="mesh-preview" hidden>
                 <div class="preview-tools">
                   <div class="axis-select">
-                    <label for="mesh-section">격자 표시</label>
+                    <label for="mesh-section">메쉬 표시</label>
                     <select id="mesh-section">
                       <option value="">전체 표면</option>
                       <option value="quality">직교 품질 · 0.9 미달 위치</option>
@@ -319,7 +352,7 @@
                       <option value="z">Z 단면</option>
                     </select>
                   </div>
-                  <div class="view-buttons" aria-label="격자 보기 방향">
+                  <div class="view-buttons" aria-label="메쉬 보기 방향">
                     <button type="button" data-mesh-view="iso">등각</button>
                     <button type="button" data-mesh-view="top">상면</button>
                     <button type="button" data-mesh-view="front">정면</button>
@@ -340,7 +373,7 @@
                   <span class="subtle" id="mesh-face-status">면을 클릭해 선택한 뒤 숨기면 안쪽 형상을 볼 수 있습니다.</span>
                 </div>
                 <div class="domain-viewport mesh-viewport">
-                  <canvas id="mesh-canvas" role="img" aria-label="생성된 격자"></canvas>
+                  <canvas id="mesh-canvas" role="img" aria-label="생성된 메쉬"></canvas>
                   <span data-view-axis="x" aria-hidden="true">X</span>
                   <span data-view-axis="y" aria-hidden="true">Y</span>
                   <span data-view-axis="z" aria-hidden="true">Z</span>
@@ -355,19 +388,19 @@
               <p id="mesh-preview-status" class="subtle" role="status" hidden></p>
             </div>
             <section class="mesh-assessment" aria-labelledby="quality-title">
-              <h3 id="quality-title">Mesh Quality (격자 품질 분포)</h3>
+              <h3 id="quality-title">Mesh Quality (메쉬 품질 분포)</h3>
               <p class="subtle">Orthogonality(직교성)는 1에, Skewness(각도 왜곡도)는 0에 가까울수록 좋습니다. 직교성 목표는 0.9 이상입니다.</p>
               <p id="quality-status" role="status" class="subtle"></p>
               <div id="quality-spectrum"></div>
             </section>
           </div>
           <details class="dashboard-detail" id="mesh-details" hidden>
-            <summary>Mesh Details (격자 상세)</summary>
+            <summary>Mesh Details (메쉬 상세)</summary>
             <dl id="mesh-data" class="facts"></dl>
           </details>
           <p class="subtle" id="mesh-note"></p>
           <div class="mesh-solve-action">
-            <button type="button" class="primary" id="solve-mesh-button" disabled>이 격자로 해석 실행</button>
+            <button type="button" class="primary" id="solve-mesh-button" disabled>이 메쉬로 해석 실행</button>
             <p id="mesh-solve-availability" class="subtle"></p>
           </div>
         </section>
@@ -381,13 +414,13 @@
               <span id="run-status" class="badge" role="status">대기</span>
             </div>
           </div>
-          <p id="run-description" class="subtle">입구와 출구를 지정한 뒤 격자를 생성하거나 유동해석을 실행하세요.</p>
+          <p id="run-description" class="subtle">입구와 출구를 지정한 뒤 메쉬를 생성하거나 유동해석을 실행하세요.</p>
           <div class="review-tools" id="run-management" hidden><span id="run-version"></span></div>
           <ol id="flow-stages" class="steps" aria-label="실행 단계">
             <li data-stage="prepare"><span>케이스 생성</span><small>대기</small></li>
-            <li data-stage="mesh"><span>격자 생성</span><small>대기</small></li>
-            <li data-stage="convert"><span>격자 변환</span><small>대기</small></li>
-            <li data-stage="checkMesh"><span>격자 검사</span><small>대기</small></li>
+            <li data-stage="mesh"><span>메쉬 생성</span><small>대기</small></li>
+            <li data-stage="convert"><span>메쉬 변환</span><small>대기</small></li>
+            <li data-stage="checkMesh"><span>메쉬 검사</span><small>대기</small></li>
             <li data-stage="foamRun"><span>솔버 실행</span><small>대기</small></li>
             <li data-stage="postprocess"><span>후처리</span><small>대기</small></li>
           </ol>
@@ -407,7 +440,7 @@
               <pre id="run-error-excerpt" hidden></pre>
             </div>
             <div class="run-error-actions">
-              <button type="button" class="secondary-button" id="run-error-setup" hidden>격자 설정으로</button>
+              <button type="button" class="secondary-button" id="run-error-setup" hidden>메쉬 설정으로</button>
               <button type="button" class="secondary-button" id="run-error-log" hidden>원문 로그 보기</button>
             </div>
           </section>
@@ -553,7 +586,7 @@
   </main>
   <dialog id="mesh-solve-dialog" class="card panel mesh-solve-dialog" aria-labelledby="mesh-solve-title">
     <div class="section-head mesh-dialog-header">
-      <h2 id="mesh-solve-title">선택한 격자 해석</h2>
+      <h2 id="mesh-solve-title">선택한 메쉬 해석</h2>
       <div class="mesh-dialog-actions">
         <button type="button" class="secondary-button" id="mesh-solve-cancel">닫기</button>
         <button class="primary" type="submit" form="mesh-solve-form" id="mesh-solve-submit">해석 실행</button>
@@ -564,30 +597,16 @@
     <p id="mesh-solve-error" class="notice error" role="alert" hidden></p>
     <form id="mesh-solve-form">
       <fieldset id="mesh-solve-fields">
-        <legend class="sr-only">저장된 격자의 해석 조건</legend>
-        <div class="field-pair">
-          <label class="field">유체
-            <select id="saved-fluid">
-              <option value="air">Air (공기)</option>
-              <option value="water">Water (물)</option>
-              <option value="hydrogen">Hydrogen (수소)</option>
-              <option value="custom">직접 입력</option>
-            </select>
-          </label>
-          <label class="field">Analysis Type (해석 방식)
-            <select id="saved-mode">
-              <option value="steady">Steady (정상) · 비압축 단상</option>
-              <option value="transient">Transient (비정상) · 비압축 단상</option>
-            </select>
-          </label>
-        </div>
-        <label class="field">Flow Model (유동 모델)
-          <select id="saved-flow-model">
-            <option value="laminar">Laminar (층류)</option>
-            <option value="kOmegaSST">k-ω SST (난류 · RANS)</option>
+        <legend class="sr-only">저장된 메쉬의 해석 조건</legend>
+        <h3 class="group-title">Fluid (물성)</h3>
+        <label class="field">유체
+          <select id="saved-fluid">
+            <option value="air">Air (공기)</option>
+            <option value="water">Water (물)</option>
+            <option value="hydrogen">Hydrogen (수소)</option>
+            <option value="custom">직접 입력</option>
           </select>
         </label>
-        <p class="subtle reynolds-note" id="saved-flow-model-note" role="status"></p>
         <div class="field-pair">
           <label class="field">기준 온도 (°C)
             <input type="number" id="saved-temperature" min="-273.149" step="any" value="20" required>
@@ -603,6 +622,7 @@
           </label>
         </div>
         <p class="subtle fluid-note" id="saved-fluid-note"></p>
+        <h3 class="group-title">Boundary (경계 조건)</h3>
         <div class="field-pair inlet-controls">
           <label class="field">Inlet Condition (입구 조건)
             <select id="saved-inlet-condition">
@@ -627,12 +647,27 @@
             <input type="number" id="saved-outlet-pressure" step="any" value="0" required disabled>
           </label>
         </div>
-        <label class="field">계산 장치
-          <select id="saved-compute-backend">
-            <option value="cpu">CPU</option>
-            <option value="gpu-pressure" disabled>GPU Pressure (GPU 압력 계산) · CUDA</option>
+        <h3 class="group-title">Solver (솔버)</h3>
+        <label class="field">Analysis Type (해석 방식)
+          <select id="saved-mode">
+            <option value="steady">Steady (정상) · 비압축 단상</option>
+            <option value="transient">Transient (비정상) · 비압축 단상</option>
           </select>
         </label>
+        <label class="field">Flow Model (유동 모델)
+          <select id="saved-flow-model">
+            <option value="laminar">Laminar (층류)</option>
+            <option value="kOmegaSST">k-ω SST (난류 · RANS)</option>
+          </select>
+        </label>
+        <p class="subtle reynolds-note" id="saved-flow-model-note" role="status"></p>
+        <label class="field">Compute Device (계산 장치)
+          <select id="saved-compute-backend">
+            <option value="cpu">CPU (권장 · 2만 셀 이상 다중 코어)</option>
+            <option value="gpu-pressure" disabled>GPU Pressure (GPU 압력 계산) · CUDA · 1프로세스</option>
+          </select>
+        </label>
+        <p class="subtle" id="saved-compute-note" role="status"></p>
         <div class="field-pair" id="saved-transient-fields" hidden>
           <label class="field">End Time (종료 시간) · s
             <input type="number" id="saved-end-time" min="0.000000001" step="any" required disabled>

@@ -100,5 +100,5 @@ class MeshPreviewTests(unittest.TestCase):
         self.path.write_text(QUAD_TET.replace("1 2 3 4\n$EndElements", "1 2 3 99\n$EndElements"), encoding="ascii")
         with self.assertRaisesRegex(ValueError, "단면 위치"):
             preview(self.path, "z", float("nan"))
-        with self.assertRaisesRegex(ValueError, "Gmsh 격자 파일"):
+        with self.assertRaisesRegex(ValueError, "Gmsh 메쉬 파일"):
             preview(self.path)

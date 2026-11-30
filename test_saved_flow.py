@@ -73,6 +73,7 @@ $Elements
 $EndElements
 """
 FOAM_LIST = "FoamFile { format ascii; class IOList; }\n"
+EMPTY_INLET = "nonuniform List<vector> 0()"
 
 
 def create_saved_mesh(runs_dir):
@@ -185,14 +186,16 @@ class FoamRunEmulator(FakeSolver):
         self.after_write = after_write
         self.runs = []
 
-    def capture(self, store, command, case, log, on_line=None):
-        if command[0] != "foamRun":
+    def capture(self, store, command, case, log, on_line=None, roots=None):
+        if command[0] != "foamRun" and roots is None:
             return super().capture(store, command, case, log)
         self.steps.append(("running", "foamRun", command))
+        # A decomposed run reads and writes its processorN folders (ParallelSolver).
+        roots = roots or [case]
         control = (case / "system" / "controlDict").read_text(encoding="utf-8")
         value = lambda key: float(re.search(rf"^{key} ([^;]+);", control, re.MULTILINE)[1])
         end, interval, begin = value("endTime"), value("writeInterval"), value("beginTime")
-        start = max((float(folder.name), folder) for folder in case.iterdir()
+        start = max((float(folder.name), folder) for folder in roots[0].iterdir()
                     if re.fullmatch(r"[0-9.e-]+", folder.name) and (folder / "U").is_file())
         velocity = re.search(r"inlet\s*\{[^{}]*value uniform \(([^()]*)\)", (start[1] / "U").read_text())[1]
         writes = []
@@ -217,15 +220,18 @@ class FoamRunEmulator(FakeSolver):
             emit("ExecutionTime = 1 s  ClockTime = 1 s")
             stopping = stopping or segment.exists()
             emit(f"Time = {cfd_case.foam_number(instant)}s")
-            folder = case / cfd_case.foam_number(instant)
-            folder.mkdir()
-            (folder / "U").write_text(
-                f"internalField uniform (1.25 0 0);\nboundaryField {{ inlet {{ type fixedValue; value uniform ({velocity}); }} }}\n",
-                encoding="utf-8",
-            )
-            (folder / "p").write_text(
-                "internalField uniform 5; boundaryField { outlet { value uniform 1; } }", encoding="utf-8",
-            )
+            for root in roots:
+                folder = root / cfd_case.foam_number(instant)
+                folder.mkdir()
+                # A part without inlet faces writes an empty list (ParallelSolver processor1).
+                inlet = EMPTY_INLET if root.name == "processor1" else f"uniform ({velocity})"
+                (folder / "U").write_text(
+                    f"internalField uniform (1.25 0 0);\nboundaryField {{ inlet {{ type fixedValue; value {inlet}; }} }}\n",
+                    encoding="utf-8",
+                )
+                (folder / "p").write_text(
+                    "internalField uniform 5; boundaryField { outlet { value uniform 1; } }", encoding="utf-8",
+                )
             emit("ExecutionTime = 1 s  ClockTime = 1 s")
             self.runs[-1]["writes"].append(folder.name)
             previous = instant
@@ -235,6 +241,61 @@ class FoamRunEmulator(FakeSolver):
                 break
         log.write_text("\n".join(output) + "\nEnd\n", encoding="utf-8")
         return 0
+
+
+class ParallelSolver(FoamRunEmulator):
+    """decomposePar, mpirun foamRun -parallel and reconstructPar on two parts.
+
+    Without `live` the solver writes the final time like FakeSolver; with it,
+    the save times like FoamRunEmulator, in each processorN folder.
+    """
+
+    def __init__(self, live=False):
+        super().__init__()
+        self.live = live
+        self.part_inlets = []
+
+    def capture(self, store, command, case, log, on_line=None):
+        name = command[0]
+        parts = [case / "processor0", case / "processor1"]
+        if name == "decomposePar":
+            self.steps.append(("running", store.get(case.parent.name)["stage"], command))
+            for part in parts:
+                (part / "0").mkdir(parents=True)
+                for field in ("p", "U"):
+                    text = (case / "0" / field).read_text(encoding="utf-8")
+                    if part.name == "processor1" and field == "U":
+                        text, count = re.subn(r"(\binlet\s*\{[^{}]*?\bvalue\s+)uniform\s*\([^()]*\)",
+                                              lambda m: m[1] + EMPTY_INLET, text, count=1)
+                        assert count == 1, text
+                    (part / "0" / field).write_text(text, encoding="utf-8")
+            log.write_text("End\n", encoding="utf-8")
+            return 0
+        if name == "mpirun":
+            start = max((float(folder.name), folder) for folder in parts[1].iterdir()
+                        if re.fullmatch(r"[0-9.e-]+", folder.name))[1]
+            self.part_inlets.append(re.search(r"inlet\s*\{[^{}]*?value\s+([^;]+);", (start / "U").read_text())[1])
+            if self.live:
+                return super().capture(store, command, case, log, on_line=on_line, roots=parts)
+            self.steps.append(("running", "foamRun", command))
+            for part in parts:
+                (part / "0.04").mkdir()
+                (part / "0.04" / "U").write_text("internalField uniform (1.25 0 0);", encoding="utf-8")
+                (part / "0.04" / "p").write_text(
+                    "internalField uniform 5; boundaryField { outlet { value uniform 1; } }", encoding="utf-8")
+            log.write_text("ExecutionTime = 1 s  ClockTime = 1 s\nEnd\n", encoding="utf-8")
+            return 0
+        if name == "reconstructPar":
+            self.steps.append(("running", store.get(case.parent.name)["stage"], command))
+            times = [folder for folder in parts[0].iterdir() if re.fullmatch(r"[0-9.e-]+", folder.name)]
+            source = (max(times, key=lambda folder: float(folder.name)) if "-latestTime" in command
+                      else parts[0] / command[command.index("-time") + 1])
+            (case / source.name).mkdir(exist_ok=True)
+            for field in ("p", "U"):
+                (case / source.name / field).write_bytes((source / field).read_bytes())
+            log.write_text("End\n", encoding="utf-8")
+            return 0
+        return super().capture(store, command, case, log, on_line=on_line)
 
 
 class SavedMeshFlowTest(unittest.TestCase):
@@ -313,6 +374,52 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertIn("value uniform (1.25 0 0)", (case / "0" / "U").read_text(encoding="utf-8"))
         self.assertIn("maxDeltaT 0.002;", (case / "system" / "controlDict").read_text(encoding="utf-8"))
         self.assertEqual({path: path.read_bytes() for path in self.source.rglob("*") if path.is_file()}, originals)
+
+    def test_parallel_run_decomposes_solves_and_reconstructs(self):
+        solver = ParallelSolver()
+        with patch.object(flow_setup, "physical_cores", return_value=4), \
+                local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, accepted = self.start(url, solver_processes=2)
+            self.assertEqual(status, 202, accepted)
+            detail = self.wait_for_run(url, accepted["id"])
+        self.assertEqual(detail["status"], "complete", detail)
+        self.assertEqual(detail["solver_settings"]["processes"], 2)
+        self.assertEqual(detail["summary"]["pressure_drop_pa"], 8.0)
+        self.assertEqual([(stage, command) for _, stage, command in solver.steps[2:5]], [
+            ("decompose", ["decomposePar", "-force"]),
+            ("foamRun", ["mpirun", "-np", "2", "foamRun", "-parallel"]),
+            ("reconstruct", ["reconstructPar", "-latestTime"]),
+        ])
+        # Without inlet changes the parts keep what decomposePar wrote.
+        self.assertEqual(solver.part_inlets, [EMPTY_INLET])
+        case = self.source.parent / accepted["id"] / "case"
+        self.assertIn("numberOfSubdomains 2;", (case / "system" / "decomposeParDict").read_text(encoding="utf-8"))
+        self.assertEqual(cfd_case.processor_folders(case), [])
+        self.assertIn("log.decomposePar", detail["logs"])
+        run = {"setup": detail["setup"], "solver_settings": detail["solver_settings"]}
+        self.assertEqual(app.speed_backend(run), "cpu-mpi2")
+
+    def test_parallel_live_run_reconstructs_each_save_and_sets_inlet_in_each_part(self):
+        solver = ParallelSolver(live=True)
+        with patch.object(flow_setup, "physical_cores", return_value=4), \
+                local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, accepted = self.start(url, solver_processes=2, save_count=4,
+                                          flow_schedule=[{"time_s": 0.025, "ml_min": 45}])
+            self.assertEqual(status, 202, accepted)
+            detail = self.wait_for_run(url, accepted["id"])
+        self.assertEqual(detail["status"], "complete", detail)
+        self.assertEqual([(run["start"], run["velocity"]) for run in solver.runs],
+                         [(0, "1.25 0 0"), (0.02, "1.25 0 0"), (0.025, "1.5 0 0")])
+        # The part without inlet faces gets the new inlet too.
+        self.assertEqual(solver.part_inlets, ["uniform (1.25 0 0)", "uniform (1.25 0 0)", "uniform (1.5 0 0)"])
+        case, times, frames = self.live_case(accepted["id"])
+        self.assertEqual(frames, ["0.01", "0.02", "0.025", "0.03", "0.04"])
+        self.assertEqual(times, ["0", "0.04"])
+        self.assertEqual(cfd_case.processor_folders(case), [])
+        reconstructs = [command for _, _, command in solver.steps if command[0] == "reconstructPar"]
+        self.assertEqual(reconstructs[-1], ["reconstructPar", "-latestTime"])
+        self.assertIn(["reconstructPar", "-time", "0.025", "-fields", "(p U)"], reconstructs)
+        self.assertIn("value uniform (1.25 0 0)", (case / "0" / "U").read_text(encoding="utf-8"))
 
     def live_case(self, run_id):
         case = self.source.parent / run_id / "case"
@@ -430,6 +537,33 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertEqual((transient["result_time_s"], transient["project_name"]), (0.02, "U턴 b"))
         self.assertIn("error", missing)
 
+    def test_mesh_comparison_tells_repeated_solves_of_one_mesh_apart(self):
+        setup = {"mode": "steady", "fluid": "water", "rho": 998, "mu": 0.001, "inlet_speed_m_s": 0.5,
+                 "outlet_pressure_pa": 0, "mesh_mm": 0.2, "inlet": {"area_mm2": 0.6}, "outlet": {"area_mm2": 0.6}}
+        runs = (("cccccccccccc", "2026-11-30T02:00:00+00:00", "cpu", {"processes": 6}, 0.5),
+                ("aaaaaaaaaaaa", "2026-11-30T01:00:00+00:00", "gpu-pressure", None, None),
+                ("bbbbbbbbbbbb", "2026-11-29T00:00:00+00:00", None, None, None))
+        for run_id, created, backend, settings, band in runs:
+            case = self.runs_dir / "flow" / run_id / "case"
+            (case / "analysis").mkdir(parents=True)
+            (case / "domain.step").write_bytes(b"ISO-10303-21;")
+            (case / "mesh.json").write_text(json.dumps({"cells": 2, "method": "snappy-hex"}), encoding="utf-8")
+            summary = {"pressure_drop_pa": 24.1, "flux_imbalance_percent": 1e-7,
+                       "steady_converged": band is None, "pressure_drop_band_percent": band}
+            (case / "analysis" / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+            record = {"id": run_id, "mesh_only": False, "status": "complete", "stage": "postprocess",
+                      "created_at": created, "setup": {**setup, **({"compute_backend": backend} if backend else {})}}
+            if settings:
+                record["solver_settings"] = settings
+            (case.parent / "run.json").write_text(json.dumps(record), encoding="utf-8")
+        with local_server(self.runs_dir, solver_available=True, capture=FakeSolver().capture) as url:
+            status, data = get_json(url, f"{RUNS_PATH}/aaaaaaaaaaaa/comparison")
+        self.assertEqual(status, 200, data)
+        # Same cell count: oldest first. Older runs without settings were one CPU process.
+        self.assertEqual([(row["id"], row["backend"], row["processes"]) for row in data["rows"]],
+                         [("bbbbbbbbbbbb", "cpu", 1), ("aaaaaaaaaaaa", "gpu-pressure", 1), ("cccccccccccc", "cpu", 6)])
+        self.assertEqual([row["pressure_drop_band_percent"] for row in data["rows"]], [None, None, 0.5])
+
     def test_solver_speed_is_learned_from_finished_runs(self):
         log = self.runs_dir / "log.foamRun"
         # Two solver processes: ClockTime restarts at zero in the second.
@@ -541,7 +675,7 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertEqual([step[2][0] for step in solver.steps], ["gmshToFoam", "checkMesh"])
         self.assertTrue(detail["files"]["mesh"])
         self.assertFalse(detail["files"]["csv"])
-        self.assertEqual(detail["failure"]["message"], "OpenFOAM 격자 검사에서 1개 항목을 통과하지 못했습니다.")
+        self.assertEqual(detail["failure"]["message"], "OpenFOAM 메쉬 검사에서 1개 항목을 통과하지 못했습니다.")
         self.assertEqual(detail["failure"]["log"], "log.checkMesh")
 
     def test_finish_transient_run_preserves_completed_fields_before_planned_end(self):

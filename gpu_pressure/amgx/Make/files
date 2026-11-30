@@ -1,0 +1,3 @@
+FlowFormAmgX.C
+
+LIB = $(FOAM_USER_LIBBIN)/libflowformAmgXPressure

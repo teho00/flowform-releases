@@ -207,7 +207,7 @@ export function createContourPanel(request, wireframeForRun) {
         : gradient;
       const description = model.domain
         ? (currentAxis ? '단면의 셀 중심값' : '표면의 경계면 값') + ' · ' + formatCount(data.count) + '개'
-        : '선택한 위치를 지나는 격자 셀이 없습니다.';
+        : '선택한 위치를 지나는 메쉬 셀이 없습니다.';
       status.textContent = description + (wireframe ? ' · 전체 외곽 와이어프레임' : '') +
         (data.truncated || wireframe?.truncated ? ' · 화면에 일부 요소 표시' : '');
       if (playing && +slider.value < frames.length - 1) {

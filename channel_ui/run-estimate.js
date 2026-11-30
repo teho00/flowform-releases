@@ -100,9 +100,26 @@ function overheadSeconds(speed, key, cells) {
   return {seconds: fit.intercept_s + fit.per_cell_s * cells, learned};
 }
 
-function stepSeconds(speed, backend, mode, flowModel, cells) {
-  const learned = speed?.backends?.[backend]?.[speedMode(mode, flowModel)];
-  const factor = learned || !flowModel || flowModel === 'laminar' ? 1 : TURBULENT_STEP_FACTOR;
+// One process to six on an i5-12400F, per solver step (flow_setup.PARALLEL_MIN_CELLS):
+// 1.5–2.2 times faster from 15k to 313k cells, 2026-11-30. Used until this PC has
+// finished parallel runs with the current solver settings.
+const DEFAULT_PARALLEL_SPEEDUP = 1.8;
+
+/** MPI processes for a run, the same rule as flow_setup.solver_processes. */
+export function solverProcesses({backend, cells, gdl, cores, minCells}) {
+  if (gdl || backend !== 'cpu' || !(cores > 1) || !(minCells > 0)) return 1;
+  return cells >= minCells ? cores : 1;
+}
+
+/** Solver speed device key, the same as app.speed_backend. */
+export function speedBackend(backend, processes) {
+  return processes > 1 ? backend + '-mpi' + processes : backend;
+}
+
+function stepSeconds(speed, backend, mode, flowModel, cells, processes = 1) {
+  const learned = speed?.backends?.[speedBackend(backend, processes)]?.[speedMode(mode, flowModel)];
+  const turbulent = learned || !flowModel || flowModel === 'laminar' ? 1 : TURBULENT_STEP_FACTOR;
+  const factor = turbulent / (learned || processes <= 1 ? 1 : DEFAULT_PARALLEL_SPEEDUP);
   const fit = learned ?? DEFAULT_SPEED[backend]?.[mode] ?? DEFAULT_SPEED.cpu[mode];
   const perCell = fit.per_cell_s * factor;
   return {seconds: (fit.intercept_s + fit.per_cell_s * cells) * factor, learned: learned ?? null, perCell};
@@ -131,7 +148,7 @@ export function estimateRun(input) {
     ? Math.log(100) / (Math.PI ** 2 * nu * (1 / (sides[0] / 1000) ** 2 + 1 / (sides[1] / 1000) ** 2)) : null;
   const settleTime = Math.max(3 * (throughTime ?? 0), viscousTime ?? 0) || null;
   const turbulent = input.model === 'kOmegaSST';
-  const step = stepSeconds(input.speedStats, backend, mode, input.model, cells);
+  const step = stepSeconds(input.speedStats, backend, mode, input.model, cells, input.processes);
   const overhead = overheadSeconds(input.speedStats, input.overheadKey ?? 'gmsh', cells);
   const result = {cells, cellsExact: Boolean(input.cellsExact), throughTime, settleTime, step, overhead, warnings: []};
   if (turbulent) {
@@ -141,7 +158,7 @@ export function estimateRun(input) {
     result.yPlusFromLayer = input.wallLayerMm > 0;
     if (result.yPlus > 300) {
       result.warnings.push('벽 첫 셀의 y⁺가 약 ' + roundCourant(result.yPlus) + '로 벽함수 범위(30~300)를 넘습니다. '
-        + (result.yPlusFromLayer ? '경계층 전체 두께를 줄이거나 층 수를 늘리지' : '목표 격자 길이를 줄이지')
+        + (result.yPlusFromLayer ? '경계층 전체 두께를 줄이거나 층 수를 늘리지' : '목표 메쉬 길이를 줄이지')
         + ' 않으면 벽 마찰과 압력강하가 부정확합니다.');
     }
   }
@@ -153,9 +170,11 @@ export function estimateRun(input) {
     const target = floorSignificant(short / MIN_ACROSS_CELLS, 2);
     result.warnings.push('입구 짧은 변 ' + Number(short.toPrecision(3)).toLocaleString('ko-KR') + ' mm에 셀이 약 '
       + Math.max(1, Math.round(across)) + '개입니다. 층류 압력강하는 짧은 변에 셀 ' + MIN_ACROSS_CELLS
-      + '개 미만이면 격자 오차가 수 % 이상입니다(2 × 1 mm 덕트 실측: 5개 11 %, 8개 5 %, 12개 2.5 %). 목표 격자 길이를 ' + target.toLocaleString('ko-KR')
-      + ' mm 이하로 줄이거나, 결과 화면의 3단계 계산으로 격자 오차(GCI)를 확인하세요.');
+      + '개 미만이면 메쉬 오차가 수 % 이상입니다(2 × 1 mm 덕트 실측: 5개 11 %, 8개 5 %, 12개 2.5 %). 목표 메쉬 길이를 ' + target.toLocaleString('ko-KR')
+      + ' mm 이하로 줄이거나, 결과 화면의 3단계 계산으로 메쉬 오차(GCI)를 확인하세요.');
   }
+
+  meshSizeWarnings(input, cells, result.warnings);
 
   if (mode === 'steady') {
     const learnedIterations = input.speedStats?.steady_iterations_by_mode?.[speedMode(mode, input.model)]
@@ -208,9 +227,32 @@ export function estimateRun(input) {
   if (result.seconds >= LONG_RUN_S) {
     result.warnings.unshift('예상 계산 시간이 ' + formatClock(result.seconds) + '입니다. '
       + (result.seconds >= VERY_LONG_RUN_S ? '실행 대기열이 하나라 그동안 다른 해석을 할 수 없습니다. ' : '')
-      + '종료 시간, 격자 길이, 입구 유량을 확인하세요.');
+      + '종료 시간, 메쉬 길이, 입구 유량을 확인하세요.');
   }
   return result;
+}
+
+// Cells a method may be estimated at before meshing: cfd_mesh.SNAPPY_ESTIMATED_CELL_LIMIT
+// for Hex Dominant (snappy-hex), cfd_mesh.ESTIMATED_CELL_LIMIT for the others.
+export const ESTIMATED_CELL_LIMITS = {'snappy-hex': 1_600_000, other: 300_000};
+// From here the app's own steps take tens of seconds each (cfd_mesh.py comment:
+// 1.6M cells took 26 s to analyse, 19 s to load contours, 15 s per mesh preview).
+const LARGE_MESH_CELLS = 500_000;
+
+function meshSizeWarnings(input, cells, warnings) {
+  if (!input.cellsExact && input.meshMethod) {
+    const limit = ESTIMATED_CELL_LIMITS[input.meshMethod] ?? ESTIMATED_CELL_LIMITS.other;
+    if (cells > limit) {
+      warnings.unshift('예상 셀 수 약 ' + Number(cells.toPrecision(3)).toLocaleString('ko-KR') + '개가 이 메쉬 방식의 상한('
+        + limit.toLocaleString('ko-KR') + '셀)을 넘어 메쉬 생성이 거부됩니다. 목표 메쉬 길이를 키우세요'
+        + (input.meshMethod === 'snappy-hex' ? '.' : '. 더 큰 메쉬는 Hex Dominant로 만들 수 있습니다.'));
+      return;
+    }
+  }
+  if (cells >= LARGE_MESH_CELLS) {
+    warnings.push('셀이 ' + Number(cells.toPrecision(3)).toLocaleString('ko-KR') + '개 수준인 큰 메쉬입니다. '
+      + '메쉬 생성은 수 분, 해석 뒤 결과 분석·컨투어·메쉬 미리보기는 각각 수십 초가 걸리고 메모리를 수 GB 씁니다.');
+  }
 }
 
 /**
