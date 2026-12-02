@@ -38,7 +38,11 @@ try:
     from OCP.TopoDS import TopoDS, TopoDS_Compound
     from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
 
-    from cad_sketch import MAX_COORDINATE, MIN_DIMENSION, build_sketch, identifier, real_number
+    from cad_serpentine import serpentine_channel
+    from cad_sketch import (
+        MAX_COORDINATE, MIN_DIMENSION, build_combined_sketch, build_sketch, combined_source, faces_overlap,
+        identifier, real_number,
+    )
 except (ImportError, OSError):
     KERNEL_READY = False
 else:
@@ -74,6 +78,7 @@ class Body:
     shape: object
     operations: set
     fillets: dict = field(default_factory=dict)
+    channel_ports: tuple = ()
 
 
 def status():
@@ -146,7 +151,43 @@ def step_bytes(shape):
 def revision(document):
     import json
     inputs = {k:document.get(k) for k in ("operations","domainCut","domainPorts")}
+    if document.get("domainSubtract") is not None:
+        inputs["domainSubtract"] = document.get("domainSubtract")
+    if document.get("domainSerpentine") is not None:
+        inputs["domainSerpentine"] = document["domainSerpentine"]
     return sha256(json.dumps(inputs,sort_keys=True,separators=(",",":")).encode()).hexdigest()[:12]
+
+
+def preview_domain_subtract(document):
+    """Preview the outer pull prism and subtracted fluid regions without modifying parts."""
+    require_kernel()
+    if not isinstance(document, dict) or document.get("domainSubtract") is None:
+        raise ValueError("미리보기할 유체 체적 설정이 없습니다.")
+    base = {**document, "domainCut": None, "domainPorts": None, "domainSubtract": None, "domainSerpentine": None}
+    with KERNEL_LOCK:
+        try:
+            bodies, _, sketches, _, _, _ = build(base)
+            prism, entries, selected, warning = subtract_domain(
+                document["domainSubtract"], sketches, bodies, preview_mode=True
+            )
+            return {
+                "prism": preview(prism),
+                "components": [
+                    {
+                        "id": item["id"],
+                        "volume": item["volume"],
+                        "bounds": item["bounds"],
+                        "center": item["center"],
+                        "mesh": preview(item["solid"]),
+                    }
+                    for item in entries
+                ],
+                "selectedComponent": selected["id"] if selected else None,
+                "requiresSelection": len(entries) > 1 and selected is None,
+                "warning": warning,
+            }
+        except (RuntimeError, Standard_Failure) as error:
+            raise ValueError("유체 체적 미리보기를 계산하지 못했습니다. 형상과 입력 치수를 확인하세요.") from error
 
 
 def flow_domain(document, boundary_refs=None):
@@ -154,9 +195,9 @@ def flow_domain(document, boundary_refs=None):
     require_kernel()
     with KERNEL_LOCK:
         try:
-            _, domain, *_ = build(document)
+            bodies, domain, *_ = build(document)
             if domain is None:
-                raise ValueError("CAD에서 절삭을 유체 체적으로 지정하세요.")
+                raise ValueError("CAD에서 사행 유로, 절삭, 내부 공간 추출 또는 유체 체적 만들기로 유체 체적을 지정하세요.")
             if len(solids_of(domain)) != 1:
                 raise ValueError("유동해석에는 서로 연결된 하나의 유체 체적이 필요합니다.")
 
@@ -185,17 +226,56 @@ def flow_domain(document, boundary_refs=None):
                 for face in geometry["faces"]:
                     face.update(unique_faces.get(face["ref"], {}))
                     if face["ref"] in rectangles: face["rectangle_mm"]=rectangles[face["ref"]]
-                return {"domain": geometry,"revision":revision(document)}
+                d_bounds = geometry.get("bounds")
+                if d_bounds and len(d_bounds) == 6:
+                    xmin, ymin, zmin, xmax, ymax, zmax = d_bounds
+                    tol = max(1e-3, max(xmax - xmin, ymax - ymin, zmax - zmin) * 1e-4)
+                    inner = []
+                    for face in model_faces(domain):
+                        fb = bounds_of(face)
+                        on_outer = (
+                            (abs(fb[0] - xmin) <= tol and abs(fb[3] - xmin) <= tol)
+                            or (abs(fb[0] - xmax) <= tol and abs(fb[3] - xmax) <= tol)
+                            or (abs(fb[1] - ymin) <= tol and abs(fb[4] - ymin) <= tol)
+                            or (abs(fb[1] - ymax) <= tol and abs(fb[4] - ymax) <= tol)
+                            or (abs(fb[2] - zmin) <= tol and abs(fb[5] - zmin) <= tol)
+                            or (abs(fb[2] - zmax) <= tol and abs(fb[5] - zmax) <= tol)
+                        )
+                        if not on_outer:
+                            inner.append(fb)
+                    if inner:
+                        geometry["interior_bounds_mm"] = [
+                            min(b[0] for b in inner), min(b[1] for b in inner), min(b[2] for b in inner),
+                            max(b[3] for b in inner), max(b[4] for b in inner), max(b[5] for b in inner),
+                        ]
+                result = {"domain": geometry, "revision": revision(document)}
+                source = document.get("domainSerpentine")
+                channel = next((body for body in bodies if body.id == source and body.channel_ports), None)
+                if channel:
+                    preferred = {}
+                    for role, center in zip(("inlet", "outlet"), channel.channel_ports):
+                        matches = [ref for ref, face in unique_faces.items()
+                                   if max(map(abs, face["normal"])) > 0.999999
+                                   and hypot(*(a - b for a, b in zip(face["center_mm"], center))) < 1e-6]
+                        if len(matches) == 1:
+                            preferred[role] = {"ref": matches[0], "match": "generated"}
+                    if len(preferred) == 2:
+                        result["preferredPorts"] = preferred
+                return result
             if boundary_refs[0] == boundary_refs[1] or any(ref not in unique_faces for ref in boundary_refs[:2]):
                 raise ValueError("입구와 출구에 서로 다른 유체 체적의 평면을 선택하세요.")
             if shapes_of(domain, TopAbs_FACE).Extent() < 3:
                 raise ValueError("입구와 출구 외에 벽으로 사용할 면이 필요합니다.")
             selected = [unique_faces[ref] for ref in boundary_refs[:2]]
-            if len(boundary_refs) > 2:
-                if boundary_refs[2] not in unique_faces or boundary_refs[2] in boundary_refs[:2]:
-                    raise ValueError("GDL 접촉 면으로 입구·출구가 아닌 유체 체적의 평면을 선택하세요.")
-                selected.append({**unique_faces[boundary_refs[2]],
-                                 "plane_bounds_mm": coplanar_bounds(unique_faces[boundary_refs[2]], unique_faces.values())})
+            seen_extra = set(boundary_refs[:2])
+            for index, ref in enumerate(boundary_refs[2:]):
+                if ref not in unique_faces or ref in seen_extra:
+                    raise ValueError("GDL 접촉 면이나 미끄럼 외벽 같은 추가 경계 면은 입구·출구와 겹치지 않는 유체 체적의 평면을 선택하세요.")
+                seen_extra.add(ref)
+                entry = unique_faces[ref]
+                if index == 0:
+                    entry = {**entry, "plane_bounds_mm": coplanar_bounds(entry, unique_faces.values())}
+                selected.append(entry)
             return step_bytes(domain), selected
         except (RuntimeError, Standard_Failure) as error:
             raise ValueError("유체 체적을 처리하지 못했습니다. CAD 형상을 확인하세요.") from error
@@ -263,6 +343,102 @@ def volume_of(shape):
     properties = GProp_GProps()
     BRepGProp.VolumeProperties_s(shape, properties)
     return abs(properties.Mass())
+
+
+def solid_center(shape):
+    properties = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, properties)
+    return coordinates(properties.CentreOfMass())
+
+
+def solid_reference(solid):
+    bounds = tuple(round(value * 1e4) for value in bounds_of(solid))
+    center = tuple(round(value * 1e4) for value in solid_center(solid))
+    volume = round(volume_of(solid) * 1e4)
+    return sha256(repr((bounds, center, volume)).encode("ascii")).hexdigest()[:16]
+
+
+def subtract_domain(spec, sketches, bodies, *, preview_mode=False):
+    if not isinstance(spec, dict):
+        raise ValueError("유체 체적 설정이 올바르지 않습니다.")
+    sketch_id = identifier(spec.get("sketch"), "스케치")
+    region_id = identifier(spec.get("region"), "스케치 영역")
+    sketch = sketches.get(sketch_id)
+    if sketch is None:
+        raise ValueError("유체 체적이 참조하는 스케치를 찾을 수 없습니다. 스케치 영역을 다시 선택하세요.")
+    if sketch.region(region_id) is None:
+        raise ValueError("유체 체적이 참조하는 닫힌 스케치 영역이 사라졌습니다. 스케치에서 영역을 다시 선택하세요.")
+    distance = number(spec, "distance", "유체 체적 돌출 거리")
+    if abs(distance) < MIN_DIMENSION:
+        raise ValueError(f"유체 체적 돌출 거리의 크기는 {MIN_DIMENSION:g} mm 이상이어야 합니다.")
+    exclude_raw = spec.get("excludeBodies")
+    if not isinstance(exclude_raw, list) or not exclude_raw:
+        raise ValueError("유체 체적에서 제외할 파트를 하나 이상 선택하세요.")
+    body_map = {body.id: body for body in bodies}
+    exclude_ids = []
+    for raw_id in exclude_raw:
+        body_id = identifier(raw_id, "제외할 파트")
+        if body_id not in body_map:
+            raise ValueError("유체 체적에서 제외할 파트를 찾을 수 없습니다. 파트가 삭제되었거나 변경되었습니다.")
+        if body_id not in exclude_ids:
+            exclude_ids.append(body_id)
+    component_id = spec.get("component")
+    if component_id is not None:
+        component_id = identifier(component_id, "유체 연결 성분")
+
+    try:
+        prism, _ = pull_tool({"sketch": sketch_id, "region": region_id, "distance": distance}, sketches, -1)
+    except CadFeatureReferenceError as error:
+        raise ValueError("유체 체적이 참조하는 닫힌 스케치 영역이 사라졌습니다. 스케치에서 영역을 다시 선택하세요.") from error
+    require_solid(prism, "임시 외곽 부피가 유효한 솔리드가 아닙니다. 스케치 영역과 돌출 거리를 확인하세요.")
+
+    excluded_bodies = [body_map[body_id] for body_id in exclude_ids]
+    for body in excluded_bodies:
+        require_solid(body.shape, "제외할 파트가 유효한 솔리드가 아닙니다.")
+    if not any(overlapping_volume(body.shape, prism) > MIN_VOLUME for body in excluded_bodies):
+        raise ValueError("돌출한 외곽 부피가 선택한 파트와 겹치지 않습니다. 돌출 방향, 거리 또는 제외할 파트를 확인하세요.")
+
+    remainder = prism
+    for body in excluded_bodies:
+        remainder = boolean_shape(BRepAlgoAPI_Cut, remainder, body.shape, "유체 체적을 계산하지 못했습니다.")
+        if remainder.IsNull() or not solids_of(remainder):
+            raise ValueError("선택한 파트를 제외하면 남는 유체 공간이 없습니다. 돌출 범위를 넓히거나 제외할 파트를 확인하세요.")
+
+    solids = [solid for solid in solids_of(remainder) if volume_of(solid) > MIN_VOLUME]
+    if not solids:
+        raise ValueError("선택한 파트를 제외하면 남는 유체 공간이 없습니다. 돌출 범위를 넓히거나 제외할 파트를 확인하세요.")
+
+    entries = []
+    for solid in solids:
+        require_solid(solid, "계산된 유체 공간이 유효한 솔리드가 아닙니다. 스케치와 파트의 접촉 상태를 확인하세요.")
+        entries.append({
+            "id": solid_reference(solid),
+            "solid": solid,
+            "volume": volume_of(solid),
+            "bounds": list(bounds_of(solid)),
+            "center": solid_center(solid),
+        })
+    entries.sort(key=lambda item: (-round(item["volume"], 6), tuple(round(value, 5) for value in item["bounds"])))
+
+    selected, warning = None, None
+    if len(entries) == 1:
+        if component_id is not None and entries[0]["id"] != component_id:
+            warning = "선택한 유체 연결 성분의 동일성을 확인할 수 없습니다. 해석할 유체 공간을 다시 선택하세요."
+            if not preview_mode:
+                raise ValueError(warning)
+        else:
+            selected = entries[0]
+    else:
+        if component_id is None:
+            if not preview_mode:
+                raise ValueError(f"유체 공간이 {len(entries)}개로 나뉘었습니다. 해석할 연결 성분 하나를 선택하세요.")
+        else:
+            selected = next((item for item in entries if item["id"] == component_id), None)
+            if selected is None:
+                warning = "선택한 유체 연결 성분의 동일성을 확인할 수 없습니다. 해석할 유체 공간을 다시 선택하세요."
+                if not preview_mode:
+                    raise ValueError(warning)
+    return prism, entries, selected, warning
 
 
 def require_solid(shape, message):
@@ -525,7 +701,8 @@ def reconcile_bodies(previous, shape, index, related=(), fillet=None):
             fillets.update(body.fillets)
         if fillet:
             fillets[index] = fillet
-        result.append(Body(body_id, candidate, operations, fillets))
+        ports = original.channel_ports if original and len(matched) == 1 else ()
+        result.append(Body(body_id, candidate, operations, fillets, ports))
     return sorted(result, key=part_order)
 
 
@@ -533,8 +710,9 @@ def move_body(body, transform, index):
     mover = BRepBuilderAPI_Transform(body.shape, transform, True)
     shape = mover.Shape()
     require_solid(shape, "부품을 작업 범위 안에서 이동하세요.")
+    ports = tuple(coordinates(gp_Pnt(*point).Transformed(transform)) for point in body.channel_ports)
     if not body.fillets:
-        return Body(body.id, shape, body.operations | {index})
+        return Body(body.id, shape, body.operations | {index}, channel_ports=ports)
     face_remap = {face_reference(face): face_reference(TopoDS.Face_s(mover.ModifiedShape(face)))
                   for face in model_faces(body.shape)}
     edge_remap = {edge_reference(curve): edge_reference(BRepAdaptor_Curve(TopoDS.Edge_s(mover.ModifiedShape(edge))))
@@ -543,7 +721,7 @@ def move_body(body, transform, index):
                                  {face_remap[key] for key in record.faces if key in face_remap},
                                  {edge_remap[key] for key in record.edges if key in edge_remap})
                for step, record in body.fillets.items()}
-    return Body(body.id, shape, body.operations | {index}, fillets)
+    return Body(body.id, shape, body.operations | {index}, fillets, ports)
 
 
 def build(document):
@@ -555,6 +733,13 @@ def build(document):
     if any(not isinstance(operation, dict) for operation in operations):
         raise ValueError("잘못된 CAD 작업이 있습니다.")
     domain_index = document.get("domainCut")
+    ports = document.get("domainPorts")
+    domain_subtract = document.get("domainSubtract")
+    domain_channel = document.get("domainSerpentine")
+    if domain_channel is not None:
+        domain_channel = identifier(domain_channel, "사행 유로 파트")
+    if sum((domain_index is not None, bool(ports), domain_subtract is not None, domain_channel is not None)) > 1:
+        raise ValueError("유체 체적은 한 가지 방식으로만 지정할 수 있습니다.")
     if domain_index is not None and (
         type(domain_index) is not int or not 0 <= domain_index < len(operations)
         or operations[domain_index].get("type") not in ("cut", "pull")
@@ -572,8 +757,14 @@ def build(document):
         target = next((body for body in bodies if body.id == body_id), None)
         if body_id is not None and target is None:
             raise ValueError("편집할 파트를 다시 선택하세요.")
-        if kind == "sketch":
-            sketch = build_sketch(operation)
+        if kind == "serpentine":
+            shape, channel_ports = serpentine_channel(operation)
+            require_solid(shape, "사행 유로에서 유효한 솔리드를 만들지 못했습니다.")
+            bodies.append(Body(f"body-{index + 1}-1", shape, {index}, channel_ports=channel_ports))
+            continue
+        if kind in ("sketch", "sketchCombine"):
+            sketch = (build_sketch(operation) if kind == "sketch"
+                      else build_combined_sketch(operation, sketches))
             if sketch.id in sketches:
                 raise ValueError("스케치 식별자가 중복됩니다.")
             entity_count += len(sketch.entities)
@@ -584,6 +775,10 @@ def build(document):
             if target:
                 sketch_bodies[sketch.id] = target.id
                 target.operations.add(index)
+            if sketch.combined_sources:
+                owners = {sketch_bodies.get(key) for key, _ in sketch.combined_sources}
+                if len(owners) == 1 and None not in owners:
+                    sketch_bodies[sketch.id] = owners.pop()
             continue
         if kind == "delete_body":
             if target is None:
@@ -697,13 +892,20 @@ def build(document):
         if cut_domain is not None:
             domain = cut_domain
             domain_owners = {body.id for body in after if index in body.operations}
-    ports = document.get("domainPorts")
     if ports and domain_index is None:
         if not isinstance(ports, list) or len(ports) > 64 or not all(isinstance(ref, str) for ref in ports):
             raise ValueError("개구부 선택이 올바르지 않습니다.")
         caps = opening_caps(bodies)
         if all(ref in caps for ref in ports):
             domain = enclosed_domain(bodies, [caps[ref] for ref in dict.fromkeys(ports)])
+    elif domain_subtract is not None:
+        _, _, selected, _ = subtract_domain(domain_subtract, sketches, bodies, preview_mode=False)
+        domain = selected["solid"]
+    elif domain_channel is not None:
+        channel = next((body for body in bodies if body.id == domain_channel and body.channel_ports), None)
+        if channel is None:
+            raise ValueError("유체 체적으로 지정한 사행 유로를 찾을 수 없습니다. 생성 피처를 다시 적용하세요.")
+        domain = channel.shape
     live_operations = set(sketch_indices.values())
     for body in bodies:
         live_operations.update(body.operations)
@@ -1034,11 +1236,25 @@ def sketch_face_positions(face):
 
 
 def preview_sketches(sketches, owners):
+    claimed = {}
+    for group in sketches.values():
+        if not group.restored:
+            for sketch_id, region_id in group.combined_sources:
+                claimed.setdefault(sketch_id, set()).add(region_id)
     result = []
     triangle_count, profile_triangle_count, edge_point_count = 0, 0, 0
     for sketch in sketches.values():
+        used = claimed.get(sketch.id, set())
+        if sketch.restored or (sketch.combined_sources and "combined" in used):
+            continue
+        originals = [combined_source(sketch, region_id) for region_id in used]
+        suppressed_entities = {entity_id for source in originals for entity_id in source.entity_ids}
+        hidden_entities = sorted(set(sketch.hidden_entity_ids) | suppressed_entities)
         regions = {}
         for region in sketch.regions.values():
+            if region.id in used or (region.segmented and suppressed_entities.intersection(region.entity_ids)
+                                     and any(faces_overlap(region.face, source.face) for source in originals)):
+                continue
             positions = sketch_face_positions(region.face)
             triangle_count += len(positions) // 9
             if triangle_count > MAX_TRIANGLES:
@@ -1057,6 +1273,8 @@ def preview_sketches(sketches, owners):
 
         profiles = []
         for contour in sketch.contours:
+            if contour.id in used:
+                continue
             region = sketch.regions.get(contour.id)
             if region is not None and region.face is contour.face:
                 positions = regions[contour.id]["positions"]
@@ -1067,10 +1285,13 @@ def preview_sketches(sketches, owners):
                 raise ValueError("스케치 윤곽이 미리보기 한도를 넘었습니다.")
             profiles.append({"id": contour.id, "entityIds": contour.entity_ids, "positions": positions})
 
+        if sketch.combined_sources:
+            profiles = [regions["combined"]]
         result.append({"id": sketch.id, "plane": sketch.plane.data(), "entities": sketch.entities,
+                       "combined": bool(sketch.combined_sources),
                        "profiles": profiles, "regions": list(regions.values()), "body_id": owners.get(sketch.id),
                        "overlapGroups": sketch.overlap_groups,
-                       "hiddenEntityIds": sketch.hidden_entity_ids,
+                       "hiddenEntityIds": hidden_entities,
                        "segments": sketch.segments, "openPoints": sketch.open_points})
     return result
 

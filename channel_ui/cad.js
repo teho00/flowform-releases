@@ -1,4 +1,4 @@
-import { createViewport, formatCount, formatDisplayNumber as formatNumber } from '/cad-view.js';
+import { createViewport, DOMAIN_COMPONENT_PALETTE, formatCount, formatDisplayNumber as formatNumber, formatVolume } from '/cad-view.js';
 import {
   buildSketchChannel, editConnectedSketchCurve, recoverSketchChannels, roundSketchCorner, splitSketchCurve, trimSketchSegment,
 } from '/cad-sketch-tools.js';
@@ -6,6 +6,8 @@ import {
 const byId = (id) => document.getElementById(id);
 const emptyDocument = () => ({version: 1, operations: [], domainCut: null});
 const emptyModel = () => ({part: null, domain: null});
+const serpentineDefaults = {type: 'serpentine', width: 10, length: 10, channel: 1, rib: 1, depth: 1,
+  extension: 2, parallel: 1, turn: 'square', radius: null, port: 'side', portDiameter: null};
 const autosaveKey = 'openfoam-cad-project-v1';
 const historyLimit = 30;
 const stepSizeLimit = 4 * 1024 * 1024;
@@ -46,6 +48,7 @@ let model = emptyModel();
 let past = [];
 let future = [];
 let editIndex = null;
+let serpentineIndex = null;
 let selectedFace = null;
 let activeSketchId = null;
 let draftSketch = null;
@@ -58,6 +61,7 @@ let selectedSketchEntity = null;
 // the last one, used by tools that act on a single curve.
 let selectedSketchEntities = [];
 let activeSketchRegion = null;
+let selectedSketchRegions = [];
 let channelSelection = null;
 let sketchToolTarget = null;
 let invalidFeatureIndex = null;
@@ -82,6 +86,15 @@ let previewInFlight = false;
 let previewStartedAt = -Infinity;
 let previewPending = null;
 let previewKey = '';
+let domainSubtractDraft = null;
+let domainSubtractPreview = null;
+let domainSubtractError = '';
+let domainSubtractGeneration = 0;
+let domainSubtractTimer = null;
+let domainSubtractInFlight = false;
+let domainSubtractPending = null;
+let domainSubtractKey = '';
+let domainSubtractDragging = false;
 
 function showMessage(message) {
   byId('cad-message').textContent = message;
@@ -100,6 +113,8 @@ function enableModelTools() {
   }
   for (const id of ['tool-cut', 'tool-move', 'export-part']) byId(id).disabled = disabled || !hasPart;
   byId('new-project').disabled = disabled || !hasOperations;
+  byId('serpentine-tool').disabled = disabled || !viewport;
+  for (const element of byId('serpentine-form').elements) element.disabled = disabled;
   byId('save-project').disabled = busy || !hasOperations;
   byId('export-domain').disabled = disabled || !hasDomain;
   byId('open-flow').disabled = disabled || !hasDomain;
@@ -116,7 +131,10 @@ function enableModelTools() {
   byId('new-sketch-face').disabled = disabled || !viewport || Boolean(activeSketchId) || !selectedSketchPlane();
   document.querySelector('[data-sketch-tool="project"]').disabled = disabled || !viewport || !hasPart;
   byId('pull-mode').disabled = disabled || !viewport || Boolean(activeSketchId);
+  syncDomainSubtractControls();
   byId('merge-sketch-overlaps').disabled = disabled || !mergeableSketchGroups().length;
+  byId('combine-sketch-regions').disabled = disabled || selectedSketchRegions.length < 2;
+  byId('restore-sketch-regions').disabled = disabled || !selectedCombination();
   byId('delete-element').disabled = disabled || !(selectedSketchEntity || activeSketchRegion || selectedTreeNode);
   byId('view-origin').disabled = !viewport;
   for (const control of byId('direct-form').elements) control.disabled = disabled;
@@ -162,15 +180,15 @@ function renderModelInfo() {
   const {part, domain} = model;
   byId('part-state').textContent = part ? '부품' : '빈 모델';
   byId('part-solids').textContent = part ? formatCount(part.solids) : '—';
-  byId('part-volume').textContent = part ? `${formatNumber(part.volume)} mm³` : '—';
+  byId('part-volume').textContent = part ? formatVolume(part.volume) : '—';
   byId('part-bounds').textContent = part
     ? `${part.bounds.slice(3).map((maximum, axis) => formatNumber(maximum - part.bounds[axis])).join(' × ')} mm`
     : '—';
   byId('layer-picker').hidden = !domain;
   byId('domain-volume').hidden = !part && !domain;
   byId('clear-domain').hidden = !domain;
-  byId('domain-volume').textContent = domain ? `유체 체적 ${formatNumber(domain.volume)} mm³`
-    : '내부 공간을 추출하거나 트리에서 절삭 피처를 유체 체적으로 지정하세요.';
+  byId('domain-volume').textContent = domain ? `유체 체적 ${formatVolume(domain.volume)}`
+    : '내부 공간 추출, 영역 끌기의 유체 체적 만들기 또는 절삭 피처로 유체 체적을 지정하세요.';
   byId('empty-state').hidden = Boolean(part) || Boolean(activeSketchId) ||
     Boolean(model.sketches?.some((sketch) => sketch.entities.length)) || drawing || depthActive;
 }
@@ -180,9 +198,11 @@ function isPullCut(operation) {
 }
 
 function featureTitle(operation) {
+  if (operation.type === 'serpentine') return operation.turn === 'curved' ? '사행 유로 · 곡률 턴' : '사행 유로 · 직각 턴';
   if (operation.type === 'import') return operation.name || 'STEP 솔리드';
   if (operation.type === 'move') return '부품 이동';
   if (operation.type === 'sketch') return `스케치 · ${operation.entities.length}개 요소`;
+  if (operation.type === 'sketchCombine') return '병합 스케치 영역';
   if (operation.type === 'pull') return isPullCut(operation) ? '스케치 절삭' : '스케치 돌출';
   if (operation.type === 'face_edit') return '면 밀기·당기기';
   if (operation.type === 'cylinder_edit') return '원통 치수 변경';
@@ -413,7 +433,8 @@ function renderFeatures() {
   const visible = operations.map((_, index) => index).filter((index) => {
     const operation = operations[index];
     return !deleted.has(index) && operation.type !== 'delete_body' &&
-      (operation.type !== 'sketch' || operation.entities.length > 0);
+      (operation.type !== 'sketch' || operation.entities.length > 0) &&
+      (operation.type !== 'sketchCombine' || !operation.restored);
   });
   const visibleSet = new Set(visible);
   const sketchNames = new Map(visible.filter((index) => operations[index].type === 'sketch')
@@ -478,10 +499,11 @@ function sketchNormal({x, y}) {
   ];
 }
 
-function sameSketchPlane(first, second) {
+function sameSketchPlane(first, second, eitherSide = false) {
   const dot = (a, b) => a.reduce((total, value, index) => total + value * b[index], 0);
   const direction = sketchNormal(first);
-  return dot(direction, sketchNormal(second)) >= 1 - 1e-8 &&
+  const alignment = dot(direction, sketchNormal(second));
+  return (eitherSide ? Math.abs(alignment) : alignment) >= 1 - 1e-8 &&
     Math.abs(dot(direction, second.origin.map((value, index) => value - first.origin[index]))) <= sketchJoinTolerance;
 }
 
@@ -562,7 +584,8 @@ function sketchHint() {
   if (sketchTool === 'point') return '평면을 클릭해 점을 놓으세요.';
   if (sketchTool === 'line') return '두 점을 클릭하거나 드래그하세요. 그리는 중 숫자 또는 Space로 치수를 입력합니다.';
   if (sketchTool !== 'select') return `${sketchLabels[sketchTool]}의 두 기준점을 정하세요. 그리는 중 숫자 또는 Space로 치수를 입력합니다.`;
-  if (activeSketchId) return '영역 안쪽을 끌어 스케치를 옮기고 윤곽선을 끌어 치수를 바꾸세요. 겹친 스케치는 목록에서도 선택할 수 있습니다.';
+  if (activeSketchId) return 'Ctrl+클릭으로 영역 추가·해제 · I로 병합 · Shift+I로 원본 복원';
+  if (pullMode === 'domain-subtract') return '제외할 파트를 체크한 뒤 닫힌 스케치 영역을 위아래로 끌거나 오른쪽 패널에 거리를 입력하세요.';
   if (model.sketches?.some((sketch) => sketch.regions?.length)) return '스케치 영역을 끌어 돌출·결합 또는 절삭을 적용하세요.';
   if (model.part) return '면을 끌어 크기를 바꾸거나 모서리를 안쪽으로 끌어 필렛을 적용하세요. 두 번 클릭하면 치수를 입력할 수 있습니다.';
   return '왼쪽 아래 삼축에서 기준면을 선택하거나, 3D 평면 면에서 스케치를 시작하세요.';
@@ -584,35 +607,50 @@ function syncSketchViewport() {
       pulledRegionIds: pulledRegions.get(entry.id) ?? [], editableChannels: editableChannels(operation)};
   });
   if (draftSketch) sketches.push(draftSketch);
-  viewport.setSketchWorkspace({sketches, activeId: activeSketchId, activeRegion: activeSketchRegion,
+  const current = currentSketch();
+  const visible = current ? sketches.filter(entry => sameSketchPlane(current.plane, entry.plane, true)) : sketches;
+  viewport.setSketchWorkspace({sketches: visible, activeId: activeSketchId, activeRegion: activeSketchRegion,
     tool: sketchTool, pullMode, selectedEntity: selectedSketchEntity, selectedEntities: selectedSketchEntities,
+    selectedRegions: selectedSketchRegions,
     toolTarget: sketchToolTarget, channelSelection});
+}
+
+function sameRegion(first, second) {
+  return first.sketch === second.sketch && first.region === second.region;
 }
 
 function syncProfileSelection() {
   for (const button of byId('sketch-profile-list').querySelectorAll('button')) {
-    button.setAttribute('aria-pressed', String(button.dataset.profileId === activeSketchRegion));
+    const ref = {sketch: button.dataset.sketchId, region: button.dataset.profileId};
+    const picked = selectedSketchRegions.some(item => sameRegion(item, ref)) ||
+      (ref.sketch === activeSketchId && ref.region === activeSketchRegion);
+    button.setAttribute('aria-pressed', String(picked));
   }
 }
 
 function renderSketchProfiles(sketch) {
-  const profiles = sketch?.profiles ?? [];
-  if (!profiles.some((profile) => profile.id === activeSketchRegion)) activeSketchRegion = null;
-  const entries = profiles.map((profile, index) => {
+  const sketches = (model.sketches ?? []).filter(entry => sketch && sameSketchPlane(sketch.plane, entry.plane, true));
+  if (!sketch?.profiles?.some(profile => profile.id === activeSketchRegion)) activeSketchRegion = null;
+  const names = new Map(documentState.operations.filter(command => command.type === 'sketch')
+    .map((command, index) => [command.id, treeName({kind:'sketch', id: command.id}, '스케치 ' + (index + 1))]));
+  const entries = sketches.flatMap(entry => (entry.profiles ?? []).map((profile, index) => {
     const item = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
     button.dataset.profileId = profile.id;
-    button.textContent = `스케치 ${index + 1}`;
-    button.onclick = () => {
+    button.dataset.sketchId = entry.id;
+    const label = entry.combined ? '병합 영역' : (names.get(entry.id) ?? '스케치');
+    button.textContent = entry.profiles.length > 1 ? label + ' · 영역 ' + (index + 1) : label;
+    button.onclick = event => {
       if (sketchTool !== 'select' && sketchTool !== 'move') chooseSketchTool('select');
-      onSketchSelect({kind: 'region', sketch: sketch.id, region: profile.id});
+      onSketchSelect({kind: 'region', sketch: entry.id, region: profile.id},
+        {toggle: event.ctrlKey || event.metaKey || event.shiftKey});
     };
     item.append(button);
     return item;
-  });
+  }));
   byId('sketch-profile-list').replaceChildren(...entries);
-  byId('sketch-profiles').hidden = !profiles.length;
+  byId('sketch-profiles').hidden = !entries.length;
   syncProfileSelection();
 }
 
@@ -688,12 +726,15 @@ function renderSketchWorkspace() {
   byId('sketch-edit-tools').hidden = !editing;
   const command = sketch && documentState.operations[sketchOperationIndex(sketch.id)];
   byId('sketch-merge-info').hidden = !command?.mergeRegions?.length;
-  byId('sketch-instructions').textContent = sketchHint();
+  updateSelectionHint();
   byId('sketch-mode').hidden = editing;
   byId('sketch-move').hidden = !editing;
   byId('finish-sketch').hidden = !editing;
   byId('pull-mode-field').hidden = editing;
+  if (editing && domainSubtractPreview) clearDomainSubtractPreview(false);
+  renderDomainSubtractPanel();
   byId('merge-sketch-overlaps').hidden = !editing;
+  byId('combine-sketch-regions').hidden = byId('restore-sketch-regions').hidden = !editing;
   for (const button of document.querySelectorAll('[data-sketch-tool]')) {
     button.setAttribute('aria-pressed', String(editing && button.dataset.sketchTool === sketchTool));
   }
@@ -714,6 +755,7 @@ function setSketchInteraction(id, nextTool = 'select', draft = null) {
   if (id !== activeSketchId || !['select', 'move'].includes(nextTool)) {
     selectedSketchEntity = null;
     selectedSketchEntities = [];
+    selectedSketchRegions = [];
     activeSketchRegion = null;
   }
   selectedTreeNode = null;
@@ -1071,7 +1113,16 @@ function onSketchSelect(target, options = {}) {
   selectedTreeNode = null;
   const isRegion = target?.kind === 'region';
   if (options.toggle && !target) return;
-  activeSketchRegion = isRegion && target.sketch === activeSketchId ? target.region : null;
+  if (isRegion) {
+    const ref = {sketch: target.sketch, region: target.region};
+    const picked = selectedSketchRegions.some(item => sameRegion(item, ref));
+    selectedSketchRegions = !options.toggle ? [ref]
+      : picked ? selectedSketchRegions.filter(item => !sameRegion(item, ref)) : [...selectedSketchRegions, ref];
+  } else {
+    selectedSketchRegions = [];
+  }
+  const only = selectedSketchRegions.length === 1 ? selectedSketchRegions[0] : null;
+  activeSketchRegion = only && only.sketch === activeSketchId ? only.region : null;
   if (isRegion || !target) {
     selectedSketchEntities = [];
   } else if (options.toggle) {
@@ -1099,6 +1150,7 @@ function onSketchSelectMany(sketchId, entityIds, additive = false) {
   if (busy || !ready || sketchId !== activeSketchId) return;
   selectedTreeNode = null;
   activeSketchRegion = null;
+  selectedSketchRegions = [];
   const picked = entityIds.map((entityId) => ({sketchId, entityId}));
   const kept = additive ? selectedSketchEntities.filter((item) => item.sketchId === sketchId && !item.overlapRegion
     && !entityIds.includes(item.entityId)) : [];
@@ -1113,9 +1165,11 @@ function onSketchSelectMany(sketchId, entityIds, additive = false) {
 
 function updateSelectionHint() {
   const count = selectedSketchEntities.length;
-  byId('sketch-instructions').textContent = count > 1
-    ? `곡선 ${count}개 선택 · Delete로 삭제 · Ctrl/Shift+클릭으로 추가·제외 · 빈 곳 클릭으로 해제`
-    : sketchHint();
+  const regions = selectedSketchRegions.length;
+  byId('sketch-instructions').textContent = regions > 1
+    ? '영역 ' + regions + '개 선택 · I로 병합 · Ctrl+클릭으로 추가·제외'
+    : count > 1 ? '곡선 ' + count + '개 선택 · Delete로 삭제 · Ctrl/Shift+클릭으로 추가·제외'
+      : sketchHint();
 }
 
 function onSketchMove(sketchId, regionId, dx, dy) {
@@ -1157,10 +1211,37 @@ function mergeSketchOverlaps(region = null) {
   return changeDocument({...documentState, operations}, 'edit', {id: sketch.id, tool: 'select'});
 }
 
+function selectedCombination() {
+  const [ref] = selectedSketchRegions;
+  return selectedSketchRegions.length === 1 && ref.region === 'combined'
+    ? documentState.operations.find(command => command.type === 'sketchCombine' && command.id === ref.sketch && !command.restored)
+    : null;
+}
+
+function combineSelectedRegions() {
+  if (busy || !ready || !activeSketchId || selectedSketchRegions.length < 2) return false;
+  const sources = [...selectedSketchRegions].sort((a, b) => Number(b.sketch === activeSketchId) - Number(a.sketch === activeSketchId));
+  const id = 'combined-' + crypto.randomUUID();
+  const operations = [...documentState.operations, {type: 'sketchCombine', id, sources}];
+  return changeDocument({...documentState, operations}, 'edit',
+    {id: activeSketchId, tool: 'select', regions: [{sketch: id, region: 'combined'}]});
+}
+
+function restoreSelectedRegions() {
+  const combined = selectedCombination();
+  if (busy || !ready || !activeSketchId || !combined) return false;
+  const index = documentState.operations.indexOf(combined);
+  const hasPull = documentState.operations.some(command => command.type === 'pull' && command.sketch === combined.id);
+  const next = hasPull
+    ? {...documentState, operations: documentState.operations.map(command =>
+      command === combined ? {...command, restored: true} : command)}
+    : withoutOperations(documentState, new Set([index]));
+  return changeDocument(next, 'edit', {id: activeSketchId, tool: 'select', regions: combined.sources});
+}
+
 function withoutOperations(state, removed, operations = state.operations) {
-  const sketchIds = new Set([...removed]
-    .filter((index) => operations[index]?.type === 'sketch')
-    .map((index) => operations[index].id));
+  const isSketch = operation => ['sketch', 'sketchCombine'].includes(operation?.type);
+  const sketchIds = new Set([...removed].filter(index => isSketch(operations[index])).map(index => operations[index].id));
   const newIndices = new Map();
   // Body IDs encode the operation that first produced the solid and its ordinal.
   const remapBody = (id) => {
@@ -1171,13 +1252,27 @@ function withoutOperations(state, removed, operations = state.operations) {
   };
   const retained = [];
   for (const [index, operation] of operations.entries()) {
-    if (removed.has(index) || (operation.type === 'pull' && sketchIds.has(operation.sketch))) continue;
+    const lostSource = operation.type === 'sketchCombine' && operation.sources.some(source => sketchIds.has(source.sketch));
     const body = operation.body && remapBody(operation.body);
-    if (operation.body && !body) continue;
+    if (removed.has(index) || lostSource || (operation.body && !body) ||
+        (operation.type === 'pull' && sketchIds.has(operation.sketch))) {
+      if (isSketch(operation)) sketchIds.add(operation.id);
+      continue;
+    }
     newIndices.set(index, retained.length);
     retained.push(body !== operation.body ? {...operation, body} : operation);
   }
   const next = {...state, operations: retained, domainCut: newIndices.get(state.domainCut) ?? null};
+  if (state.domainSerpentine) next.domainSerpentine = remapBody(state.domainSerpentine);
+  if (state.domainSubtract) {
+    const sub = state.domainSubtract;
+    if (sketchIds.has(sub.sketch)) {
+      next.domainSubtract = null;
+    } else {
+      const excludeBodies = (sub.excludeBodies ?? []).map(remapBody).filter((id) => id !== null);
+      next.domainSubtract = {...sub, excludeBodies};
+    }
+  }
   if (state.names) {
     const sketches = Object.entries(state.names.sketches ?? {}).filter(([id]) => !sketchIds.has(id));
     const bodies = Object.entries(state.names.bodies ?? {})
@@ -1225,7 +1320,9 @@ function deleteSketchGeometry() {
   if (command.mergeRegions) operations[index].mergeRegions = command.mergeRegions.filter((id) => !affectedProfiles.has(id));
   const removed = new Set();
   for (const [step, operation] of operations.entries()) {
-    if (operation.type === 'pull' && operation.sketch === sketchId && affectedProfiles.has(operation.region)) removed.add(step);
+    const affected = source => source.sketch === sketchId && affectedProfiles.has(source.region);
+    if ((operation.type === 'pull' && affected(operation)) ||
+        (operation.type === 'sketchCombine' && operation.sources.some(affected))) removed.add(step);
   }
   const next = removed.size ? withoutOperations(documentState, removed, operations) : {...documentState, operations};
   return changeDocument(next, 'edit', {id: sketchId, tool: 'select', region: null});
@@ -1274,7 +1371,9 @@ function directDocument(operation) {
     if (!model.bodies?.some((part) => part.id === command.body)) return null;
   } else return null;
   operations.push(command);
-  return {...documentState, operations};
+  const next = {...documentState, operations};
+  if (command.type === 'delete_body' && command.body === next.domainSerpentine) next.domainSerpentine = null;
+  return next;
 }
 
 function clearDirectPreview() {
@@ -1311,7 +1410,399 @@ async function updateDirectPreview() {
   }
 }
 
+function domainSubtractRgba(index, selected, single) {
+  if (single || selected) return 'rgb(48, 199, 173)';
+  const [r, g, b] = DOMAIN_COMPONENT_PALETTE[index % DOMAIN_COMPONENT_PALETTE.length];
+  return `rgb(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)})`;
+}
+
+function availableSketchRegions() {
+  const sketchNames = new Map(documentState.operations.filter((op) => op.type === 'sketch')
+    .map((op, index) => [op.id, treeName({kind: 'sketch', id: op.id}, `스케치 ${index + 1}`)]));
+  const items = [];
+  for (const sketch of model.sketches ?? []) {
+    const regions = sketch.regions ?? [];
+    const base = sketch.combined ? '병합 스케치' : (sketchNames.get(sketch.id) ?? '스케치');
+    regions.forEach((region, index) => {
+      items.push({
+        key: `${sketch.id}::${region.id}`,
+        sketch: sketch.id,
+        region: region.id,
+        label: regions.length > 1 ? `${base} · 영역 ${index + 1}` : base,
+      });
+    });
+  }
+  return items;
+}
+
+function ensureDomainSubtractDraft() {
+  const bodies = model.bodies ?? [];
+  const bodyIds = new Set(bodies.map((part) => part.id));
+  const regions = availableSketchRegions();
+  if (!domainSubtractDraft) {
+    const saved = documentState.domainSubtract;
+    if (saved) {
+      domainSubtractDraft = {
+        sketch: saved.sketch ?? null,
+        region: saved.region ?? null,
+        distance: Number.isFinite(saved.distance) ? saved.distance : null,
+        excludeBodies: (saved.excludeBodies ?? []).filter((id) => bodyIds.has(id)),
+        component: saved.component ?? null,
+      };
+    } else {
+      const defaultRegion = regions.length === 1 ? regions[0] : null;
+      const defaultBody = selectedBodyId && bodyIds.has(selectedBodyId) ? selectedBodyId : bodies[0]?.id;
+      domainSubtractDraft = {
+        sketch: defaultRegion?.sketch ?? null,
+        region: defaultRegion?.region ?? null,
+        distance: null,
+        excludeBodies: defaultBody ? [defaultBody] : [],
+        component: null,
+      };
+    }
+  } else {
+    domainSubtractDraft.excludeBodies = domainSubtractDraft.excludeBodies.filter((id) => bodyIds.has(id));
+    if (domainSubtractDraft.sketch && domainSubtractDraft.region &&
+        !regions.some((item) => item.sketch === domainSubtractDraft.sketch && item.region === domainSubtractDraft.region)) {
+      domainSubtractDraft.sketch = null;
+      domainSubtractDraft.region = null;
+    }
+    if (!domainSubtractDraft.sketch && regions.length === 1) {
+      domainSubtractDraft.sketch = regions[0].sketch;
+      domainSubtractDraft.region = regions[0].region;
+    }
+  }
+  return domainSubtractDraft;
+}
+
+function domainSubtractDocument(spec) {
+  return {...documentState, domainCut: null, domainPorts: null, domainSubtract: spec, domainSerpentine: null};
+}
+
+function currentDomainSubtractSpec(override = null) {
+  const draft = ensureDomainSubtractDraft();
+  const sketch = override?.sketch ?? draft.sketch;
+  const region = override?.region ?? draft.region;
+  const distance = override?.distance !== undefined ? override.distance : draft.distance;
+  const excludeBodies = override?.excludeBodies ?? draft.excludeBodies;
+  const component = override?.component !== undefined ? override.component : draft.component;
+  return {sketch, region, distance, excludeBodies, ...(component ? {component} : {})};
+}
+
+function clearDomainSubtractPreview(resetDraft = false) {
+  domainSubtractGeneration++;
+  clearTimeout(domainSubtractTimer);
+  domainSubtractTimer = null;
+  domainSubtractPending = null;
+  domainSubtractKey = '';
+  domainSubtractPreview = null;
+  domainSubtractError = '';
+  domainSubtractDragging = false;
+  if (resetDraft) domainSubtractDraft = null;
+  viewport?.setDomainSubtractPreview?.(null);
+  updateSection();
+}
+
+function syncDomainSubtractControls() {
+  const panel = byId('domain-subtract-panel');
+  const disabled = !ready || busy;
+  if (!panel) return;
+  for (const control of panel.querySelectorAll('input, select, button')) {
+    if (control.id === 'domain-subtract-apply') continue;
+    control.disabled = disabled;
+  }
+  const hasComponents = Boolean(domainSubtractPreview?.components?.length);
+  const single = domainSubtractPreview?.components?.length === 1;
+  const selectedId = single ? domainSubtractPreview.components[0].id : domainSubtractPreview?.selectedComponent;
+  const canApply = !disabled && hasComponents && !domainSubtractError && !domainSubtractPreview.requiresSelection && Boolean(selectedId);
+  byId('domain-subtract-apply').disabled = !canApply;
+}
+
+function renderDomainSubtractPanel() {
+  const panel = byId('domain-subtract-panel');
+  if (!panel) return;
+  const show = pullMode === 'domain-subtract' && !activeSketchId;
+  panel.hidden = !show;
+  if (!show) return;
+
+  const draft = ensureDomainSubtractDraft();
+  const regions = availableSketchRegions();
+  const regionSelect = byId('domain-subtract-region');
+  const placeholder = new Option(regions.length ? '스케치 영역 선택' : '닫힌 스케치 영역 없음', '');
+  placeholder.disabled = true;
+  regionSelect.replaceChildren(placeholder, ...regions.map((item) => new Option(item.label, item.key)));
+  const activeKey = draft.sketch && draft.region ? `${draft.sketch}::${draft.region}` : '';
+  regionSelect.value = regions.some((item) => item.key === activeKey) ? activeKey : '';
+
+  const distanceInput = byId('domain-subtract-distance');
+  if (document.activeElement !== distanceInput) {
+    distanceInput.value = Number.isFinite(draft.distance) ? displayedDimension(draft.distance) : '';
+  }
+
+  const bodiesContainer = byId('domain-subtract-bodies');
+  const bodies = model.bodies ?? [];
+  if (!bodies.length) {
+    const empty = document.createElement('p');
+    empty.className = 'secondary';
+    empty.textContent = '제외할 3D 파트가 없습니다. 먼저 파트를 만들거나 STEP을 가져오세요.';
+    bodiesContainer.replaceChildren(empty);
+  } else {
+    const checked = new Set(draft.excludeBodies);
+    bodiesContainer.replaceChildren(...bodies.map((part, index) => {
+      const label = document.createElement('label');
+      label.className = 'domain-subtract-item';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = part.id;
+      box.checked = checked.has(part.id);
+      box.onchange = () => {
+        const current = new Set(ensureDomainSubtractDraft().excludeBodies);
+        if (box.checked) current.add(part.id);
+        else current.delete(part.id);
+        domainSubtractDraft.excludeBodies = [...current];
+        domainSubtractDraft.component = null;
+        requestDomainSubtractPreview(null, true);
+      };
+      const name = document.createElement('span');
+      name.textContent = treeName({kind: 'body', id: part.id}, `파트 ${index + 1}`);
+      const meta = document.createElement('span');
+      meta.className = 'item-meta';
+      meta.textContent = formatVolume(part.volume);
+      label.append(box, name, meta);
+      return label;
+    }));
+  }
+
+  const componentsWrap = byId('domain-subtract-components-wrap');
+  const componentsContainer = byId('domain-subtract-components');
+  const components = domainSubtractPreview?.components ?? [];
+  componentsWrap.hidden = components.length < 2;
+  if (components.length >= 2) {
+    componentsContainer.replaceChildren(...components.map((item, index) => {
+      const label = document.createElement('label');
+      label.className = 'domain-subtract-item';
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'domain-subtract-component';
+      radio.value = item.id;
+      radio.checked = domainSubtractPreview.selectedComponent === item.id;
+      radio.onchange = () => selectDomainSubtractComponent(item.id);
+      const swatch = document.createElement('i');
+      swatch.className = 'component-swatch';
+      swatch.style.background = domainSubtractRgba(index, radio.checked, false);
+      swatch.setAttribute('aria-hidden', 'true');
+      const name = document.createElement('span');
+      name.textContent = `유체 공간 ${index + 1}`;
+      const meta = document.createElement('span');
+      meta.className = 'item-meta';
+      meta.textContent = formatVolume(item.volume);
+      const centerText = item.center.map((value) => formatNumber(Math.abs(value) < 1e-9 ? 0 : value)).join(', ');
+      label.title = `중심 (${centerText}) mm`;
+      label.append(radio, swatch, name, meta);
+      return label;
+    }));
+  } else {
+    componentsContainer.replaceChildren();
+  }
+
+  const summaryNode = byId('domain-subtract-summary');
+  if (domainSubtractPreview && !domainSubtractError) {
+    const prismVolume = formatVolume(domainSubtractPreview.prism?.volume);
+    if (components.length === 1) {
+      summaryNode.textContent = `외곽 부피 ${prismVolume} · 유체 체적 ${formatVolume(components[0].volume)}`;
+    } else {
+      const chosen = components.find((item) => item.id === domainSubtractPreview.selectedComponent);
+      summaryNode.textContent = chosen
+        ? `외곽 부피 ${prismVolume} · ${components.length}개 공간 중 선택됨 (${formatVolume(chosen.volume)})`
+        : `외곽 부피 ${prismVolume} · 유체 공간이 ${components.length}개로 나뉘었습니다. 해석할 공간 하나를 선택하세요.`;
+    }
+    summaryNode.hidden = false;
+  } else {
+    summaryNode.textContent = '';
+    summaryNode.hidden = true;
+  }
+
+  const errorNode = byId('domain-subtract-error');
+  const errorText = domainSubtractError || domainSubtractPreview?.warning || '';
+  errorNode.textContent = errorText;
+  errorNode.hidden = !errorText;
+  syncDomainSubtractControls();
+}
+
+function selectDomainSubtractComponent(componentId) {
+  if (!domainSubtractPreview) return;
+  const match = domainSubtractPreview.components.find((item) => item.id === componentId);
+  if (!match) return;
+  ensureDomainSubtractDraft().component = componentId;
+  domainSubtractPreview = {
+    ...domainSubtractPreview,
+    selectedComponent: componentId,
+    requiresSelection: false,
+    warning: null,
+  };
+  viewport?.setDomainSubtractPreview?.(domainSubtractPreview);
+  renderDomainSubtractPanel();
+}
+
+function scheduleDomainSubtractPreview(documentPayload, immediate = false) {
+  domainSubtractPending = documentPayload;
+  if (domainSubtractInFlight) return;
+  clearTimeout(domainSubtractTimer);
+  const delay = immediate ? 0 : Math.max(0, previewInterval - (performance.now() - previewStartedAt));
+  domainSubtractTimer = setTimeout(flushDomainSubtractPreview, delay);
+}
+
+async function flushDomainSubtractPreview() {
+  domainSubtractTimer = null;
+  const payload = domainSubtractPending;
+  if (!payload) return;
+  domainSubtractPending = null;
+  domainSubtractInFlight = true;
+  previewStartedAt = performance.now();
+  const generation = domainSubtractGeneration;
+  try {
+    const result = await (await responseFor('/api/cad/domain-subtract-preview', payload)).json();
+    if (generation !== domainSubtractGeneration) return;
+    domainSubtractPreview = result;
+    domainSubtractError = '';
+    if (domainSubtractDraft) {
+      domainSubtractDraft.component = result.components.length > 1 ? result.selectedComponent : null;
+    }
+    viewport?.setDomainSubtractPreview?.(result);
+    updateSection();
+    renderDomainSubtractPanel();
+  } catch (error) {
+    if (generation !== domainSubtractGeneration) return;
+    domainSubtractPreview = null;
+    domainSubtractError = error.message;
+    viewport?.setDomainSubtractPreview?.(null);
+    updateSection();
+    renderDomainSubtractPanel();
+  } finally {
+    domainSubtractInFlight = false;
+    if (domainSubtractPending) scheduleDomainSubtractPreview(domainSubtractPending, false);
+  }
+}
+
+function requestDomainSubtractPreview(override = null, immediate = false) {
+  if (busy || !ready || activeSketchId || pullMode !== 'domain-subtract') return;
+  const spec = currentDomainSubtractSpec(override);
+  const hasDistance = Number.isFinite(spec.distance);
+  if (!spec.sketch || !spec.region) {
+    domainSubtractGeneration++;
+    domainSubtractPreview = null;
+    domainSubtractError = hasDistance ? '돌출할 닫힌 스케치 영역을 선택하거나 드래그하세요.' : '';
+    domainSubtractKey = '';
+    viewport?.setDomainSubtractPreview?.(null);
+    updateSection();
+    renderDomainSubtractPanel();
+    return;
+  }
+  if (!hasDistance) {
+    domainSubtractGeneration++;
+    domainSubtractPreview = null;
+    domainSubtractError = '';
+    domainSubtractKey = '';
+    viewport?.setDomainSubtractPreview?.(null);
+    updateSection();
+    renderDomainSubtractPanel();
+    return;
+  }
+  if (Math.abs(spec.distance) < minimumCadDimension) {
+    domainSubtractGeneration++;
+    domainSubtractPreview = null;
+    domainSubtractError = `유체 체적 돌출 거리의 크기는 ${minimumCadDimension} mm 이상이어야 합니다.`;
+    domainSubtractKey = '';
+    viewport?.setDomainSubtractPreview?.(null);
+    updateSection();
+    renderDomainSubtractPanel();
+    return;
+  }
+  if (!spec.excludeBodies.length) {
+    domainSubtractGeneration++;
+    domainSubtractPreview = null;
+    domainSubtractError = '유체 체적에서 제외할 파트를 하나 이상 선택하세요.';
+    domainSubtractKey = '';
+    viewport?.setDomainSubtractPreview?.(null);
+    updateSection();
+    renderDomainSubtractPanel();
+    return;
+  }
+  const key = JSON.stringify(spec);
+  if (key === domainSubtractKey && (domainSubtractPreview || domainSubtractError)) return;
+  domainSubtractKey = key;
+  domainSubtractGeneration++;
+  scheduleDomainSubtractPreview(domainSubtractDocument(spec), immediate);
+}
+
+function stageDomainSubtract({sketch, region, distance}) {
+  const draft = ensureDomainSubtractDraft();
+  const changedRegion = draft.sketch !== sketch || draft.region !== region || draft.distance !== distance;
+  draft.sketch = sketch;
+  draft.region = region;
+  draft.distance = distance;
+  if (changedRegion) draft.component = null;
+  renderDomainSubtractPanel();
+  requestDomainSubtractPreview(null, true);
+}
+
+async function applyDomainSubtract() {
+  if (busy || !ready || !domainSubtractPreview || domainSubtractError || domainSubtractPreview.requiresSelection) return false;
+  const draft = ensureDomainSubtractDraft();
+  const single = domainSubtractPreview.components.length === 1;
+  const component = single ? null : domainSubtractPreview.selectedComponent;
+  if (!single && !component) return false;
+  const spec = {
+    sketch: draft.sketch,
+    region: draft.region,
+    distance: draft.distance,
+    excludeBodies: [...draft.excludeBodies],
+    ...(component ? {component} : {}),
+  };
+  const ok = await changeDocument(domainSubtractDocument(spec), 'edit', {id: null, tool: 'select'});
+  if (ok) {
+    pullMode = 'auto';
+    byId('pull-mode').value = 'auto';
+    renderSketchWorkspace();
+  }
+  return ok;
+}
+
+function cancelDomainSubtract() {
+  clearDomainSubtractPreview(true);
+  pullMode = 'auto';
+  byId('pull-mode').value = 'auto';
+  renderSketchWorkspace();
+}
+
 function onDirectPreview(operation) {
+  if (operation?.type === 'pull' && operation.mode === 'domain-subtract') {
+    if (busy || !ready || activeSketchId) return;
+    domainSubtractDragging = true;
+    const draft = ensureDomainSubtractDraft();
+    const distanceInput = byId('domain-subtract-distance');
+    if (document.activeElement !== distanceInput) distanceInput.value = displayedDimension(operation.distance);
+    requestDomainSubtractPreview({
+      sketch: operation.sketch,
+      region: operation.region,
+      distance: operation.distance,
+      excludeBodies: draft.excludeBodies,
+      component: null,
+    }, false);
+    return;
+  }
+  if (!operation && domainSubtractDragging) {
+    domainSubtractDragging = false;
+    if (domainSubtractDraft && Number.isFinite(domainSubtractDraft.distance)) {
+      domainSubtractKey = '';
+      renderDomainSubtractPanel();
+      requestDomainSubtractPreview(null, true);
+    } else {
+      clearDomainSubtractPreview(false);
+      renderDomainSubtractPanel();
+    }
+    return;
+  }
   if (!operation || busy || !ready || activeSketchId) return clearDirectPreview();
   const key = JSON.stringify(operation);
   if (key === previewKey) return;
@@ -1330,6 +1821,11 @@ function onDirectCommit(operation) {
 }
 
 function onSketchPull(sketchId, regionId, distance, bodyId, mode = pullMode) {
+  if (mode === 'domain-subtract') {
+    domainSubtractDragging = false;
+    stageDomainSubtract({sketch: sketchId, region: regionId, distance});
+    return true;
+  }
   return onDirectCommit({type: 'pull', sketch: sketchId, region: regionId, distance, body: bodyId || undefined, mode});
 }
 
@@ -1679,9 +2175,90 @@ function setTool(name, options = {}) {
   enableModelTools();
 }
 
+function closeSerpentine() {
+  byId('serpentine-form').hidden = true;
+  byId('serpentine-tool').setAttribute('aria-expanded', 'false');
+  serpentineIndex = null;
+}
+
+function serpentineInput() {
+  const controls = byId('serpentine-form').elements;
+  const numbers = ['width', 'length', 'channel', 'rib', 'depth', 'extension', 'parallel'];
+  const operation = Object.fromEntries(numbers.map(key => [key, controls.namedItem(key).valueAsNumber]));
+  const radius = controls.namedItem('radius').valueAsNumber;
+  const port = controls.namedItem('port').value;
+  const portDiameter = controls.namedItem('portDiameter').valueAsNumber;
+  return {type: 'serpentine', ...operation, turn: controls.namedItem('turn').value, radius: Number.isFinite(radius) ? radius : null,
+    port, portDiameter: port === 'hole' && Number.isFinite(portDiameter) ? portDiameter : null};
+}
+
+function showSerpentineCount() {
+  const {length, channel, rib, parallel, turn, port} = serpentineInput();
+  const curved = turn === 'curved';
+  const hole = port === 'hole';
+  byId('serpentine-hole-field').hidden = byId('serpentine-hole-note').hidden = !hole;
+  byId('serpentine-extension-label').textContent = hole ? 'Hole Length (관통 구멍 길이, mm)' : 'Port Extension (입·출구 연장, mm)';
+  byId('serpentine-radius-field').hidden = byId('serpentine-radius-note').hidden = !curved;
+  const radius = byId('serpentine-form').elements.namedItem('radius');
+  radius.placeholder = channel > 0 && rib > 0 ? formatNumber((channel + rib) / 2) : '';
+  // Match cad_serpentine.channel_dimensions, including the odd row count for opposite common headers.
+  let rows = 0;
+  if (length > 0 && channel > 0 && rib > 0 && Number.isInteger(parallel) && parallel > 0) {
+    const slots = Math.floor((length + rib) / (channel + rib) + 1e-10);
+    rows = Math.floor(slots / parallel);
+    if (parallel > 1 && rows % 2 === 0) rows--;
+  }
+  byId('serpentine-count').textContent = rows > 0
+    ? (parallel === 1 ? rows + '줄' : rows * parallel + '줄 · 채널당 ' + rows + '줄')
+    : '활성면적 세로와 채널·리브 폭을 확인하세요.';
+}
+
+function openSerpentine(index = null) {
+  if (busy || !ready || !viewport) return;
+  returnToModeling();
+  serpentineIndex = index;
+  const operation = index === null ? serpentineDefaults : documentState.operations[index];
+  const form = byId('serpentine-form');
+  for (const key of Object.keys(serpentineDefaults)) {
+    const input = form.elements.namedItem(key);
+    if (input) input.value = operation[key] ?? serpentineDefaults[key] ?? '';
+  }
+  byId('serpentine-apply').textContent = index === null ? 'Create (생성)' : 'Apply (적용)';
+  byId('serpentine-tool').setAttribute('aria-expanded', 'true');
+  form.hidden = false;
+  showSerpentineCount();
+  form.elements.namedItem('width').focus();
+}
+
+async function applySerpentine(event) {
+  event.preventDefault();
+  if (busy || !ready) return;
+  const operations = documentState.operations.slice();
+  const index = serpentineIndex ?? operations.length;
+  if (serpentineIndex !== null && operations[index]?.type !== 'serpentine') {
+    showMessage('편집할 사행 유로를 파트 이력에서 다시 선택하세요.');
+    return;
+  }
+  operations[index] = serpentineInput();
+  const next = {...documentState, operations, domainCut: null, domainPorts: null,
+    domainSubtract: null, domainSerpentine: 'body-' + (index + 1) + '-1'};
+  if (await changeDocument(next, 'edit', {id: null})) closeSerpentine();
+}
+
 function editFeature(index) {
   const operation = documentState.operations[index];
   if (!operation || operation.type === 'delete_body' || busy) return;
+  if (operation.type === 'serpentine') return openSerpentine(index);
+  closeSerpentine();
+  if (operation.type === 'sketchCombine') {
+    const merged = model.sketches?.find(entry => entry.id === operation.id);
+    const source = merged && model.sketches.find(entry => !entry.combined && sameSketchPlane(entry.plane, merged.plane, true));
+    if (source) {
+      startSketch(source.plane, 'select', source.body_id, null, {existingId: source.id});
+      onSketchSelect({kind: 'region', sketch: merged.id, region: 'combined'});
+    }
+    return;
+  }
   closeDimensionEditor();
   if (depthActive) changeDepth(false);
   changeDrawing(false);
@@ -1748,6 +2325,7 @@ function editFeature(index) {
 function restoreModel(state, geometry, interaction) {
   const firstPart = !model.part && geometry.part;
   const firstDomain = !model.domain && geometry.domain;
+  const channelChanged = state.domainSerpentine !== documentState.domainSerpentine;
   documentState = {...state, operations: state.operations.map((operation, index) => {
     if (operation.type === 'sketch' && !Object.hasOwn(operation, 'channels')) {
       const channels = recoverSketchChannels(operation.entities);
@@ -1764,9 +2342,17 @@ function restoreModel(state, geometry, interaction) {
   invalidFeatureIndex = null;
   selectedSketchEntity = null;
   selectedSketchEntities = [];
+  selectedSketchRegions = [];
   if (interaction) {
     setSketchInteraction(interaction.id, interaction.tool);
-    if (Object.hasOwn(interaction, 'region')) activeSketchRegion = interaction.region;
+    if (Object.hasOwn(interaction, 'region')) {
+      activeSketchRegion = interaction.region;
+      if (activeSketchRegion && activeSketchId) selectedSketchRegions = [{sketch: activeSketchId, region: activeSketchRegion}];
+    }
+    if (interaction.regions) {
+      activeSketchRegion = null;
+      selectedSketchRegions = interaction.regions;
+    }
     if (Object.hasOwn(interaction, 'channel')) channelSelection = interaction.channel;
     if (interaction.entity) {
       selectedSketchEntity = interaction.entity;
@@ -1777,6 +2363,7 @@ function restoreModel(state, geometry, interaction) {
   }
   directEditIndex = null;
   byId('direct-form').hidden = true;
+  clearDomainSubtractPreview(true);
   viewport?.setModel(model);
   applyHiddenFaces();
   renderCaps();
@@ -1786,7 +2373,7 @@ function restoreModel(state, geometry, interaction) {
     viewport?.fit();
     setActiveView('iso');
   }
-  if (firstDomain) byId('view-layer').value = 'both';
+  if (firstDomain || channelChanged) byId('view-layer').value = state.domainSerpentine ? 'domain' : 'both';
   viewport?.setFocus(model.domain ? byId('view-layer').value : 'part');
   onPick(null);
   saveLocally(documentState);
@@ -1974,7 +2561,7 @@ byId('use-face').onclick = () => {
 byId('cancel-edit').onclick = () => setTool('extrude', {reset: true});
 byId('make-domain').onclick = async () => {
   const index = editIndex;
-  if (await changeDocument({...documentState, domainPorts:null, domainCut: index})) editFeature(index);
+  if (await changeDocument({...documentState, domainPorts: null, domainSubtract: null, domainSerpentine: null, domainCut: index})) editFeature(index);
 };
 byId('direct-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -2003,13 +2590,46 @@ byId('dimension-cancel').onclick = () => closeDimensionEditor(true);
 byId('pull-mode').onchange = (event) => {
   pullMode = event.target.value;
   clearDirectPreview();
-  syncSketchViewport();
+  if (pullMode === 'domain-subtract') {
+    clearDomainSubtractPreview(true);
+    ensureDomainSubtractDraft();
+    renderSketchWorkspace();
+    if (Number.isFinite(domainSubtractDraft?.distance)) requestDomainSubtractPreview(null, true);
+  } else {
+    clearDomainSubtractPreview(true);
+    renderSketchWorkspace();
+  }
 };
+byId('domain-subtract-region').onchange = (event) => {
+  const draft = ensureDomainSubtractDraft();
+  const [sketch, region] = event.target.value.split('::');
+  draft.sketch = sketch || null;
+  draft.region = region || null;
+  draft.component = null;
+  requestDomainSubtractPreview(null, true);
+};
+byId('domain-subtract-distance').addEventListener('input', (event) => {
+  const draft = ensureDomainSubtractDraft();
+  const raw = event.target.value.trim();
+  draft.distance = raw === '' ? null : event.target.valueAsNumber;
+  draft.component = null;
+  requestDomainSubtractPreview(null, false);
+});
+byId('domain-subtract-distance').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    applyDomainSubtract();
+  }
+});
+byId('domain-subtract-apply').onclick = () => applyDomainSubtract();
+byId('domain-subtract-cancel').onclick = () => cancelDomainSubtract();
 byId('merge-sketch-overlaps').onclick = () => mergeSketchOverlaps();
+byId('combine-sketch-regions').onclick = combineSelectedRegions;
+byId('restore-sketch-regions').onclick = restoreSelectedRegions;
 byId('delete-element').onclick = () => deleteSelectedElement();
 byId('make-direct-domain').onclick = async () => {
   const index = directEditIndex;
-  if (index !== null && await changeDocument({...documentState, domainPorts:null, domainCut: index}, 'edit', {id: null})) editFeature(index);
+  if (index !== null && await changeDocument({...documentState, domainPorts: null, domainSubtract: null, domainSerpentine: null, domainCut: index}, 'edit', {id: null})) editFeature(index);
 };
 // Internal space extraction: a button opens the opening list and 3D port picking.
 function extractorOpen() {
@@ -2052,11 +2672,18 @@ byId('extract-cancel').onclick = () => setExtractor(false);
 byId('cap-list').onchange = syncCaps;
 byId('extract-caps').onclick = async () => {
   const domainPorts = Array.from(byId('cap-list').querySelectorAll('input:checked'), item => item.value);
-  if (await changeDocument({...documentState, domainCut:null, domainPorts})) setExtractor(false);
+  if (await changeDocument({...documentState, domainCut: null, domainSubtract: null, domainSerpentine: null, domainPorts})) setExtractor(false);
 };
-byId('clear-domain').onclick = () => changeDocument({...documentState, domainPorts:null, domainCut: null});
+byId('clear-domain').onclick = () => changeDocument({...documentState, domainPorts: null, domainSubtract: null, domainSerpentine: null, domainCut: null});
 byId('project-name').onchange = event => changeDocument({...documentState,projectName:event.target.value.trim()});
-byId('new-project').onclick = () => changeDocument(emptyDocument(), 'edit', {id: null});
+byId('serpentine-tool').onclick = () => openSerpentine();
+byId('serpentine-cancel').onclick = closeSerpentine;
+byId('serpentine-form').oninput = showSerpentineCount;
+byId('serpentine-form').onsubmit = applySerpentine;
+byId('new-project').onclick = () => {
+  closeSerpentine();
+  return changeDocument(emptyDocument(), 'edit', {id: null});
+};
 byId('import-step').onclick = () => byId('step-file').click();
 byId('open-project').onclick = () => byId('project-file').click();
 byId('save-project').onclick = () => download(new Blob([JSON.stringify(documentState, null, 2)], {type: 'application/json'}), 'part.cad.json');
@@ -2074,7 +2701,12 @@ byId('view-origin').onclick = () => viewport?.goToOrigin();
 byId('view-layer').onchange = (event) => viewport?.setFocus(event.target.value);
 function updateSection() {
   const button = byId('inspect-section');
-  const bounds = [model?.part?.bounds, model?.domain?.bounds].filter(Boolean);
+  const bounds = [
+    model?.part?.bounds,
+    model?.domain?.bounds,
+    domainSubtractPreview?.prism?.bounds,
+    ...(domainSubtractPreview?.components ?? []).map((item) => item.bounds),
+  ].filter(Boolean);
   button.disabled = !bounds.length;
   if (!bounds.length) button.setAttribute('aria-pressed', 'false');
   const active = button.getAttribute('aria-pressed') === 'true';
@@ -2166,6 +2798,10 @@ function escapeStep(target, input) {
     return true;
   }
   if (viewport?.cancelInteraction()) return true;
+  if (pullMode === 'domain-subtract' && (domainSubtractPreview || domainSubtractError || Number.isFinite(domainSubtractDraft?.distance))) {
+    cancelDomainSubtract();
+    return true;
+  }
   if (drawing) {
     changeDrawing(false);
     return true;
@@ -2178,7 +2814,7 @@ function escapeStep(target, input) {
     chooseSketchTool('select');
     return true;
   }
-  if (selectedSketchEntity || selectedSketchEntities.length || activeSketchRegion || selectedTreeNode || selectedFace) {
+  if (selectedSketchEntity || selectedSketchEntities.length || selectedSketchRegions.length || activeSketchRegion || selectedTreeNode || selectedFace) {
     onSketchSelect(null);
     if (selectedFace) onPick(null);
     return true;
@@ -2231,6 +2867,14 @@ window.addEventListener('keydown', (event) => {
     if (!event.repeat) shiftSketchGrid(event.key === 'ArrowRight' ? 1 : -1);
     return;
   }
+  if (activeSketchId && code === 'KeyI' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat) {
+    const action = event.shiftKey ? restoreSelectedRegions : combineSelectedRegions;
+    if (action() !== false) {
+      event.preventDefault();
+      byId('cad-canvas').focus({preventScroll: true});
+    }
+    return;
+  }
   if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.repeat) return;
   if (!Object.hasOwn(sketchShortcuts, code)) return;
   const keepMoveInput = code === 'KeyM' && !activeSketchId;
@@ -2244,7 +2888,7 @@ async function initialize() {
     viewport = createViewport(byId('cad-canvas'), {
       onPick, onSketch, onDepthChange, onDepthCancel, onDepthCommit,
       onSketchCreate, onSketchEdit, previewSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany,
-      onSketchToolPick, onFillet,
+      onSketchToolPick, onDomainComponentPick: selectDomainSubtractComponent, onFillet,
       onDirectPreview, onDirectCommit, onDimensionPick,
       onChange: ({view}) => setActiveView(view),
     });

@@ -21,7 +21,7 @@ SNAPPY_MAX_CELLS = 2_000_000
 # Background hexahedra before curvature refinement and layers, which add cells.
 SNAPPY_ESTIMATED_CELL_LIMIT = 1_600_000
 MAX_CELLS = SNAPPY_MAX_CELLS
-PATCH_IDS = {"inlet": 1, "outlet": 2, "walls": 3}
+PATCH_IDS = {"inlet": 1, "outlet": 2, "walls": 3, "slip": 5, "freestream": 6, "movingGround": 7}
 
 
 def positive_number(value, label):
@@ -113,16 +113,35 @@ def build_mesh(gmsh, setup):
     outlet = match_face(gmsh, surfaces, setup["outlet"], "출구")
     if inlet == outlet:
         raise ValueError("입구와 출구는 서로 다른 면이어야 합니다.")
+    used_tags = {inlet, outlet}
+
+    def match_role_faces(key, label):
+        tags = []
+        for face in setup.get(key) or ():
+            tag = match_face(gmsh, surfaces, face, label)
+            if tag in used_tags:
+                raise ValueError(f"{label}은(는) 입구·출구 및 다른 경계 역할과 다른 면이어야 합니다.")
+            used_tags.add(tag)
+            tags.append(tag)
+        return tags
+
+    slip_tags = match_role_faces("slip_faces", "미끄럼 외벽")
+    freestream_tags = match_role_faces("freestream_faces", "자유류 경계")
+    moving_ground_tags = match_role_faces("moving_ground_faces", "움직이는 바닥")
     if method == SNAPPY_METHOD:
         return snappy_surface(gmsh, volume, surfaces, inlet, outlet, size,
-                              setup.get("curvature_refinement", 0))
+                              setup.get("curvature_refinement", 0),
+                              target=setup.get("surface_refinement_target", "curved"),
+                              slip=slip_tags, freestream=freestream_tags,
+                              moving_ground=moving_ground_tags)
     if method in HEX_MESH_METHODS:
         from cfd_sweep import generate
         return generate(gmsh, {**setup, "mesh_method": method}, surfaces, volume, inlet, outlet,
                         size, ESTIMATED_CELL_LIMIT)
-    walls = [tag for tag in surfaces if tag not in (inlet, outlet)]
-    if not walls:
-        raise ValueError("입구와 출구 외에 유체 체적의 벽면이 필요합니다.")
+    special = set(slip_tags) | set(freestream_tags) | set(moving_ground_tags)
+    walls = [tag for tag in surfaces if tag not in (inlet, outlet) and tag not in special]
+    if not walls and not moving_ground_tags:
+        raise ValueError("입구·출구·외벽 외에 최소 1개 이상의 벽면이 필요합니다.")
 
     volume_mm3 = positive_number(occ.getMass(3, volume), "유체 체적")
     area_mm2 = sum(occ.getMass(2, tag) for tag in surfaces)
@@ -131,7 +150,15 @@ def build_mesh(gmsh, setup):
     if 8 * volume_mm3 / size**3 + 4 * area_mm2 / size**2 > ESTIMATED_CELL_LIMIT:
         raise ValueError("예상 메쉬 수가 너무 큽니다. 목표 메쉬 길이(mm)를 키우세요.")
 
-    patches = {"inlet": [inlet], "outlet": [outlet], "walls": walls}
+    patches = {"inlet": [inlet], "outlet": [outlet]}
+    if walls:
+        patches["walls"] = walls
+    if slip_tags:
+        patches["slip"] = slip_tags
+    if freestream_tags:
+        patches["freestream"] = freestream_tags
+    if moving_ground_tags:
+        patches["movingGround"] = moving_ground_tags
     for name, tags in patches.items():
         gmsh.model.addPhysicalGroup(2, tags, PATCH_IDS[name], name)
     gmsh.model.addPhysicalGroup(3, [volume], 4, "fluid")
@@ -164,62 +191,151 @@ def build_mesh(gmsh, setup):
     }
 
 
-def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size, refinement):
+def _sample_inside_point(gmsh, volume, bounds, size):
+    """Find a point strictly inside `volume` via OCC point-in-solid checks.
+
+    Used when Gmsh's coarse 3D tetrahedralization fails (e.g. tangent or thin
+    features causing PLC intersection errors) even though the 2D STL succeeded.
+    """
+    xmin, ymin, zmin, xmax, ymax, zmax = bounds
+    spans = (xmax - xmin, ymax - ymin, zmax - zmin)
+    min_span = min(spans)
+    margin = min(max(size * 0.25, 1e-4), min_span * 0.1)
+
+    def strictly_inside(pt, eps):
+        if not gmsh.model.isInside(3, volume, pt):
+            return False
+        if eps <= 0:
+            return True
+        x, y, z = pt
+        return all(
+            gmsh.model.isInside(3, volume, neighbor)
+            for neighbor in (
+                (x + eps, y, z), (x - eps, y, z),
+                (x, y + eps, z), (x, y - eps, z),
+                (x, y, z + eps), (x, y, z - eps),
+            )
+        )
+
+    com = list(gmsh.model.occ.getCenterOfMass(3, volume))
+    if strictly_inside(com, margin):
+        return com
+
+    for divisions in (5, 9, 15):
+        best_pt, best_clearance = None, -1.0
+        for ix in range(1, divisions):
+            x = xmin + spans[0] * ix / divisions
+            for iy in range(1, divisions):
+                y = ymin + spans[1] * iy / divisions
+                for iz in range(1, divisions):
+                    z = zmin + spans[2] * iz / divisions
+                    pt = [x, y, z]
+                    if not strictly_inside(pt, margin if divisions < 15 else 0.0):
+                        continue
+                    clearance = min(x - xmin, xmax - x, y - ymin, ymax - y, z - zmin, zmax - z)
+                    if clearance > best_clearance:
+                        best_clearance, best_pt = clearance, pt
+        if best_pt is not None:
+            return best_pt
+    raise ValueError("유체 체적 안쪽 점을 찾지 못했습니다. 형상을 확인하세요.")
+
+
+def _is_interior_face(gmsh, tag, bounds):
+    """True when a wall face does not lie flat on the outer 6 faces of the fluid bounding box."""
+    xmin, ymin, zmin, xmax, ymax, zmax = bounds
+    fx0, fy0, fz0, fx1, fy1, fz1 = gmsh.model.getBoundingBox(2, tag)
+    tol = max(1e-3, max(xmax - xmin, ymax - ymin, zmax - zmin) * 1e-4)
+    on_outer = (
+        (abs(fx0 - xmin) <= tol and abs(fx1 - xmin) <= tol)
+        or (abs(fx0 - xmax) <= tol and abs(fx1 - xmax) <= tol)
+        or (abs(fy0 - ymin) <= tol and abs(fy1 - ymin) <= tol)
+        or (abs(fy0 - ymax) <= tol and abs(fy1 - ymax) <= tol)
+        or (abs(fz0 - zmin) <= tol and abs(fz1 - zmin) <= tol)
+        or (abs(fz0 - zmax) <= tol and abs(fz1 - zmax) <= tol)
+    )
+    return not on_outer
+
+
+def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size, refinement, target="curved",
+                   slip=(), freestream=(), moving_ground=()):
     """Named STL surface (metres) and an inside point for snappyHexMesh.
 
-    The STL has one solid per port, one for flat walls and one per curved wall.
-    The inside point is the centroid of the largest tetrahedron of a coarse volume mesh,
-    so it lies inside even for U-shaped or branched fluid volumes.
+    The STL has one solid per port (inlet, outlet, optional slip/freestream),
+    optional movingGround wall, outer flat walls ('walls'), optional interior
+    body flat walls ('walls_body'), and one solid per curved wall ('walls_curve_*').
     """
     occ = gmsh.model.occ
-    walls = [tag for tag in surfaces if tag not in (inlet, outlet)]
-    if not walls:
-        raise ValueError("입구와 출구 외에 유체 체적의 벽면이 필요합니다.")
+    slip_set = set(slip or ())
+    free_set = set(freestream or ())
+    mg_set = set(moving_ground or ())
+    excluded = {inlet, outlet} | slip_set | free_set | mg_set
+    walls = [tag for tag in surfaces if tag not in excluded]
+    if not walls and not mg_set:
+        raise ValueError("입구·출구·외벽 외에 최소 1개 이상의 벽면이 필요합니다.")
     volume_mm3 = positive_number(occ.getMass(3, volume), "유체 체적")
     if volume_mm3 / size**3 > SNAPPY_ESTIMATED_CELL_LIMIT:
         raise ValueError(f"예상 셀 수가 Hex Dominant 상한({SNAPPY_ESTIMATED_CELL_LIMIT:,}셀, 경계층 전)을 넘습니다. "
                          "목표 메쉬 길이(mm)를 키우세요.")
+    bounds = list(gmsh.model.getBoundingBox(3, volume))
     types = {tag: gmsh.model.getType(2, tag) for tag in sorted(walls)}
-    planar = [tag for tag, kind in types.items() if kind == "Plane"]
+    interior = {tag: _is_interior_face(gmsh, tag, bounds) for tag in sorted(walls)}
+    outer_planar = [tag for tag, kind in types.items() if kind == "Plane" and not interior[tag]]
+    body_planar = [tag for tag, kind in types.items() if kind == "Plane" and interior[tag]]
     curved = [tag for tag, kind in types.items() if kind != "Plane"]
-    regions = {"walls": {"kind": "planar"}} if planar else {}
+    regions = {}
     groups = {"inlet": [inlet], "outlet": [outlet]}
-    if planar:
-        groups["walls"] = planar
+    if slip_set:
+        groups["slip"] = sorted(slip_set)
+    if free_set:
+        groups["freestream"] = sorted(free_set)
+    if mg_set:
+        groups["movingGround"] = sorted(mg_set)
+        regions["movingGround"] = {"kind": "planar", "interior": False, "moving_ground": True}
+    if outer_planar:
+        groups["walls"] = outer_planar
+        regions["walls"] = {"kind": "planar", "interior": False}
+    if body_planar:
+        groups["walls_body"] = body_planar
+        regions["walls_body"] = {"kind": "planar", "interior": True}
     for index, tag in enumerate(curved, 1):
         name = f"walls_curve_{index}"
         groups[name] = [tag]
-        regions[name] = {"kind": "curved", "surface_type": types[tag],
+        regions[name] = {"kind": "curved", "interior": interior[tag], "surface_type": types[tag],
                          "center_mm": list(occ.getCenterOfMass(2, tag))}
     for number, (name, tags) in enumerate(groups.items(), 1):
         gmsh.model.addPhysicalGroup(2, tags, number, name)
     gmsh.model.addPhysicalGroup(3, [volume], 4, "fluid")
-    # Surface triangles follow the target size and curvature; the volume mesh
+    # Surface triangles follow the target size and refinement; the volume mesh
     # only has to find an inside point, so it may be coarse.
     gmsh.option.setNumber("Mesh.MeshSizeMax", size)
-    if curved and refinement:
+    if refinement and (curved or target in ("interior", "all")):
         scale = 2 ** refinement
-        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 24 * scale)
+        if curved:
+            gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 24 * scale)
         gmsh.option.setNumber("Mesh.MeshSizeMin", size / (4 * scale))
     gmsh.model.mesh.generate(2)
     gmsh.option.setNumber("Mesh.StlOneSolidPerSurface", 2)
     gmsh.write("domain.stl")
-    gmsh.option.setNumber("Mesh.MeshSizeMax", 4 * size)
-    gmsh.model.mesh.generate(3)
-    _, labels, nodes = gmsh.model.mesh.getElements(3, volume)
-    if not len(labels) or not len(labels[0]):
-        raise ValueError("유체 체적 안쪽 점을 찾지 못했습니다. 형상을 확인하세요.")
-    tags, coordinates, _ = gmsh.model.mesh.getNodes()
-    position = {int(tag): coordinates[3 * i:3 * i + 3] for i, tag in enumerate(tags)}
-    best, inside = -1.0, None
-    corners = list(map(int, nodes[0]))
-    for start in range(0, len(corners), 4):
-        a, b, c, d = (position[node] for node in corners[start:start + 4])
-        u, v, w = ([p - q for p, q in zip(point, a)] for point in (b, c, d))
-        size6 = abs(u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]))
-        if size6 > best:
-            best, inside = size6, [sum(axis) / 4 for axis in zip(a, b, c, d)]
-    bounds = list(gmsh.model.getBoundingBox(3, volume))
+    inside = None
+    try:
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 4 * size)
+        gmsh.model.mesh.generate(3)
+        _, labels, nodes = gmsh.model.mesh.getElements(3, volume)
+        if len(labels) and len(labels[0]):
+            tags, coordinates, _ = gmsh.model.mesh.getNodes()
+            position = {int(tag): coordinates[3 * i:3 * i + 3] for i, tag in enumerate(tags)}
+            best = -1.0
+            corners = list(map(int, nodes[0]))
+            for start in range(0, len(corners), 4):
+                a, b, c, d = (position[node] for node in corners[start:start + 4])
+                u, v, w = ([p - q for p, q in zip(point, a)] for point in (b, c, d))
+                size6 = abs(u[0] * (v[1] * w[2] - v[2] * w[1]) - u[1] * (v[0] * w[2] - v[2] * w[0]) + u[2] * (v[0] * w[1] - v[1] * w[0]))
+                if size6 > best:
+                    best, inside = size6, [sum(axis) / 4 for axis in zip(a, b, c, d)]
+    except Exception:
+        inside = None
+    if inside is None:
+        inside = _sample_inside_point(gmsh, volume, bounds, size)
     return {
         "method": SNAPPY_METHOD,
         "mesh_mm": size,
@@ -232,6 +348,9 @@ def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size, refinement):
         "outlet_area_mm2": occ.getMass(2, outlet),
         "volume_mm3": volume_mm3,
         "wall_regions": regions,
+        "has_slip": bool(slip_set),
+        "has_freestream": bool(free_set),
+        "has_moving_ground": bool(mg_set),
     }
 
 

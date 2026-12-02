@@ -1,4 +1,4 @@
-import {createViewport, formatCount, formatDisplayNumber, niceStep} from '/cad-view.js';
+import {createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep} from '/cad-view.js';
 import {createContourPanel} from '/contour-view.js';
 import {createTimeHistory} from '/time-history.js';
 import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
@@ -7,8 +7,15 @@ import {CUSTOM_FLUID, FLUIDS as fluidModels, fluidProperties} from '/fluid-prope
 const byId = (id) => document.getElementById(id);
 const stages = [...document.querySelectorAll('#flow-stages li')];
 const ports = {inlet: byId('inlet-face'), outlet: byId('outlet-face')};
-const portColors = {inlet: [.44, .73, 1, 1], outlet: [1, .71, .42, 1], gdl: [.77, .61, 1, 1]};  // flow.css .port-color
-const gridColors = {inlet: portColors.inlet, outlet: portColors.outlet, walls: [.63, .72, .81, 1], section: [.34, .8, .69, 1]};
+const portColors = {inlet: [.44, .73, 1, 1], outlet: [1, .71, .42, 1], gdl: [.77, .61, 1, 1], slip: [.37, .92, .83, 1], freestream: [.29, .87, .50, 1], movingGround: [.98, .80, .08, 1]};  // flow.css .port-color
+const gridColors = {inlet: portColors.inlet, outlet: portColors.outlet, walls: [.63, .72, .81, 1], body: [.82, .86, .92, 1], slip: portColors.slip, freestream: portColors.freestream, movingGround: portColors.movingGround, section: [.34, .8, .69, 1]};
+let slipRefs = new Set();
+let freestreamRefs = new Set();
+let movingGroundRefs = new Set();
+const specialRoleLabels = {slip: '미끄럼 외벽', freestream: '자유류', movingGround: '움직이는 바닥'};
+const specialRoleSet = (role) => role === 'slip' ? slipRefs : role === 'freestream' ? freestreamRefs : role === 'movingGround' ? movingGroundRefs : null;
+let interiorBounds = null;
+const boxCoordIds = ['box-xmin', 'box-ymin', 'box-zmin', 'box-xmax', 'box-ymax', 'box-zmax'];
 const sectionAxes = ['x', 'y', 'z'];
 const sectionViews = {x: 'right', y: 'front', z: 'top'};
 const roleLabels = {inlet: '입구', outlet: '출구'};
@@ -44,7 +51,7 @@ let pendingMeshPreview;
 let pendingFinishPreview;
 let requestingFinish;
 const inletUnits = {
-  speed: {'m/s': 1, 'cm/s': 0.01, 'mm/s': 0.001},
+  speed: {'m/s': 1, 'km/h': 1 / 3.6, 'cm/s': 0.01, 'mm/s': 0.001},
   flow: {'mL/min': 1, 'L/min': 1000, 'mL/s': 60, 'm³/s': 6e7},
 };
 let refreshVersion = 0;
@@ -67,6 +74,18 @@ let previewTimer;
 let solveSource;
 const meshSurfaceCache = new Map();
 const orthogonalityFormat = new Intl.NumberFormat('ko-KR', {maximumSignificantDigits: 6});
+
+// y⁺ bands for SST walls with Spalding's law (cfd_case.write_case); the server's
+// aerodynamics yplus_warning uses the same > 300 limit.
+// Blockage limit (%), same as cfd_case.BLOCKAGE_LIMIT_PERCENT (CFD guideline 3 %, user decision 2026-12-02).
+const BLOCKAGE_LIMIT = 3;
+
+function yPlusBand(yPlus) {
+  return yPlus <= 2 ? '점성저층까지 해상 · 가장 정확'
+    : yPlus < 30 ? '완충층 · Spalding 벽함수로 근사'
+    : yPlus <= 300 ? '벽함수 범위 · 압력강하 근사 가능'
+    : '너무 큼 · 메쉬 길이를 줄이세요';
+}
 
 function format(value, unit = '') {
   // Degrees sit on the number (40.2°); other units after a space.
@@ -147,11 +166,107 @@ function updateLayerNote() {
       + format(sizes.total, 'mm') + ' · 층마다 ' + LAYER_EXPANSION + '배'
       + (note.dataset.tone ? ' · 입구 짧은 변(' + format(short, 'mm') + ')의 30 %를 넘어 모서리에서 층이 빠지기 쉽습니다.' : '');
 }
-for (const id of ['boundary-layers', 'layer-thickness', 'mesh-size']) {
+function refinementBoxRequest() {
+  if (byId('mesh-method').value !== 'snappy-hex' || !byId('refinement-box-enabled').checked) return null;
+  const nums = boxCoordIds.map(id => byId(id).valueAsNumber);
+  if (nums.some(v => !Number.isFinite(v))) return null;
+  const min_mm = nums.slice(0, 3), max_mm = nums.slice(3, 6);
+  if (min_mm.some((v, i) => v >= max_mm[i])) return null;
+  return {min_mm, max_mm, level: Number(byId('refinement-box-level').value) || 1};
+}
+
+function updateRefinementBoxUi() {
+  const snappy = byId('mesh-method').value === 'snappy-hex';
+  const enabled = snappy && byId('refinement-box-enabled').checked;
+  byId('refinement-box-wrap').hidden = !snappy;
+  byId('refinement-box-fields').hidden = !enabled;
+  for (const id of ['refinement-box-level', ...boxCoordIds]) byId(id).disabled = !enabled;
+  const box = refinementBoxRequest();
+  viewport?.setRefinementBox(enabled ? box : null);
+  const note = byId('refinement-box-note');
+  if (!note) return;
+  if (!enabled) {
+    note.textContent = '';
+    return;
+  }
+  if (!box) {
+    note.textContent = '각 축의 최대 좌표가 최소 좌표보다 커야 합니다.';
+    return;
+  }
+  const size = byId('mesh-size').valueAsNumber;
+  const boxSize = size > 0 ? format(size / (2 ** box.level), 'mm') : `1/${2 ** box.level}`;
+  const base = size > 0 ? format(size, 'mm') : '배경';
+  note.textContent = `배경 ${base} → 박스 내부 ${boxSize} · 크기 ${format(box.max_mm[0] - box.min_mm[0])} × ${format(box.max_mm[1] - box.min_mm[1])} × ${format(box.max_mm[2] - box.min_mm[2])} mm`;
+}
+
+function autoFitRefinementBox(silent = false) {
+  if (!domainBounds) return;
+  const [dxmin, dymin, dzmin, dxmax, dymax, dzmax] = domainBounds;
+  const dLo = [dxmin, dymin, dzmin], dHi = [dxmax, dymax, dzmax];
+  let lo, hi;
+  if (Array.isArray(interiorBounds) && interiorBounds.length === 6) {
+    const iLo = interiorBounds.slice(0, 3), iHi = interiorBounds.slice(3, 6);
+    const spans = [0, 1, 2].map(i => Math.max(iHi[i] - iLo[i], 1));
+    let mainAxis = 0, dir = 1;
+    const inFace = planarFaces.get(ports.inlet.value);
+    const outFace = planarFaces.get(ports.outlet.value);
+    if (inFace?.center_mm && outFace?.center_mm) {
+      const delta = [0, 1, 2].map(i => outFace.center_mm[i] - inFace.center_mm[i]);
+      mainAxis = [0, 1, 2].reduce((best, i) => Math.abs(delta[i]) > Math.abs(delta[best]) ? i : best, 0);
+      dir = delta[mainAxis] >= 0 ? 1 : -1;
+    }
+    const tol = Math.max(1e-2, Math.max(...[0, 1, 2].map(i => dHi[i] - dLo[i])) * 1e-3);
+    lo = [0, 1, 2].map(i => {
+      const pad = i === mainAxis ? (dir > 0 ? 0.4 * spans[i] : 1.8 * spans[i]) : 0.4 * spans[i];
+      if (i === 2 && iLo[2] <= dzmin + tol) return dzmin;
+      return Math.max(dLo[i], iLo[i] - pad);
+    });
+    hi = [0, 1, 2].map(i => {
+      const pad = i === mainAxis ? (dir > 0 ? 1.8 * spans[i] : 0.4 * spans[i]) : 0.4 * spans[i];
+      return Math.min(dHi[i], iHi[i] + pad);
+    });
+  } else {
+    lo = [0, 1, 2].map(i => dLo[i] + 0.25 * (dHi[i] - dLo[i]));
+    hi = [0, 1, 2].map(i => dHi[i] - 0.25 * (dHi[i] - dLo[i]));
+  }
+  const round2 = v => String(Math.round(v * 100) / 100);
+  [...lo, ...hi].forEach((v, idx) => { byId(boxCoordIds[idx]).value = round2(v); });
+  if (!silent) {
+    byId('pick-status').textContent = interiorBounds
+      ? '내부 물체와 출구 방향 후류 영역에 맞춰 세분화 박스를 배치했습니다.'
+      : '내부 물체가 감지되지 않아 유체 체적 중앙에 기본 박스를 배치했습니다.';
+  }
+  updateRefinementBoxUi();
+}
+
+function updateRefinementNote() {
+  const note = byId('surface-refinement-note');
+  if (!note) return;
+  const level = Number(byId('curvature-refinement').value) || 0;
+  const target = byId('surface-refinement-target').value;
+  const size = byId('mesh-size').valueAsNumber;
+  const targetText = {curved: '곡면 벽', interior: '내부 물체 벽', all: '모든 일반 벽'}[target] || '곡면 벽';
+  if (!level) {
+    note.textContent = '표면 추가 세분화 없음 · 전체 공간이 배경 메쉬 길이로 채워집니다.';
+    return;
+  }
+  const surface = size > 0 ? format(size / (2 ** level), 'mm') : `1/${2 ** level}`;
+  const base = size > 0 ? format(size, 'mm') : '배경';
+  note.textContent = `배경 ${base} → ${targetText} ${surface}` + ((slipRefs.size || freestreamRefs.size) ? ' (미끄럼·자유류 제외)' : '');
+}
+for (const id of ['boundary-layers', 'layer-thickness', 'mesh-size', 'curvature-refinement', 'surface-refinement-target']) {
   byId(id).addEventListener('input', () => {
     updateLayerNote();
+    updateRefinementNote();
     updateConditionNotes('');
   });
+  if (byId(id).tagName === 'SELECT') {
+    byId(id).addEventListener('change', () => {
+      updateLayerNote();
+      updateRefinementNote();
+      updateConditionNotes('');
+    });
+  }
 }
 
 function sweepEstimate() {
@@ -164,11 +279,17 @@ function sweepEstimate() {
   byId('layer-thickness').disabled = !snappy;
   byId('curvature-field').hidden = !snappy;
   byId('curvature-refinement').disabled = !snappy;
-  if (snappy) updateLayerNote();
+  byId('surface-refinement-target').disabled = !snappy;
+  byId('surface-refinement-note').hidden = !snappy;
+  updateRefinementBoxUi();
+  if (snappy) {
+    updateLayerNote();
+    updateRefinementNote();
+  }
   const note = byId('mesh-method-note');
   note.dataset.tone = method === 'tetra-hxt' ? 'warning' : '';
   note.textContent = snappy
-    ? '설계 비교의 표준 메쉬입니다. 어떤 형상이든 목표 길이의 육면체로 채우고 벽에 맞춰 다듬은 뒤 벽 경계층을 넣습니다(OpenFOAM snappyHexMesh, WSL 필요). 곡면 세분화는 원통·원호 같은 곡면 벽 근처만 잘게 나누며, 평면 벽만 있는 형상에는 영향이 없습니다. 좁은 유로의 90° 모서리에서는 경계층이 얇아지거나 빠질 수 있습니다.'
+    ? '설계 비교의 표준 메쉬입니다. 배경 메쉬 길이로 공간을 채우고, 선택한 표면 세분화 대상만 잘게 나눈 뒤 일반 벽에 경계층을 넣습니다(OpenFOAM snappyHexMesh, WSL 필요). 외부 유동은 배경을 크게 두고 "내부 물체 벽" 세분화와 미끄럼 외벽을 함께 쓰면 효율적입니다.'
     : hex ? '일정한 직사각 단면이 직선·원호로만 이어진 유로를 입구에서 출구까지 쓸어 만든 구조 메쉬입니다. 직각으로 꺾이는 턴, 단면 변화, 분기에는 쓸 수 없고 경계층이 없습니다. 원호 턴 형상의 검산용으로 씁니다.'
       : '검산·미리보기용 사면체 메쉬입니다. 경계층이 없고, 같은 목표 길이에서 Hex Dominant보다 압력차가 크게 나옵니다(U자 유로 약 35 %). 설계 비교에는 Hex Dominant를 쓰세요.';
   byId('sweep-settings').hidden=!hex;
@@ -236,6 +357,7 @@ function showEnvironment(value) {
     byId(prefix + 'compute-backend').options[1].disabled = !value.gpu_pressure_ready;
     const countOption = byId(prefix + 'save-mode').querySelector('option[value="count"]');
     countOption.disabled = !value.contour_save_count;
+    byId(prefix + 'save-mode').querySelector('option[value="video"]').disabled = !value.contour_save_count;
     countOption.textContent = value.contour_save_count ? 'By Count (저장 개수)' : '저장 개수 · 서비스 재시작 후 사용';
   }
   const remembered = restoredBackend === 'cpu' || (restoredBackend === 'gpu-pressure' && value.gpu_pressure_ready);
@@ -269,7 +391,7 @@ function showEnvironment(value) {
 
 function faceLabel(face) {
   const point = face.center_mm.map((value) => format(Math.abs(value) < 1e-9 ? 0 : value)).join(', ');
-  return '면 ' + (face.id + 1) + ' · ' + format(face.area_mm2, 'mm²') + ' · (' + point + ') mm';
+  return '면 ' + (face.id + 1) + ' · ' + formatArea(face.area_mm2) + ' · (' + point + ') mm';
 }
 
 function renderFaceOptions() {
@@ -368,8 +490,10 @@ const pickSelect = (role) => role === 'gdl' ? byId('gdl-face') : ports[role];
 
 function setActivePort(role) {
   activePort = role;
-  document.querySelector('input[name="pick-role"][value="' + role + '"]').checked = true;
-  byId('port-view').disabled = !planarFaces.get(pickSelect(role).value)?.plane;
+  const radio = document.querySelector('input[name="pick-role"][value="' + role + '"]');
+  if (radio) radio.checked = true;
+  const nonSelectRole = role === 'wall' || role === 'slip' || role === 'freestream' || role === 'movingGround';
+  byId('port-view').disabled = nonSelectRole || !planarFaces.get(pickSelect(role)?.value)?.plane;
 }
 
 function inletArea() {
@@ -381,9 +505,16 @@ function updateInletEquivalent() {
   const area = inletArea();
   const help = byId('inlet-equivalent');
   help.hidden = !(area > 0 && speed >= 0);
-  help.textContent = help.hidden ? '' : byId('inlet-condition').value === 'flow'
-    ? '입구 평균속도 ' + format(speed, 'm/s')
-    : '입구 체적 유량 ' + format(speed * 60 * area, 'mL/min');
+  if (help.hidden) {
+    help.textContent = '';
+    return;
+  }
+  if (byId('inlet-condition').value === 'flow') {
+    help.textContent = '입구 평균속도 ' + format(speed, 'm/s') + ' · ' + format(speed * 3.6, 'km/h');
+    return;
+  }
+  const altSpeed = byId('inlet-unit').value === 'km/h' ? format(speed, 'm/s') : format(speed * 3.6, 'km/h');
+  help.textContent = '입구 체적 유량 ' + formatFlowRate(speed * 60 * area) + ' · ' + altSpeed;
 }
 
 // Same rule as flow_setup.reynolds on the server.
@@ -497,12 +628,20 @@ function scheduleRows(prefix) {
 // Same rule as the server's automatic contour save times (flow_setup.contour_times).
 function contourSaveCount(prefix, end, baseSteps) {
   const mode = byId(prefix + 'save-mode').value;
+  const start = byId(prefix + 'save-start').valueAsNumber;
+  const fixed = byId(prefix + 'time-step-mode').value === 'fixed';
+  const dt = end / baseSteps;
+  const first = start > 0 && fixed ? Math.max(1, Math.ceil(start / dt - 1e-9)) * dt : start;
+  if (!(start >= 0 && start < end)) return null;
+  if (mode === 'video') return 120;
   if (mode === 'count') return byId(prefix + 'save-count').valueAsNumber;
   if (mode === 'interval') {
     const interval = byId(prefix + 'save-interval').valueAsNumber;
-    return interval > 0 ? Math.ceil(end / interval - 1e-9) : null;
+    return interval > 0 ? Math.ceil((end - first) / interval - 1e-9) + Number(start > 0) : null;
   }
-  return Math.min(20, Math.max(1, Math.ceil(baseSteps)));
+  if (start > 0) return Math.min(20, Math.max(1, Math.floor((end - first) / dt + (fixed ? 1e-9 : 0)) + 1));
+  const segments = Math.min(20, Math.max(1, Math.ceil(baseSteps)));
+  return fixed ? Math.ceil(baseSteps / Math.ceil(baseSteps / segments)) : segments;
 }
 
 const backendNames = {'gpu-pressure': 'GPU', cpu: 'CPU'};
@@ -622,7 +761,7 @@ function updateEstimate(prefix) {
         estimate.diverges ? '이 설정은 발산해 도중에 멈출 가능성이 큽니다' : null],
       ['Solver Steps (계산 스텝)', (estimate.limitedBy === 'fixed' ? '' : '약 ') + roughCount(estimate.steps), stepNote],
       ['Solver Δt (계산 Δt)', (estimate.limitedBy === 'fixed' ? '' : '약 ') + formatPhysicalTime(estimate.deltaT), deltaNote],
-      ['Contour Saves (컨투어 저장)', estimate.saves > 0 ? formatCount(estimate.saves) + '회' : '—', '계산 시간에는 거의 영향 없음'],
+      ['Contour Saves (컨투어 저장)', estimate.saves > 0 ? formatCount(estimate.saves) + '장' : '—', '계획 장면 수 · 저장 구간의 유량 변경 시점이 추가될 수 있습니다.'],
     );
   } else {
     rows.push(
@@ -637,11 +776,7 @@ function updateEstimate(prefix) {
   );
   if (input.model === 'kOmegaSST') {
     const yPlus = estimate.yPlus;
-    const band = !Number.isFinite(yPlus) ? '입구 수력직경을 알 수 없음'
-      : yPlus <= 2 ? '점성저층까지 해상 · 가장 정확'
-      : yPlus < 30 ? '완충층 · Spalding 벽함수로 근사'
-      : yPlus <= 300 ? '벽함수 범위 · 압력강하 근사 가능'
-      : '너무 큼 · 메쉬 길이를 줄이세요';
+    const band = Number.isFinite(yPlus) ? yPlusBand(yPlus) : '입구 수력직경을 알 수 없음';
     rows.push(['First-cell y⁺ (벽 첫 셀 y⁺)', Number.isFinite(yPlus) ? '약 ' + format(yPlus) : '—',
       band + ' · 매끈한 관 마찰계수 기준 추정']);
   }
@@ -735,6 +870,111 @@ byId('flow-form').addEventListener('invalid', event => {
   if (panel && !panel.classList.contains('active')) showSetupTab(panel.dataset.setupPanel);
 }, true);
 
+function updateBlockagePreview() {
+  const note = byId('blockage-preview');
+  if (!note) return;
+  if (!domainBounds || !Array.isArray(interiorBounds) || interiorBounds.length !== 6) {
+    notice('blockage-preview', '');
+    note.dataset.tone = '';
+    return;
+  }
+  const dLo = domainBounds.slice(0, 3), dHi = domainBounds.slice(3, 6);
+  const iLo = interiorBounds.slice(0, 3), iHi = interiorBounds.slice(3, 6);
+  let mainAxis = 0, dir = 1;
+  const inFace = planarFaces.get(ports.inlet.value);
+  const outFace = planarFaces.get(ports.outlet.value);
+  if (inFace?.center_mm && outFace?.center_mm) {
+    const delta = [0, 1, 2].map(i => outFace.center_mm[i] - inFace.center_mm[i]);
+    mainAxis = [0, 1, 2].reduce((best, i) => Math.abs(delta[i]) > Math.abs(delta[best]) ? i : best, 0);
+    dir = delta[mainAxis] >= 0 ? 1 : -1;
+  }
+  const bodyLen = iHi[mainAxis] - iLo[mainAxis];
+  const hAxis = mainAxis === 2 ? 1 : 2;
+  const wAxis = 3 - mainAxis - hAxis;
+  const bodyW = iHi[wAxis] - iLo[wAxis], bodyH = iHi[hAxis] - iLo[hAxis];
+  const domW = dHi[wAxis] - dLo[wAxis], domH = dHi[hAxis] - dLo[hAxis];
+  if (!(bodyLen > 0 && bodyW > 0 && bodyH > 0 && domW > 0 && domH > 0)) {
+    notice('blockage-preview', '');
+    note.dataset.tone = '';
+    return;
+  }
+  const blockage = 100 * (bodyW * bodyH) / (domW * domH);
+  const front = dir > 0 ? (iLo[mainAxis] - dLo[mainAxis]) : (dHi[mainAxis] - iHi[mainAxis]);
+  const back = dir > 0 ? (dHi[mainAxis] - iHi[mainAxis]) : (iLo[mainAxis] - dLo[mainAxis]);
+  const frontL = front / bodyLen, backL = back / bodyLen;
+  const warn = blockage > BLOCKAGE_LIMIT || frontL < 3 || backL < 10;
+  let text = `Blockage Estimate (예상 막힘 · 물체 박스 기준) ${format(blockage, '%')} · 앞 ${format(frontL)} L · 뒤 ${format(backL)} L`;
+  if (warn) {
+    const scale = blockage > BLOCKAGE_LIMIT ? Math.sqrt((bodyW * bodyH / (BLOCKAGE_LIMIT / 100)) / (domW * domH)) : 1;
+    const needW = Math.ceil(domW * scale), needH = Math.ceil(domH * scale);
+    const needFront = Math.ceil(3 * bodyLen), needBack = Math.ceil(10 * bodyLen);
+    text += ` — 권장 기준(막힘 ≤ ${BLOCKAGE_LIMIT} %, 앞 ≥ 3 L, 뒤 ≥ 10 L) 미달. 필요 크기: 폭 ${formatCount(needW)} · 높이 ${formatCount(needH)} mm, 앞 ${formatCount(needFront)} · 뒤 ${formatCount(needBack)} mm`;
+  } else {
+    text += ' — 외부 유동 권장 기준 충족';
+  }
+  notice('blockage-preview', text);
+  note.dataset.tone = warn ? 'warning' : '';
+}
+
+function updateSlipUi() {
+  const summary = byId('slip-summary');
+  const clear = byId('slip-clear');
+  const groundField = byId('ground-speed-field');
+  if (!summary || !clear) return;
+  const total = slipRefs.size + freestreamRefs.size + movingGroundRefs.size;
+  clear.disabled = total === 0;
+  if (groundField) groundField.hidden = movingGroundRefs.size === 0;
+  const parts = [];
+  if (slipRefs.size) parts.push(`미끄럼 외벽 ${slipRefs.size}면`);
+  if (freestreamRefs.size) parts.push(`자유류 ${freestreamRefs.size}면`);
+  if (movingGroundRefs.size) parts.push(`움직이는 바닥 ${movingGroundRefs.size}면`);
+  summary.textContent = parts.length
+    ? `${parts.join(' · ')} (3D에서 역할을 고르고 면 클릭)`
+    : '미지정 · 모든 벽에 무미끄럼 조건과 경계층을 적용합니다.';
+  updateRefinementNote();
+}
+
+function autoSelectOuterSlip() {
+  if (!domainBounds || !planarFaces.size) return;
+  const role = byId('outer-auto-role')?.value === 'freestream' ? 'freestream' : 'slip';
+  const [xmin, ymin, zmin, xmax, ymax, zmax] = domainBounds;
+  const tol = Math.max(1e-2, Math.max(xmax - xmin, ymax - ymin, zmax - zmin) * 1e-3);
+  const gdlRef = gdlEnabled() ? byId('gdl-face').value : '';
+  const candidates = [];
+  for (const [ref, face] of planarFaces.entries()) {
+    if (ref === ports.inlet.value || ref === ports.outlet.value || ref === gdlRef) continue;
+    const b = face.bounds_mm;
+    if (!Array.isArray(b) || b.length !== 6) continue;
+    const onFloor = Math.abs(b[2] - zmin) <= tol && Math.abs(b[5] - zmin) <= tol;
+    if (onFloor) continue;
+    const onOuter = (Math.abs(b[0] - xmin) <= tol && Math.abs(b[3] - xmin) <= tol)
+      || (Math.abs(b[0] - xmax) <= tol && Math.abs(b[3] - xmax) <= tol)
+      || (Math.abs(b[1] - ymin) <= tol && Math.abs(b[4] - ymin) <= tol)
+      || (Math.abs(b[1] - ymax) <= tol && Math.abs(b[4] - ymax) <= tol)
+      || (Math.abs(b[2] - zmax) <= tol && Math.abs(b[5] - zmax) <= tol);
+    if (onOuter) candidates.push(ref);
+  }
+  const availableWalls = [...planarFaces.keys()].filter(ref => ref !== ports.inlet.value && ref !== ports.outlet.value && ref !== gdlRef);
+  if (!candidates.length || (!interiorBounds && candidates.length >= availableWalls.length)) {
+    byId('pick-status').textContent = '자동 선택할 외곽 외벽(입구·출구·바닥 제외)이 없습니다. 3D에서 직접 면을 선택하세요.';
+    return;
+  }
+  for (const ref of candidates) {
+    slipRefs.delete(ref);
+    freestreamRefs.delete(ref);
+    movingGroundRefs.delete(ref);
+  }
+  if (role === 'freestream') {
+    freestreamRefs = new Set(candidates);
+  } else {
+    slipRefs = new Set(candidates);
+  }
+  setActivePort(role);
+  byId('pick-status').textContent = `외곽 외벽 ${candidates.length}개 면을 ${specialRoleLabels[role]}(으)로 지정했습니다(바닥 제외).`;
+  syncPorts();
+  rememberConditions();
+}
+
 function syncPorts() {
   ports.inlet.querySelectorAll('option').forEach((option) => {
     option.disabled = !option.value || option.value === ports.outlet.value;
@@ -742,11 +982,31 @@ function syncPorts() {
   ports.outlet.querySelectorAll('option').forEach((option) => {
     option.disabled = !option.value || option.value === ports.inlet.value;
   });
+  const gdlRef = gdlEnabled() ? byId('gdl-face').value : '';
+  const seen = new Set();
+  for (const set of [slipRefs, freestreamRefs, movingGroundRefs]) {
+    for (const ref of [...set]) {
+      if (!planarFaces.has(ref) || ref === ports.inlet.value || ref === ports.outlet.value || ref === gdlRef || seen.has(ref)) {
+        set.delete(ref);
+      } else {
+        seen.add(ref);
+      }
+    }
+  }
   const gdlFace = gdlEnabled() && planarFaces.get(byId('gdl-face').value);
+  const roleHighlights = (set, color) => [...set].flatMap((ref) => {
+    const face = planarFaces.get(ref);
+    return face ? [{id: face.id, color}] : [];
+  });
   viewport?.setFaceHighlights([...Object.entries(ports).flatMap(([role, select]) => {
     const face = planarFaces.get(select.value);
     return face ? [{id: face.id, color: portColors[role]}] : [];
-  }), ...(gdlFace ? [{id: gdlFace.id, color: portColors.gdl}] : [])]);
+  }), ...(gdlFace ? [{id: gdlFace.id, color: portColors.gdl}] : []),
+  ...roleHighlights(slipRefs, portColors.slip),
+  ...roleHighlights(freestreamRefs, portColors.freestream),
+  ...roleHighlights(movingGroundRefs, portColors.movingGround)]);
+  updateSlipUi();
+  updateBlockagePreview();
   setActivePort(activePort);
   updateInletEquivalent();
   updateConditionNotes('');
@@ -754,6 +1014,52 @@ function syncPorts() {
 }
 
 function setPort(role, ref) {
+  const gdlRef = gdlEnabled() ? byId('gdl-face').value : '';
+  if (role === 'wall') {
+    const face = planarFaces.get(ref);
+    if (!face || ref === ports.inlet.value || ref === ports.outlet.value || ref === gdlRef) {
+      byId('pick-status').textContent = '입구·출구·GDL이 아닌 면을 선택하면 일반 벽(무미끄럼)으로 되돌립니다.';
+      return;
+    }
+    slipRefs.delete(ref);
+    freestreamRefs.delete(ref);
+    movingGroundRefs.delete(ref);
+    byId('pick-status').textContent = '일반 벽(무미끄럼) 지정 · ' + faceLabel(face);
+    syncPorts();
+    rememberConditions();
+    return;
+  }
+  const targetSet = specialRoleSet(role);
+  if (targetSet) {
+    const face = planarFaces.get(ref);
+    const label = specialRoleLabels[role];
+    if (!face || ref === ports.inlet.value || ref === ports.outlet.value || ref === gdlRef) {
+      byId('pick-status').textContent = `${label}은(는) 입구·출구·GDL이 아닌 유체 체적의 평면을 선택하세요.`;
+      return;
+    }
+    if (targetSet.has(ref)) {
+      targetSet.delete(ref);
+      byId('pick-status').textContent = `${label} 해제(일반 벽) · ` + faceLabel(face);
+    } else {
+      if (role !== 'movingGround' && !interiorBounds) {
+        const remainingWalls = [...planarFaces.keys()].filter(k =>
+          k !== ports.inlet.value && k !== ports.outlet.value && k !== gdlRef
+          && !slipRefs.has(k) && !freestreamRefs.has(k) && k !== ref);
+        if (remainingWalls.length < 1) {
+          byId('pick-status').textContent = '최소 1개 이상의 벽면(일반 벽 또는 움직이는 바닥)이 남아 있어야 합니다.';
+          return;
+        }
+      }
+      slipRefs.delete(ref);
+      freestreamRefs.delete(ref);
+      movingGroundRefs.delete(ref);
+      targetSet.add(ref);
+      byId('pick-status').textContent = `${label} 지정 · ` + faceLabel(face);
+    }
+    syncPorts();
+    rememberConditions();
+    return;
+  }
   if (role === 'gdl') {
     const face = planarFaces.get(ref);
     if (!face || ref === ports.inlet.value || ref === ports.outlet.value) {
@@ -811,8 +1117,9 @@ const conditionsKey = 'flowform-flow-conditions-v1';
 const conditionProjects = 20;
 const conditionFields = ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'inlet-condition', 'inlet-unit',
   'inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'compute-backend', 'end-time',
-  'time-step-mode', 'time-step', 'save-mode', 'save-count', 'save-interval', 'mesh-size', 'mesh-method',
-  'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'gdl-enabled', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through'];
+  'time-step-mode', 'time-step', 'save-mode', 'save-start', 'save-count', 'save-interval', 'mesh-size', 'mesh-method',
+  'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'surface-refinement-target',
+  'refinement-box-level', ...boxCoordIds, 'outer-auto-role', 'ground-speed', 'gdl-enabled', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through'];
 let restoredBackend = null;
 
 function storedConditions() {
@@ -829,6 +1136,10 @@ function rememberConditions() {
   const values = Object.fromEntries(conditionFields.map(id => [id, byId(id).value]));
   values['gdl-enabled'] = gdlEnabled();
   values['gdl-face'] = byId('gdl-face').value;
+  values['slip-refs'] = [...slipRefs];
+  values['freestream-refs'] = [...freestreamRefs];
+  values['moving-ground-refs'] = [...movingGroundRefs];
+  values['refinement-box-enabled'] = byId('refinement-box-enabled').checked;
   values.model_chosen = modelChosen[''];
   values.backend_default = BACKEND_DEFAULT_VERSION;
   values.schedule = byId('schedule-fields').hidden ? [] : [...byId('schedule').children].map(row => ({
@@ -853,9 +1164,13 @@ function restoreConditions(source) {
   for (const id of ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'inlet-condition']) set(id);
   showInletUnits('', values['inlet-unit']);
   for (const id of ['inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'end-time', 'time-step-mode',
-    'time-step', 'save-mode', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness',
-    'curvature-refinement', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through', 'gdl-face']) set(id);
+    'time-step', 'save-mode', 'save-start', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness',
+    'curvature-refinement', 'surface-refinement-target', 'refinement-box-level', ...boxCoordIds, 'outer-auto-role', 'ground-speed', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through', 'gdl-face']) set(id);
   byId('gdl-enabled').checked = values['gdl-enabled'] === true;
+  byId('refinement-box-enabled').checked = values['refinement-box-enabled'] === true;
+  slipRefs = new Set((Array.isArray(values['slip-refs']) ? values['slip-refs'] : []).filter(ref => planarFaces.has(ref)));
+  freestreamRefs = new Set((Array.isArray(values['freestream-refs']) ? values['freestream-refs'] : []).filter(ref => planarFaces.has(ref)));
+  movingGroundRefs = new Set((Array.isArray(values['moving-ground-refs']) ? values['moving-ground-refs'] : []).filter(ref => planarFaces.has(ref)));
   modelChosen[''] = values.model_chosen === true;
   // The GPU option is enabled only once the environment answers (showEnvironment).
   restoredBackend = typeof values['compute-backend'] === 'string' ? values['compute-backend'] : null;
@@ -883,8 +1198,9 @@ function restorePorts(found) {
   for (const role of roles) ports[role].value = found[role].ref;
   const missing = Object.keys(ports).filter(role => !roles.includes(role));
   const moved = roles.some(role => found[role].match === 'moved');
+  const generated = roles.every(role => found[role].match === 'generated');
   const names = roles.map(role => roleLabels[role]).join('·');
-  byId('pick-status').textContent = (moved
+  byId('pick-status').textContent = (generated ? '사행 유로의 입·출구 연장부 끝 면을 자동 지정했습니다.' : moved
     ? '형상이 바뀌어 이전 ' + names + '와 같은 쪽을 향하는 가장 가까운 면으로 다시 지정했습니다. 3D 보기에서 확인하세요.'
     : '이전 ' + names + ' 선택을 유지했습니다.')
     + (missing.length ? ' ' + missing.map(role => roleLabels[role]).join('·') + '는 확실히 찾지 못했으니 다시 지정하세요.' : '');
@@ -893,14 +1209,45 @@ function restorePorts(found) {
   rememberPorts();
 }
 
+let domainBounds = null;
+
+function updateDomainSection() {
+  const button = byId('domain-section');
+  const controls = byId('domain-section-controls');
+  if (!button || !controls) return;
+  button.disabled = !domainBounds;
+  if (!domainBounds) button.setAttribute('aria-pressed', 'false');
+  const active = button.getAttribute('aria-pressed') === 'true';
+  controls.hidden = !active;
+  if (!active) {
+    viewport?.setSection(-1, 0);
+    return;
+  }
+  const axis = Number(byId('domain-cut-axis').value);
+  const low = domainBounds[axis];
+  const high = domainBounds[axis + 3];
+  const coordinate = low + (high - low) * byId('domain-cut-fraction').valueAsNumber / 1000;
+  const label = 'XYZ'[axis] + ' = ' + format(Math.abs(coordinate) < 1e-9 ? 0 : coordinate, 'mm');
+  byId('domain-cut-location').textContent = label;
+  byId('domain-cut-fraction').setAttribute('aria-valuetext', label);
+  viewport?.setSection(axis, coordinate);
+}
+
 function clearDomain() {
   documentState = null;
+  domainBounds = null;
+  interiorBounds = null;
   byId('project-name-note').hidden = true;
   planarFaces = new Map();
+  slipRefs = new Set();
+  freestreamRefs = new Set();
+  movingGroundRefs = new Set();
+  viewport?.setRefinementBox(null);
   byId('domain-preview').hidden = true;
   byId('domain-volume').hidden = true;
   byId('domain-status').hidden = false;
   viewport?.setModel(null);
+  updateDomainSection();
   renderFaceOptions();
   syncPorts();
 }
@@ -909,11 +1256,13 @@ function showDomain(domain, source) {
   cadVolume=domain.volume;
   if (!domain) throw new Error('3D CAD에서 절삭으로 유체 체적을 지정하거나 유체 체적이 있는 프로젝트를 여세요.');
   documentState = source;
+  domainBounds = domain.bounds ?? null;
+  interiorBounds = domain.interior_bounds_mm ?? null;
   planarFaces = new Map(domain.faces.filter((face) =>
     typeof face.ref === 'string' && face.area_mm2 > 0 && Array.isArray(face.center_mm),
   ).map((face) => [face.ref, face]));
   const dimensions = domain.bounds.slice(3).map((value, axis) => format(value - domain.bounds[axis])).join(' × ');
-  badge(byId('domain-volume'), format(domain.volume, 'mm³'));
+  badge(byId('domain-volume'), formatVolume(domain.volume));
   byId('domain-volume').hidden = false;
   byId('domain-status').textContent = dimensions + ' mm (X × Y × Z) · ' + planarFaces.size + '개 선택 가능한 평면';
   if (domain.solids !== 1) {
@@ -932,6 +1281,7 @@ function showDomain(domain, source) {
     viewport.setView('iso');
     viewport.fit();
   }
+  updateDomainSection();
   syncPorts();
 }
 
@@ -947,14 +1297,14 @@ async function loadDomain(source) {
   }
   try {
     const previous = previousPorts(source);
-    const {domain, revision, ports: found} = await request('/api/flow/domain', previous ? {...source, previousPorts: previous} : source);
+    const {domain, revision, ports: found, preferredPorts} = await request('/api/flow/domain', previous ? {...source, previousPorts: previous} : source);
     if (version === domainVersion) {
       currentRevision = revision;
       showDomain(domain, source);
       byId('project-name-note').hidden = !documentState || Boolean(projectName(source)?.trim());
       if (documentState) {
         const restored = restoreConditions(source);
-        restorePorts(found);
+        restorePorts(preferredPorts ?? found);
         if (restored) byId('pick-status').textContent += ' 지난 해석 조건(유체·입구·솔버·메쉬)를 불러왔습니다.';
       }
       showProgress(shownRun);
@@ -979,7 +1329,7 @@ function runLabel(run) {
 // "입구 2 × 1 mm": what tells otherwise same-named design runs apart.
 function inletSizeText(face, sides = rectangleSides(face)) {
   if (sides) return '입구 ' + sides.map(side => format(side)).join(' × ') + ' mm';
-  return face?.area_mm2 > 0 ? '입구 ' + format(face.area_mm2, 'mm²') : '';
+  return face?.area_mm2 > 0 ? '입구 ' + formatArea(face.area_mm2) : '';
 }
 
 function chooseRun(id, method) {
@@ -1021,7 +1371,7 @@ function shapeFacts(run) {
   const parts = [];
   const inlet = inletSizeText(setup.inlet, brief.inlet_sides_mm ?? undefined);
   if (inlet) parts.push(inlet);
-  if (brief.volume_mm3 > 0) parts.push('체적 ' + format(brief.volume_mm3, 'mm³'));
+  if (brief.volume_mm3 > 0) parts.push('체적 ' + formatVolume(brief.volume_mm3));
   const method = brief.mesh_method ?? setup.mesh_method;
   parts.push((meshShortNames[method] ?? '메쉬') + ' ' + format(setup.mesh_mm, 'mm')
     + (brief.cells > 0 ? ' · ' + formatCount(brief.cells) + '셀' : '')
@@ -1035,7 +1385,7 @@ function conditionFacts(run) {
   if (run.mesh_only || setup.mesh_only) return '메쉬만 생성';
   const parts = [shortFluid(setup.fluid),
     (setup.mode === 'transient' ? '비정상' : '정상') + ' ' + (setup.flow_model === 'kOmegaSST' ? 'k-ω SST' : '층류')];
-  if (brief.flow_ml_min > 0) parts.push(format(brief.flow_ml_min, 'mL/min') + ' (' + format(brief.mean_speed_m_s, 'm/s') + ')');
+  if (brief.flow_ml_min > 0) parts.push(formatFlowRate(brief.flow_ml_min) + ' (' + format(brief.mean_speed_m_s, 'm/s') + ')');
   else if (setup.inlet_speed_m_s > 0) parts.push('입구 ' + format(setup.inlet_speed_m_s, 'm/s'));
   if (brief.re > 0) parts.push('Re ' + format(brief.re));
   if (setup.mode === 'transient' && setup.end_time_s > 0) parts.push(format(setup.end_time_s, 's') + '까지');
@@ -1404,7 +1754,7 @@ async function showDesignComparison() {
       cell.textContent = row.error;
     } else {
       const shape = [row.project_name, inletSizeText({area_mm2: row.inlet_area_mm2}, row.inlet_sides_mm),
-        row.volume_mm3 > 0 ? '체적 ' + format(row.volume_mm3, 'mm³') : ''].filter(Boolean).join(' · ');
+        row.volume_mm3 > 0 ? '체적 ' + formatVolume(row.volume_mm3) : ''].filter(Boolean).join(' · ');
       const cells = [
         shape || '—',
         row.mode === 'transient' ? '비정상 · ' + format(row.result_time_s, 's') : '정상',
@@ -1530,6 +1880,27 @@ function failureSetupTab(stage) {
 
 const runTimeFormat = new Intl.DateTimeFormat('ko-KR', {dateStyle: 'medium', timeStyle: 'short'});
 const steadyIterationLimit = 2000;
+const timingStorageKey = 'flowform-run-timing-v1';
+
+function loadRunTiming(id) {
+  if (!id) return {samples: []};
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(timingStorageKey) ?? 'null');
+    if (saved && saved.id === id && Array.isArray(saved.samples)) {
+      saved.samples = saved.samples.filter(s => Number.isFinite(s?.at) && Number.isFinite(s?.progress));
+      return saved;
+    }
+  } catch { /* sessionStorage may be unavailable. */ }
+  return {id, samples: []};
+}
+
+function saveRunTiming() {
+  if (!runTiming.id || !runTiming.samples.length) return;
+  try {
+    sessionStorage.setItem(timingStorageKey, JSON.stringify(runTiming));
+  } catch { /* Ignore quota or storage restrictions. */ }
+}
+
 let runTiming = {samples: []};
 
 function formatDuration(seconds) {
@@ -1547,6 +1918,7 @@ function recordTimingSample(run, update, now) {
   if (runTiming.flow !== run.applied_ml_min) {
     runTiming.flow = run.applied_ml_min;
     runTiming.samples = [];
+    saveRunTiming();
   }
   if (!update || !Number.isFinite(update.time)) return;
   const transient = run.setup.mode === 'transient';
@@ -1555,13 +1927,14 @@ function recordTimingSample(run, update, now) {
     ? update.time - (current.delta_t ?? 0)
     : transient ? update.time : update.time - 1;
   const samples = runTiming.samples;
-  if (samples.length && progress <= samples.at(-1).progress) return;
+  if (samples.length && (progress <= samples.at(-1).progress || now <= samples.at(-1).at)) return;
   samples.push({at: now, progress});
   while (samples.length > 2 && samples[1].at < now - 60_000) samples.shift();
+  saveRunTiming();
 }
 
 function showRunTiming(run, update) {
-  if (runTiming.id !== run?.id) runTiming = {id: run?.id, samples: []};
+  if (runTiming.id !== run?.id) runTiming = loadRunTiming(run?.id);
   const active = run?.status === 'running';
   const terminal = ['complete', 'failed', 'stopped'].includes(run?.status);
   const now = Date.now();
@@ -1600,19 +1973,19 @@ function showRunTiming(run, update) {
     return;
   }
 
-  const sampledAt = performance.now();
-  recordTimingSample(run, update, sampledAt);
+  recordTimingSample(run, update, now);
   const first = runTiming.samples[0], last = runTiming.samples.at(-1);
   const windowMs = last && first ? last.at - first.at : 0;
-  if (runTiming.samples.length < 3 || windowMs < 8_000 || sampledAt - last.at > 30_000) {
+  if (runTiming.samples.length < 2 || windowMs < 8_000 || now - last.at > 300_000) {
     remaining.textContent = '진행 속도 측정 중';
     notice('run-timing-note', '');
     return;
   }
   const transient = run.setup.mode === 'transient';
   const target = transient ? run.setup.end_time_s : steadyIterationLimit;
-  const remainingMs = (target - last.progress) * windowMs / (last.progress - first.progress);
-  const estimatedFinish = now + remainingMs;
+  const baseRemainingMs = (target - last.progress) * windowMs / (last.progress - first.progress);
+  const estimatedFinish = last.at + baseRemainingMs;
+  const remainingMs = estimatedFinish - now;
   if (!(remainingMs > 0 && estimatedFinish <= 8.64e15)) {
     remaining.textContent = '완료 시각 계산 중';
     notice('run-timing-note', '');
@@ -1664,6 +2037,15 @@ function showProgress(run) {
     else if (run && index === current && run.status === 'running') [label, state] = ['진행 중', 'active'];
     else if (run && index === current && run.status === 'failed') [label, state] = ['실패', 'error'];
     step.dataset.state = state;
+    if (step.dataset.stage === 'mesh' && state === 'active' && Number.isFinite(run?.mesh_progress)) {
+      const pct = Math.max(0, Math.min(100, Math.round(run.mesh_progress)));
+      label = `진행 중 · ${pct}%`;
+      step.dataset.progress = String(pct);
+      step.style.setProperty('--mesh-progress', `${pct}%`);
+    } else if (step.dataset.stage === 'mesh') {
+      delete step.dataset.progress;
+      step.style.removeProperty('--mesh-progress');
+    }
     if (state === 'active') step.setAttribute('aria-current', 'step');
     else step.removeAttribute('aria-current');
     step.querySelector('small').textContent = label;
@@ -1981,7 +2363,7 @@ function showMesh(run) {
         + (mesh.layers.minimum != null ? ' · 최소 ' + formatCount(mesh.layers.minimum) : '')]
         : ['Nodes (절점)', formatCount(mesh.nodes)],
     maxAngle != null ? ['Max Non-orthogonality (최대 비직교각)', format(maxAngle, '°')]
-        : ['Inlet Area (입구 면적)', format(mesh.inlet_area_mm2, 'mm²')],
+        : ['Inlet Area (입구 면적)', formatArea(mesh.inlet_area_mm2)],
     ];
     readouts.replaceChildren(...measurements.map(([term, value]) => description(term, value)));
   }
@@ -2000,8 +2382,8 @@ function showMesh(run) {
     ...(mesh.curvature_refinement != null ? [['곡면 세분화', mesh.curvature_refinement ? formatCount(mesh.curvature_refinement) + '단계 (곡면 셀 1/' + 2 ** mesh.curvature_refinement + ')' : '끔']] : []),
     ...layerRegionRows(mesh),
     ['절점', formatCount(mesh.nodes)],
-    ['입구 면적', format(mesh.inlet_area_mm2, 'mm²')],
-    ['출구 면적', format(mesh.outlet_area_mm2, 'mm²')],
+    ['입구 면적', formatArea(mesh.inlet_area_mm2)],
+    ['출구 면적', formatArea(mesh.outlet_area_mm2)],
     ['입구 / 출구 / 벽 메쉬면', [faces?.inlet, faces?.outlet, faces?.walls].map(formatCount).join(' / ')],
     ...(maxAngle != null ? [['최대 비직교각', format(maxAngle, '°') + ' (20° 이하 보정 불필요 · 70° 초과 checkMesh 불합격)']] : []),
     ...(quality ? [['직교 품질 평균 (cos 비직교각)', formatOrthogonality(quality.average)]]
@@ -2130,6 +2512,23 @@ function showResults(run) {
     ['Inlet Pressure (입구 평균 압력)', format(summary.inlet_pressure_pa, 'Pa')],
     ['Outlet Pressure (출구 평균 압력)', format(summary.outlet_pressure_pa, 'Pa')],
   ];
+  byId('pressure-data').replaceChildren(...pressure.map(([term, value]) => description(term, value)));
+  notice('convergence-note', summary.steady_converged === false ? unconvergedText(summary) : '');
+  renderResultFacts(run);
+  if (run.setup?.mode === 'transient' && summary.aerodynamics && externalFlow(run.setup)) refreshAerodynamics(run, null);
+  drawChart(run.profile);
+}
+
+let aeroRequestVersion = 0;
+
+// Same rule as cfd_case.external_flow: older internal-channel runs stored body forces from rib walls.
+const externalFlow = setup => ['slip_faces', 'has_slip', 'freestream_faces', 'has_freestream',
+  'moving_ground_faces', 'has_moving_ground'].some(key => Array.isArray(setup?.[key]) ? setup[key].length : setup?.[key]);
+
+function renderResultFacts(run, aeroOverride = null) {
+  const summary = run?.summary;
+  if (!summary) return;
+  const aero = externalFlow(run.setup) ? aeroOverride ?? summary.aerodynamics : null;
   const imbalance = summary.flux_imbalance_percent;
   const facts = [
     ['Cells (셀 수)', formatCount(summary.cells)],
@@ -2138,16 +2537,91 @@ function showResults(run) {
     ['Flux Imbalance (경계 유량 불일치율)', format(imbalance, '%')],
     ...(run.setup?.gdl ? [
       ['GDL Inflow (GDL 유입 유량)', summary.gdl_inflow_m3_s == null ? '미기록'
-        : format(summary.gdl_inflow_percent, '%') + ' · ' + format(summary.gdl_inflow_m3_s * 6e7, 'mL/min')],
+        : format(summary.gdl_inflow_percent, '%') + ' · ' + formatFlowRate(summary.gdl_inflow_m3_s * 6e7)],
       ['GDL (두께 · K 면/두께)', format(run.setup.gdl.thickness_mm, 'mm') + ' · ' + format(run.setup.gdl.permeability_in_plane_m2)
         + ' / ' + format(run.setup.gdl.permeability_through_m2, 'm²')],
     ] : []),
+    ...(() => {
+      const roles = [];
+      const slipN = run.setup?.slip_faces?.length ?? 0;
+      const freeN = run.setup?.freestream_faces?.length ?? 0;
+      const moveN = run.setup?.moving_ground_faces?.length ?? 0;
+      if (slipN) roles.push(`미끄럼 외벽 ${slipN}면`);
+      if (freeN) roles.push(`자유류 ${freeN}면`);
+      if (moveN) {
+        const speed = run.setup?.ground_speed_m_s ?? run.setup?.inlet_speed_m_s;
+        roles.push(`움직이는 바닥 ${moveN}면` + (Number.isFinite(speed) ? ` (${format(speed, 'm/s')})` : ''));
+      }
+      return roles.length ? [['Outer & Ground (외벽·바닥 경계)', roles.join(' · ')]] : [];
+    })(),
+    ...(aero ? (() => {
+      const fmtForce = value => !Number.isFinite(value) ? '—'
+        : (Math.abs(value) > 0 && Math.abs(value) < 1 ? format(value * 1000, 'mN') : format(value, 'N'));
+      const fmtWithStd = (val, std, formatter) => formatter(val) + (Number.isFinite(std) ? ' ± ' + formatter(std) : '');
+      const absDrag = Math.abs(aero.drag_force_n ?? 0);
+      const pShare = absDrag > 0 && Number.isFinite(aero.drag_pressure_n)
+        ? ' · 압력 ' + format(100 * Math.abs(aero.drag_pressure_n) / (Math.abs(aero.drag_pressure_n) + Math.abs(aero.drag_viscous_n ?? 0)), '%')
+        : '';
+      const liftAxis = aero.lift_axis ? 'F' + aero.lift_axis.toLowerCase() : 'Fz';
+      const latAxis = aero.lateral_axis ? 'F' + aero.lateral_axis.toLowerCase() : null;
+      const areaMethod = aero.frontal_area_method === 'front' ? ' · 앞면 투영'
+        : aero.frontal_area_method === 'back' ? ' · 뒷면 투영'
+          : aero.frontal_area_method === 'average' ? ' · 앞·뒤 평균' : '';
+      const avgWindow = aero.time_averaged
+        ? (Number.isFinite(aero.avg_start_s) && Number.isFinite(aero.avg_end_s)
+          ? ` · 평균 구간 ${format(aero.avg_start_s)}~${format(aero.avg_end_s)} s`
+          : ' · 0초부터 평균')
+        : '';
+      const rows = [
+        ['Cd (항력계수' + (aero.time_averaged ? ' · 평균' : '') + ')', fmtWithStd(aero.cd, aero.cd_std, v => format(v)) + avgWindow + pShare],
+        ['Drag Force (항력' + (aero.drag_axis ? ' · F' + aero.drag_axis : '') + ')', fmtWithStd(aero.drag_force_n, aero.drag_force_std_n, fmtForce)],
+        ['Cl (양력계수 · ' + liftAxis + ')', fmtWithStd(aero.cl, aero.cl_std, v => format(v))],
+        [latAxis ? `Transverse Forces (수직 힘 · ${latAxis} / ${liftAxis})` : `Lift Force (양력 · ${liftAxis})`,
+          latAxis && Number.isFinite(aero.lateral_force_n)
+            ? `${latAxis} ${fmtWithStd(aero.lateral_force_n, aero.lateral_force_std_n, fmtForce)} / ${liftAxis} ${fmtWithStd(aero.lift_force_n, aero.lift_force_std_n, fmtForce)}`
+            : fmtWithStd(aero.lift_force_n, aero.lift_force_std_n, fmtForce)],
+        ['Frontal Area (정면 투영 면적)', formatArea((aero.frontal_area_m2 ?? 0) * 1e6) + areaMethod],
+      ];
+      if (Number.isFinite(aero.blockage_percent)) {
+        rows.push(['Blockage Ratio (막힘 비율)', format(aero.blockage_percent, '%') + (aero.blockage_percent > BLOCKAGE_LIMIT ? ` · ${BLOCKAGE_LIMIT} % 초과` : '')]);
+      }
+      if (Number.isFinite(aero.yplus_mean)) {
+        rows.push(['Body y⁺ (물체 벽 y⁺)', '평균 ' + format(aero.yplus_mean) + ' · 최대 ' + format(aero.yplus_max)
+          + (run.setup?.flow_model === 'kOmegaSST' ? ' · ' + yPlusBand(aero.yplus_mean) : '')]);
+      }
+      return rows;
+    })() : []),
     [summary.mode === 'transient' ? 'Final Time (최종 해석 시간)' : 'Final Iteration (최종 반복)', summary.mode === 'transient' ? format(Number(summary.time_directory), 's') : formatCount(Number(summary.time_directory))],
   ];
-  byId('pressure-data').replaceChildren(...pressure.map(([term, value]) => description(term, value)));
   byId('field-data').replaceChildren(...facts.map(([term, value]) => description(term, value)));
-  notice('convergence-note', summary.steady_converged === false ? unconvergedText(summary) : '');
-  drawChart(run.profile);
+  // Judged from the values: runs saved before 2026-12-02 stored the old y+ 30~300 and 5 % flags.
+  const yPlusHigh = run.setup?.flow_model === 'kOmegaSST' && aero?.yplus_max > 300;
+  const blockageHigh = aero?.blockage_percent > BLOCKAGE_LIMIT;
+  const aeroNotes = [];
+  if (aero?.time_averaged && Number.isFinite(aero.avg_start_s)) {
+    aeroNotes.push(`비정상 항력·양력은 ${format(aero.avg_start_s)}~${format(aero.avg_end_s)} s (${formatCount(aero.avg_samples)}스텝) 평균 ± 표준편차입니다.`);
+  }
+  if (blockageHigh) {
+    const hasFreestream = Boolean(aero?.has_freestream || run.setup?.freestream_faces?.length);
+    aeroNotes.push(`막힘 비율이 ${format(aero.blockage_percent, '%')}로 ${BLOCKAGE_LIMIT} %를 넘어 Cd가 실제보다 크게 나올 수 있습니다. 계산 영역의 폭·높이를 키우세요.`
+      + (hasFreestream ? ' 자유류 경계라 막힘 영향이 미끄럼 외벽보다 작음.' : ''));
+  }
+  if (yPlusHigh) {
+    aeroNotes.push(`k-ω SST의 body y⁺ 최대 ${format(aero.yplus_max)}가 300을 넘어 벽함수 범위를 벗어났습니다. 물체 주변 메쉬나 경계층 첫 층을 줄이세요.`);
+  }
+  notice('aero-note', aeroNotes.join(' '));
+  byId('aero-note').dataset.tone = (blockageHigh || yPlusHigh) ? 'warning' : '';
+}
+
+async function refreshAerodynamics(run, startSec = null) {
+  if (!run?.id || run.mesh_only || run.setup?.mode !== 'transient') return;
+  const version = ++aeroRequestVersion;
+  const query = startSec === null ? '' : '?' + new URLSearchParams({start: String(startSec)});
+  try {
+    const result = await request(runPath + '/' + run.id + '/aero' + query);
+    if (version !== aeroRequestVersion || shownRun?.id !== run.id) return;
+    if (result?.available && result.aerodynamics) renderResultFacts(run, result.aerodynamics);
+  } catch { /* Keep stored summary.aerodynamics when recomputation is unavailable. */ }
 }
 
 // A steady run that hit the iteration limit: its pressure drop may still have
@@ -2340,6 +2814,7 @@ async function refresh() {
     const historyRuns = byId('archived-runs').checked ? (await request(runPath + '?archived=1')).runs : runs;
     if (version !== refreshVersion) return;
     showHistory(historyRuns);
+    timeHistory.setCandidates(runs);
     if (!chosen) showRun(null);
     if (chosen) {
       const record = runs.find((run) => run.id === chosen);
@@ -2373,7 +2848,14 @@ async function submitRun(event) {
     width_cells:byId('width-cells').valueAsNumber || null,height_cells:byId('height-cells').valueAsNumber || null,
     ...(byId('mesh-method').value === 'snappy-hex' ? {boundary_layers: byId('boundary-layers').valueAsNumber,
       layer_thickness_mm: byId('layer-thickness').valueAsNumber || null,
-      curvature_refinement: Number(byId('curvature-refinement').value)} : {}),
+      curvature_refinement: Number(byId('curvature-refinement').value),
+      surface_refinement_target: byId('surface-refinement-target').value,
+      refinement_box: refinementBoxRequest()} : {}),
+    slip_refs: [...slipRefs],
+    freestream_refs: [...freestreamRefs],
+    moving_ground_refs: [...movingGroundRefs],
+    ground_speed_m_s: movingGroundRefs.size && Number.isFinite(byId('ground-speed').valueAsNumber)
+      ? byId('ground-speed').valueAsNumber : null,
     compute_backend: byId('compute-backend').value,
     mode: byId('mode').value,
     live: byId('mode').value === 'transient',
@@ -2483,7 +2965,10 @@ function resetSchedule(prefix, rows = []) {
 function timedInputs(prefix) {
   if (byId(prefix + 'mode').value !== 'transient') return {};
   const saveMode = byId(prefix + 'save-mode').value;
-  if (saveMode === 'count' && !environment?.contour_save_count) {
+  const start = byId(prefix + 'save-start').valueAsNumber;
+  const end = byId(prefix + 'end-time').valueAsNumber;
+  if (!(start >= 0 && start < end)) throw new Error('컨투어 저장 시작 시각을 0 이상, 종료 시각 미만으로 입력하세요.');
+  if (['count', 'video'].includes(saveMode) && !environment?.contour_save_count) {
     throw new Error('실행 서비스 재시작 후 컨투어 저장 개수를 사용할 수 있습니다.');
   }
   const schedule = [];
@@ -2495,11 +2980,12 @@ function timedInputs(prefix) {
     schedule.push({time_s: time.valueAsNumber, ml_min: rate.valueAsNumber});
   }
   return {
-    end_time_s: byId(prefix + 'end-time').valueAsNumber,
+    end_time_s: end,
     time_step_mode: byId(prefix + 'time-step-mode').value,
     step_count: byId(prefix + 'time-step').valueAsNumber,
     save_interval_s: saveMode === 'interval' ? byId(prefix + 'save-interval').valueAsNumber : null,
-    save_count: saveMode === 'count' ? byId(prefix + 'save-count').valueAsNumber : null,
+    save_count: saveMode === 'video' ? 120 : saveMode === 'count' ? byId(prefix + 'save-count').valueAsNumber : null,
+    save_start_s: start,
     flow_schedule: schedule,
     probe_points_mm: probePoints(byId(prefix + 'probe-points').value),
   };
@@ -2522,7 +3008,7 @@ function probePoints(text) {
 function showTransientFields(prefix) {
   const transient = byId(prefix + 'mode').value === 'transient';
   byId(prefix + 'transient-fields').hidden = !transient;
-  for (const id of ['end-time', 'time-step-mode', 'time-step', 'save-mode', 'probe-points']) byId(prefix + id).disabled = !transient;
+  for (const id of ['end-time', 'time-step-mode', 'time-step', 'save-mode', 'save-start', 'probe-points']) byId(prefix + id).disabled = !transient;
   const fields = byId(prefix + 'schedule-fields');
   fields.disabled = !transient || fields.hidden;
   showTimeStep(prefix);
@@ -2537,13 +3023,18 @@ function showContourSaveFields(prefix) {
     byId(prefix + 'save-' + option).disabled = !visible;
   }
   const end = byId(prefix + 'end-time').valueAsNumber;
-  const count = byId(prefix + 'save-count').valueAsNumber;
+  const start = byId(prefix + 'save-start').valueAsNumber;
   const fixed = byId(prefix + 'time-step-mode').value === 'fixed';
   const solverSteps = byId(prefix + 'time-step').valueAsNumber;
-  byId(prefix + 'save-count').max = fixed && solverSteps > 0 ? Math.min(200, solverSteps) : 200;
-  const text = active && mode === 'count' && end > 0 && count > 0
-    ? (fixed ? '약 ' : '') + format(end / count, 's') + '마다 저장 · 종료 시각 포함'
-      + (fixed ? ' · 가장 가까운 솔버 스텝에 저장합니다.' : '') : '';
+  const available = start > 0 && end > start ? solverSteps - Math.ceil(start / (end / solverSteps) - 1e-9) + 1 : solverSteps;
+  byId(prefix + 'save-count').max = fixed && available > 0 ? Math.min(200, available) : 200;
+  const count = contourSaveCount(prefix, end, solverSteps);
+  let text = '';
+  if (active && count > 0) {
+    text = `${formatCount(count)}장 · 종료 시각 포함`;
+    if (start > 0) text += ` · ${format(start, 's')}부터 저장`;
+    if (fixed) text += count > available ? ' · 저장 구간의 솔버 스텝을 늘리거나 저장 개수를 줄이세요.' : ' · 실제 솔버 스텝에 저장';
+  }
   notice(prefix + 'save-preview', text);
 }
 
@@ -2616,7 +3107,8 @@ function openMeshSolveDialog() {
     'time-step-mode': setup.time_step_mode ?? (setup.step_count ? 'fixed' : 'adaptive'),
     'time-step': setup.step_count ?? setup.requested_step_count
       ?? Math.max(1, Math.min(100000, Math.round((setup.end_time_s ?? 0.1) / (setup.time_step_s ?? 0.001)))),
-    'save-mode': setup.save_count ? 'count' : setup.save_interval_s ? 'interval' : 'auto',
+    'save-mode': setup.save_count === 120 ? 'video' : setup.save_count ? 'count' : setup.save_interval_s ? 'interval' : 'auto',
+    'save-start': setup.save_start_s ?? 0,
     'save-count': setup.save_count ?? 20,
     'save-interval': setup.save_interval_s ?? '',
   };
@@ -2638,7 +3130,7 @@ function openMeshSolveDialog() {
       + '~' + formatDisplayNumber(bounds[i + 3])).join(', ') + ' mm' : '');
   byId('saved-inlet-condition').options[1].disabled = !(inletArea > 0);
   byId('mesh-solve-source').textContent = solveSource.id + ' · 목표 메쉬 길이 '
-    + format(setup.mesh_mm, 'mm') + ' · 입구 면적 ' + format(inletArea, 'mm²');
+    + format(setup.mesh_mm, 'mm') + ' · 입구 면적 ' + formatArea(inletArea);
   showTransientFields('saved-');
   updateConditionNotes('saved-');
   notice('mesh-solve-error', '');
@@ -2692,6 +3184,28 @@ byId('gdl-face').addEventListener('change', () => {
   setActivePort('gdl');
   syncPorts();
 });
+byId('slip-auto').onclick = autoSelectOuterSlip;
+byId('slip-clear').onclick = () => {
+  slipRefs.clear();
+  freestreamRefs.clear();
+  movingGroundRefs.clear();
+  byId('pick-status').textContent = '외벽·바닥 경계 지정을 모두 해제해 일반 벽으로 되돌렸습니다.';
+  syncPorts();
+  rememberConditions();
+};
+byId('refinement-box-enabled').addEventListener('change', () => {
+  if (byId('refinement-box-enabled').checked && !refinementBoxRequest()) autoFitRefinementBox(true);
+  updateRefinementBoxUi();
+  rememberConditions();
+});
+byId('refinement-box-auto').onclick = () => {
+  autoFitRefinementBox(false);
+  rememberConditions();
+};
+for (const id of ['refinement-box-level', ...boxCoordIds]) {
+  byId(id).addEventListener('input', updateRefinementBoxUi);
+  byId(id).addEventListener('change', updateRefinementBoxUi);
+}
 byId('fit-view').onclick = () => viewport?.fit();
 document.querySelectorAll('[data-mesh-view]').forEach((button) => {
   button.onclick = () => {
@@ -2811,7 +3325,7 @@ for (const prefix of ['', 'saved-']) {
   for (const id of ['end-time', 'time-step']) byId(prefix + id).oninput = () => showTimeStep(prefix);
   byId(prefix + 'time-step-mode').onchange = () => showTimeStep(prefix);
   byId(prefix + 'save-mode').onchange = () => showContourSaveFields(prefix);
-  byId(prefix + 'save-count').oninput = () => showContourSaveFields(prefix);
+  for (const id of ['save-count', 'save-interval', 'save-start']) byId(prefix + id).oninput = () => showContourSaveFields(prefix);
   byId(prefix + 'mode').onchange = () => showTransientFields(prefix);
 }
 for (const prefix of ['', 'saved-']) {
@@ -3067,11 +3581,14 @@ async function loadResiduals(run) {
   byId('solver-monitor').hidden = !id;
   const transient = run?.setup?.mode === 'transient';
   const total = run?.setup?.step_count;
+  const endTime = Number(run?.setup?.end_time_s);
   if (newRun) {
     chart.replaceChildren();
     notice('solver-diagnostics', '');
     notice('solver-diagnostic-warning', '');
-    notice('solver-step', transient ? '첫 시간 스텝 대기 중' + (total ? ' · 전체 ' + formatCount(total) + '스텝' : '') : '');
+    notice('solver-step', transient
+      ? '첫 솔버 스텝 대기 중' + (endTime > 0 ? ' · 목표 물리 시간 ' + format(endTime, 's') : (total ? ' · 전체 ' + formatCount(total) + '스텝' : ''))
+      : (id ? '첫 반복 단계 대기 중 · 최대 ' + formatCount(steadyIterationLimit) + '회' : ''));
     notice('residual-status', id ? '솔버 로그에서 잔차를 읽는 중…' : '');
   }
   if (!id) return;
@@ -3082,9 +3599,15 @@ async function loadResiduals(run) {
     if (controller.signal.aborted) return;
     if (live) showRunTiming(run, update);
     if (transient && update.step) {
-      const step = '시간 스텝 ' + formatCount(update.step) + (total ? ' / ' + formatCount(total) : '');
-      const time = ' · 해석 시간 ' + format(update.time, 's');
-      notice('solver-step', step + time);
+      const step = '솔버 스텝 ' + formatCount(update.step) + (total ? ' / ' + formatCount(total) : '');
+      const hasEnd = endTime > 0 && Number.isFinite(update.time);
+      const timeText = hasEnd ? format(update.time) + ' / ' + format(endTime, 's') : format(update.time, 's');
+      const pctText = hasEnd ? ' (' + format(Math.max(0, Math.min(100, (update.time / endTime) * 100)), '%') + ')' : '';
+      notice('solver-step', step + ' · 물리 시간 ' + timeText + pctText);
+    } else if (!transient && (update.step || Number.isFinite(update.time))) {
+      const iter = Number.isFinite(update.time) ? Math.round(update.time) : update.step;
+      const pct = Math.max(0, Math.min(100, (iter / steadyIterationLimit) * 100));
+      notice('solver-step', '반복 단계 ' + formatCount(iter) + ' / ' + formatCount(steadyIterationLimit) + ' (' + format(pct, '%') + ')');
     }
     if (transient) showStepDiagnostics(update.diagnostics, run.status);
     const rows = update.residuals;
@@ -3119,7 +3642,7 @@ async function loadResiduals(run) {
       svg.append(svgNode('line',{x1:x(t),y1:y1,x2:x(t),y2:y1+5,stroke:'currentColor',opacity:0.6}),
         svgNode('text',{x:x(t),y:y1+20,fill:'currentColor','text-anchor':'middle'},formatAxis(t)));
     }
-    svg.append(svgNode('text',{x:x0,y:266,fill:'currentColor'},steady ? 'Iteration (반복 단계)' : 'Time (해석 시간, s)'));
+    svg.append(svgNode('text',{x:x0,y:266,fill:'currentColor'},steady ? 'Iteration (반복 단계)' : 'Physical Time (물리 시간, s)'));
     const shown = fields.filter(([field]) => rows.some(row => row[field] != null));
     shown.forEach(([field,color], i) => svg.append(svgNode('text',
       {x:x1 - (shown.length-1-i)*55,y:266,fill:color,'text-anchor':'end'},field === 'omega' ? 'ω' : field)));
@@ -3142,7 +3665,9 @@ async function loadResiduals(run) {
   }
 }
 const contourPanel = createContourPanel(request, wireframeForRun);
-const timeHistory = createTimeHistory(request);
+const timeHistory = createTimeHistory(request, {
+  onStartChange: (run, startSec) => refreshAerodynamics(run, startSec),
+});
 window.addEventListener('popstate', () => {
   navigateStep(currentStep(), false);
   chooseRun(new URL(location.href).searchParams.get('run'));
@@ -3151,8 +3676,16 @@ window.addEventListener('popstate', () => {
 
 try {
   viewport = createViewport(byId('domain-canvas'), {
+    allowSectionPick: true,
     onPick: (face) => { if (face) setPort(activePort, face.ref); },
   });
+  byId('domain-section').onclick = (event) => {
+    const button = event.currentTarget;
+    button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+    updateDomainSection();
+  };
+  byId('domain-cut-axis').onchange = updateDomainSection;
+  byId('domain-cut-fraction').oninput = updateDomainSection;
 } catch {
   notice('view-error', '3D 보기를 열 수 없습니다. 경계 조건에서 면을 목록으로 선택하세요.');
 }

@@ -3,19 +3,19 @@
   src: url("/fonts/PretendardVariable.woff2") format("woff2");
   font-style: normal;
   font-weight: 100 900;
-  font-display: swap;
+  font-display: block;
 }
 @font-face {
   font-family: "JetBrains Mono";
   src: url("/fonts/JetBrainsMono-Regular.woff2") format("woff2");
   font-weight: 400;
-  font-display: swap;
+  font-display: block;
 }
 @font-face {
   font-family: "JetBrains Mono";
   src: url("/fonts/JetBrainsMono-Bold.woff2") format("woff2");
   font-weight: 700;
-  font-display: swap;
+  font-display: block;
 }
 :root {
   --canvas: #080d18;
@@ -130,6 +130,47 @@ html:has(> .flow-workspace) { scrollbar-gutter: stable; }
   border-radius: 50%;
   background: currentColor;
   content: "";
+}
+.studio-head .work-lamp {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 5px 11px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--field);
+  color: var(--muted);
+  font: 650 12.5px/1 var(--ui-font);
+  text-decoration: none;
+  white-space: nowrap;
+  margin-left: auto;
+}
+.studio-head .status-pill + .work-lamp {
+  margin-left: calc(10px - clamp(16px, 3vw, 45px));
+}
+.studio-head .work-lamp:hover { background: var(--raised); color: var(--ink); }
+.studio-head .work-lamp::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #6c7d93;
+  flex: none;
+}
+.studio-head .work-lamp[data-state="active"] {
+  border-color: #2f6f52;
+  background: #102a21;
+  color: #9ae6bd;
+}
+.studio-head .work-lamp[data-state="active"]::before {
+  background: #3ee082;
+  box-shadow: 0 0 8px #3ee082aa;
+  animation: work-lamp-pulse 2s ease-in-out infinite;
+}
+@keyframes work-lamp-pulse {
+  0%, 100% { box-shadow: 0 0 6px #3ee08299; opacity: 1; }
+  50% { box-shadow: 0 0 12px #3ee082ee; opacity: .78; }
 }
 .workspace-title { display: grid; gap: 12px; margin: 0 0 16px; }
 .workspace-title h1 { font-size: clamp(1.35rem, 2.4vw, 1.85rem); }
@@ -283,9 +324,13 @@ html:has(> .flow-workspace) { scrollbar-gutter: stable; }
 .review-tools label { display:inline-flex; align-items:center; gap:6px; }
 .review-tools input { accent-color:var(--accent); max-width:100%; }
 #playback { margin-bottom:12px; }
-#playback label { flex:1; min-width:150px; }
-#frame-index { flex:1; }
-#play-frames { padding:5px 12px; border:1px solid var(--accent-line); border-radius:5px; background:var(--accent-tint); color:var(--accent); }
+.playback-actions { display:flex; flex:1 0 100%; align-items:center; flex-wrap:wrap; gap:8px 12px; }
+#playback-length { width:4.5rem; }
+#playback :is(#playback-details,#playback-status) { flex:1 0 100%; margin:0; }
+#playback-status[data-tone="warning"] { color:var(--warning); }
+.playback-scrub, #frame-index { flex:1; min-width:0; }
+#playback button { padding:5px 12px; border:1px solid var(--accent-line); border-radius:5px; background:var(--accent-tint); color:var(--accent); }
+#playback button:disabled { opacity:.52; }
 #section-controls { position:absolute; z-index:2; right:8px; top:42px; max-width:calc(100% - 16px); }
 #section-controls output { min-width:7em; font-variant-numeric:tabular-nums; }
 #section-controls label { white-space:nowrap; }
@@ -298,7 +343,20 @@ html:has(> .flow-workspace) { scrollbar-gutter: stable; }
 .comparison a { color:var(--accent); }
 .comparison .current-run { background:var(--accent-tint); }
 #cap-list label { display:block; padding:5px 0; font-size:.8rem; }
-#response-plot { width:100%; flex-basis:100%; background:var(--field); cursor:crosshair; }
+.contour-display { display: grid; gap: 12px; }
+.contour-display:has(.contour-response:not([hidden])) { grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr); }
+.contour-view { min-width: 0; }
+.contour-response {
+  align-self: start; min-width: 0; padding: 10px; border: 1px solid var(--line);
+  border-radius: 9px; background: var(--panel);
+}
+.contour-response h4 { margin: 0 0 8px; font-size: .85rem; }
+#rate-transitions { max-height: 5.5rem; overflow: auto; margin: 8px 0 0; }
+#rate-transitions:empty { display: none; }
+#response-plot { display: block; width: 100%; background: var(--field); cursor: crosshair; }
+@media (max-width: 820px) {
+  .contour-display:has(.contour-response:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
+}
 #response-plot text { fill:var(--muted); font-size:12px; }
 #trace-plot { display:block; width:100%; background:var(--field); cursor:crosshair; border-radius:8px; }
 #trace-plot text { fill:var(--muted); font-size:12px; }

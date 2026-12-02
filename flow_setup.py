@@ -46,6 +46,8 @@ BOUNDARY_LAYERS_DEFAULT = 3
 # so readers fall back to 0 (app.py, cfd_case.py, cfd_mesh.py). The setup screen default
 # must match (channel_ui, A1).
 CURVATURE_REFINEMENT_DEFAULT = 1
+SURFACE_REFINEMENT_TARGETS = ("curved", "interior", "all")
+SURFACE_REFINEMENT_TARGET_DEFAULT = "curved"
 # Boundary layer growth: each layer 1.2× the one below. Without a set total
 # thickness the outermost layer is 0.3 of the local cell (relative sizes).
 LAYER_EXPANSION = 1.2
@@ -469,7 +471,7 @@ def parse_conditions(body):
             setup[key] = number(body, key, label, minimum=minimum)
     if "inlet_kind" in body or "inlet_unit" in body:
         kind, unit = body.get("inlet_kind"), body.get("inlet_unit")
-        units = {"speed": ("m/s", "cm/s", "mm/s"), "flow": ("mL/min", "L/min", "mL/s", "m³/s")}
+        units = {"speed": ("m/s", "km/h", "cm/s", "mm/s"), "flow": ("mL/min", "L/min", "mL/s", "m³/s")}
         if not isinstance(kind, str) or unit not in units.get(kind, ()):
             raise ValueError("입구 조건과 단위를 확인하세요.")
         setup.update(inlet_kind=kind, inlet_unit=unit)
@@ -494,20 +496,27 @@ def parse_conditions(body):
             raise ValueError("비정상 해석은 최대 100,000 시간 단계까지 설정할 수 있습니다.")
         setup["time_step_mode"] = step_mode
         fixed_steps = step_mode == "fixed"
+        start = number({"start": body.get("save_start_s", 0)}, "start", "컨투어 저장 시작 시각 (s)", minimum=0)
+        if start >= end:
+            raise ValueError("컨투어 저장 시작 시각은 종료 시각보다 작게 입력하세요.")
+        if start:
+            setup["save_start_s"] = start
+        first_step = max(1, math.ceil(start / step - 1e-9)) if fixed_steps else None
         save_count = body.get("save_count")
         if save_count is not None:
             if type(save_count) is not int or not 1 <= save_count <= 200:
                 raise ValueError("컨투어 저장 개수는 1~200 사이의 정수로 입력하세요.")
-            if fixed_steps and save_count > count:
-                raise ValueError("컨투어 저장 개수는 고정 솔버 스텝 수 이하여야 합니다.")
-            if end / save_count < 1e-9:
+            if fixed_steps and save_count > count - first_step + 1:
+                raise ValueError("컨투어 저장 개수는 저장 시작 이후의 고정 솔버 스텝 수 이하여야 합니다.")
+            if save_count > 1 and (end - start) / (save_count - int(bool(start))) < 1e-9:
                 raise ValueError("컨투어 저장 시점 사이의 간격은 1 ns 이상이어야 합니다.")
             if body.get("save_interval_s") is not None:
                 raise ValueError("컨투어 저장 개수와 저장 간격 중 하나를 지정하세요.")
             setup["save_count"] = save_count
         if body.get("save_interval_s") is not None:
             interval = number(body,"save_interval_s","결과 저장 간격 (s)",minimum=1e-9,maximum=end)
-            if end/interval > 200:
+            span = end - (first_step * step if fixed_steps and start else start)
+            if math.ceil(span / interval - 1e-9) + int(bool(start)) > 200:
                 raise ValueError("결과 저장 간격을 늘려 200개 이하의 시점으로 지정하세요.")
             if fixed_steps and not math.isclose(interval / step, round(interval / step), abs_tol=1e-7):
                 raise ValueError("저장 간격을 계산 시간 간격의 정수배로 입력하세요.")
@@ -535,7 +544,7 @@ def parse_conditions(body):
                     or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e6 for v in point)):
                 raise ValueError(f"관찰 점 {index}의 x, y, z 좌표(mm)를 숫자 세 개로 입력하세요.")
         if points: setup["probe_points_mm"] = [[float(v) for v in point] for point in points]
-        if schedule or save_count or setup.get("save_interval_s"): setup["live"] = True
+        if start or schedule or save_count or setup.get("save_interval_s"): setup["live"] = True
         setup.update(end_time_s=end, time_step_s=step)
     return setup
 
@@ -549,6 +558,25 @@ def require_mesh_method(method):
 def contour_times(setup):
     end, dt = setup["end_time_s"], setup["time_step_s"]
     steps, count = setup.get("step_count"), setup.get("save_count")
+    start = setup.get("save_start_s", 0)
+    if start:
+        interval = setup.get("save_interval_s")
+        if steps:
+            first = min(steps, max(1, math.ceil(start / dt - 1e-9)))
+            if interval is not None:
+                return [*(i * dt for i in range(first, steps, round(interval / dt))), end]
+            count = count or min(20, steps - first + 1)
+            if count == 1:
+                return [end]
+            return [*((first + round(i * (steps - first) / (count - 1))) * dt
+                      for i in range(count - 1)), end]
+        span = end - start
+        if interval is not None:
+            return [*(start + i * interval for i in range(math.ceil(span / interval - 1e-9))), end]
+        count = count or min(20, math.floor(span / dt) + 1)
+        if count == 1:
+            return [end]
+        return [*(start + i * span / (count - 1) for i in range(count - 1)), end]
     if count:
         # Fixed time stepping can only store at an actual solver step.
         times = [round(i * steps / count) * dt if steps else (i / count) * end for i in range(1, count)]
@@ -558,7 +586,7 @@ def contour_times(setup):
     interval = setup.get("save_interval_s", end / segments)
     if steps and "save_interval_s" not in setup:
         interval = math.ceil(steps / segments) * dt
-    return [min(i * interval, end) for i in range(1, math.ceil(end / interval) + 1)]
+    return [*(i * interval for i in range(1, math.ceil(end / interval - 1e-9))), end]
 
 
 def parse(body):
@@ -574,9 +602,13 @@ def parse(body):
     setup["mesh_method"] = require_mesh_method(body.get("mesh_method", DEFAULT_MESH_METHOD))
     if setup["mesh_method"] == SNAPPY_METHOD:
         refinement = body.get("curvature_refinement", CURVATURE_REFINEMENT_DEFAULT)
-        if type(refinement) is not int or not 0 <= refinement <= 2:
-            raise ValueError("곡면 세분화는 0~2 사이의 정수로 입력하세요.")
+        if type(refinement) is not int or not 0 <= refinement <= 3:
+            raise ValueError("표면 세분화는 0~3 사이의 정수로 입력하세요.")
         setup["curvature_refinement"] = refinement
+        target = body.get("surface_refinement_target") or SURFACE_REFINEMENT_TARGET_DEFAULT
+        if target not in SURFACE_REFINEMENT_TARGETS:
+            raise ValueError("표면 세분화 대상이 올바르지 않습니다.")
+        setup["surface_refinement_target"] = target
         layers = body.get("boundary_layers", BOUNDARY_LAYERS_DEFAULT)
         if type(layers) is not int or not 0 <= layers <= 10:
             raise ValueError("경계층 수는 0~10 사이의 정수로 입력하세요.")
@@ -584,6 +616,24 @@ def parse(body):
         if body.get("layer_thickness_mm") is not None:
             setup["layer_thickness_mm"] = number(body, "layer_thickness_mm", "경계층 전체 두께 (mm)",
                                                  minimum=0.0001, maximum=10)
+        box = body.get("refinement_box")
+        if box is not None:
+            if not isinstance(box, dict):
+                raise ValueError("후류 세분화 박스 설정이 올바르지 않습니다.")
+            lo, hi = box.get("min_mm"), box.get("max_mm")
+            if (not isinstance(lo, list) or not isinstance(hi, list) or len(lo) != 3 or len(hi) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e6 for v in (*lo, *hi))):
+                raise ValueError("후류 세분화 박스의 최소·최대 좌표(mm)를 숫자 세 개씩 입력하세요.")
+            if any(a >= b for a, b in zip(lo, hi)):
+                raise ValueError("후류 세분화 박스의 최대 좌표는 최소 좌표보다 커야 합니다.")
+            level = box.get("level", 1)
+            if type(level) is not int or not 1 <= level <= 3:
+                raise ValueError("후류 세분화 박스 단계는 1~3 사이의 정수로 입력하세요.")
+            setup["refinement_box"] = {
+                "min_mm": [float(v) for v in lo],
+                "max_mm": [float(v) for v in hi],
+                "level": level,
+            }
     if setup["mesh_method"] in HEX_MESH_METHODS:
         for key in ("width_cells", "height_cells"):
             if body.get(key) is not None:
@@ -592,14 +642,43 @@ def parse(body):
                     raise ValueError("단면 분할 수는 2~512 정수로 입력하세요.")
                 setup[key] = count
     setup.update(mesh_only=mesh_only, mesh_mm=number(body, "mesh_mm", "목표 메쉬 크기 (mm)", minimum=0.0001))
+    def parse_ref_list(key, label):
+        raw = body.get(key) or []
+        if not isinstance(raw, list) or any(not isinstance(ref, str) for ref in raw):
+            raise ValueError(f"{label} 목록이 올바르지 않습니다.")
+        return list(dict.fromkeys(raw))
+
+    slip_refs = parse_ref_list("slip_refs", "미끄럼 외벽")
+    freestream_refs = parse_ref_list("freestream_refs", "자유류 경계")
+    moving_ground_refs = parse_ref_list("moving_ground_refs", "움직이는 바닥")
+    ports_used = {inlet, outlet}
+    roles_used = set()
+    for refs_group, label in (
+        (slip_refs, "미끄럼 외벽"),
+        (freestream_refs, "자유류 경계"),
+        (moving_ground_refs, "움직이는 바닥"),
+    ):
+        if any(ref in ports_used for ref in refs_group):
+            raise ValueError(f"{label}은(는) 입구·출구와 다른 면을 선택하세요.")
+        if any(ref in roles_used for ref in refs_group):
+            raise ValueError("한 면에는 한 가지 역할만 지정할 수 있습니다.")
+        roles_used.update(refs_group)
+    used = ports_used | roles_used
+    raw_ground_speed = body.get("ground_speed_m_s")
+    if moving_ground_refs or raw_ground_speed not in (None, ""):
+        setup["ground_speed_m_s"] = (
+            setup["inlet_speed_m_s"] if raw_ground_speed in (None, "")
+            else number(body, "ground_speed_m_s", "바닥 속도 (m/s)", minimum=0)
+        )
+    extra_refs = (*slip_refs, *freestream_refs, *moving_ground_refs)
     gdl = parse_gdl(body.get("gdl"))
     if gdl is None:
-        return setup, (inlet, outlet)
-    if gdl["ref"] in (inlet, outlet):
-        raise ValueError("GDL 접촉 면은 입구·출구와 다른 면을 선택하세요.")
+        return setup, (inlet, outlet, *extra_refs)
+    if gdl["ref"] in used:
+        raise ValueError("GDL 접촉 면은 입구·출구 및 다른 경계 역할과 다른 면을 선택하세요.")
     setup["gdl"] = gdl
     check_gdl(setup)
-    return setup, (inlet, outlet, gdl["ref"])
+    return setup, (inlet, outlet, gdl["ref"], *extra_refs)
 
 
 # Gas diffusion layer as a Darcy porous slab on one side of the channels.
@@ -789,7 +868,7 @@ def apply_conditions(saved, changes):
     if "step_count" not in changes and "time_step_s" not in changes and "requested_step_count" in saved:
         conditions["step_count"] = saved["requested_step_count"]
     setup = parse_conditions(conditions)
-    transient_keys = ("live", "flow_schedule", "probe_points_mm","save_interval_s", "save_count", "step_count", "requested_step_count", "time_step_mode")
+    transient_keys = ("live", "flow_schedule", "probe_points_mm", "save_start_s", "save_interval_s", "save_count", "step_count", "requested_step_count", "time_step_mode")
     result = {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group")}, **setup, "mesh_only": False}
     check_gdl(result)
     return result

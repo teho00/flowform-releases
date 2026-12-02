@@ -11,11 +11,14 @@ const PROBE_PARTS = [
   ['speed', 'Speed (속력)', 'm/s'], ['p_pa', 'Gauge Pressure (게이지 압력)', 'Pa'],
 ];
 const BASE_SIGNALS = [['pressure_drop_pa', 'Pressure Drop (입출구 압력차)', 'Pa'], ['ml_min', 'Inlet Flow (입구 유량)', 'mL/min']];
+const FORCE_SIGNALS = [['drag_n', 'Drag Force (항력)', 'N'], ['lift_n', 'Lift Force (양력)', 'N']];
 // Plot frame in viewBox units (flow.html #trace-plot).
 const LEFT = 78, RIGHT = 688, TOP = 14, BOTTOM = 176;
 const REFRESH_MS = 3000;
+const COMPARE_COLORS = ['#ffbd79', '#c5a6ff', '#f788a4'];
+const titleOf = record => (record.label || record.setup.project_name || '유동해석') + ' · ' + record.id.slice(-6);
 
-export function createTimeHistory(request) {
+export function createTimeHistory(request, {onStartChange} = {}) {
   const panel = byId('results-trace');
   const signal = byId('trace-signal');
   const start = byId('trace-start');
@@ -24,22 +27,36 @@ export function createTimeHistory(request) {
   const readouts = byId('trace-analysis');
   const note = byId('trace-note');
   const steps = byId('trace-steps');
+  const compare = byId('trace-compare');
+  const picker = byId('trace-compare-run');
+  const add = byId('trace-compare-add');
+  const alignment = byId('trace-align');
+  const legend = byId('trace-compare-legend');
+  const compareNote = byId('trace-compare-note');
+  const response = byId('trace-response');
+  let candidates = new Map(), selected = new Map(), compared = new Map(), comparisonVersion = 0;
+  let xDomain = [0, 1];
   let run = null, data = null, loadedKey = '', lastFetch = 0, timer, pending = false, queued = false, probeKey = '';
 
   function units() {
-    return Object.fromEntries([...BASE_SIGNALS, ...PROBE_PARTS].map(([key, , unit]) => [key, unit]));
+    return Object.fromEntries([...BASE_SIGNALS, ...FORCE_SIGNALS, ...PROBE_PARTS].map(([key, , unit]) => [key, unit]));
   }
   function unitOf(key) {
     return units()[key.includes('.') ? key.split('.')[1] : key];
   }
 
-  function setSignals(points) {
-    const key = JSON.stringify(points);
+  function setSignals(points, hasForces = false, dragAxis = null, liftAxis = null) {
+    const key = JSON.stringify([points, Boolean(hasForces), dragAxis, liftAxis]);
     if (key === probeKey) return;
     const first = !probeKey;
     probeKey = key;
     const chosen = signal.value;
     const options = BASE_SIGNALS.map(([value, label]) => new Option(label, value));
+    if (hasForces) {
+      const dLabel = dragAxis ? `Drag Force (항력 · F${dragAxis})` : 'Drag Force (항력)';
+      const lLabel = liftAxis ? `Lift Force (양력 · F${liftAxis})` : 'Lift Force (양력)';
+      options.push(new Option(dLabel, 'drag_n'), new Option(lLabel, 'lift_n'));
+    }
     points.forEach((point, index) => {
       const where = '점 ' + (index + 1) + ' (' + point.map(v => format(v)).join(', ') + ' mm)';
       for (const [part, label] of PROBE_PARTS) options.push(new Option(where + ' · ' + label, 'probe' + index + '.' + part));
@@ -59,40 +76,168 @@ export function createTimeHistory(request) {
     return el;
   }
 
+  function changeOffset(series) {
+    return alignment.value === 'change' && !compare.hidden
+      ? series.responses?.[0]?.time_s ?? null : 0;
+  }
+
   function draw() {
     plot.replaceChildren();
     if (!data?.time?.length) return;
+    const primaryOffset = changeOffset(data) ?? 0;
     const end = data.end_s || data.time.at(-1) || 1;
     const from = Math.max(0, Math.min(end, Number(start.value) || 0));
-    // The value axis fits the analysis window, so a start-up spike does not flatten it.
-    const all = data.values.filter(v => v !== null);
-    const window = data.values.filter((v, i) => v !== null && data.time[i] >= from);
+    const cutoff = from - primaryOffset;
+    const traces = [{series: data, offset: primaryOffset}];
+    if (!compare.hidden) {
+      for (const [id, color] of selected) {
+        const entry = compared.get(id);
+        if (entry?.available && entry.signal === data.signal) {
+          const offset = changeOffset(entry);
+          if (offset !== null) traces.push({series: entry, offset, color});
+        }
+      }
+    }
+    const minTime = Math.min(...traces.map(trace => -trace.offset));
+    const maxTime = Math.max(...traces.map(trace => trace.series.end_s - trace.offset));
+    xDomain = [minTime, maxTime > minTime ? maxTime : minTime + 1];
+    const all = [], window = [];
+    for (const {series, offset} of traces) {
+      series.values.forEach((value, i) => {
+        if (!Number.isFinite(value)) return;
+        all.push(value);
+        if (series.time[i] - offset >= cutoff) window.push(value);
+      });
+    }
     const finite = window.length ? window : all;
     if (!finite.length) return;
     let lo = Math.min(...finite), hi = Math.max(...finite);
     if (hi === lo) { const pad = Math.abs(hi) * 0.01 || 1; lo -= pad; hi += pad; }
-    const x = t => LEFT + (RIGHT - LEFT) * t / end;
+    const x = t => LEFT + (RIGHT - LEFT) * (t - minTime) / (xDomain[1] - minTime);
     const y = v => Math.max(TOP - 4, Math.min(BOTTOM + 4, BOTTOM - (BOTTOM - TOP) * (v - lo) / (hi - lo)));
-    if (from > 0) svg('rect', {x: LEFT, y: TOP, width: x(from) - LEFT, height: BOTTOM - TOP, class: 'trace-warmup'});
+    if (from > 0) svg('rect', {x: x(-primaryOffset), y: TOP,
+      width: x(cutoff) - x(-primaryOffset), height: BOTTOM - TOP, class: 'trace-warmup'});
     svg('path', {d: `M${LEFT} ${TOP} V${BOTTOM} H${RIGHT}`, class: 'trace-axis'});
     const mean = data.analysis?.mean;
-    if (Number.isFinite(mean)) svg('path', {d: `M${x(from)} ${y(mean)} H${RIGHT}`, class: 'trace-mean'});
-    let path = '', open = false;
-    data.time.forEach((t, i) => {
-      const v = data.values[i];
-      if (v === null) { open = false; return; }
-      path += (open ? ' L' : ' M') + x(t).toFixed(1) + ' ' + y(v).toFixed(1);
-      open = true;
-    });
-    svg('path', {d: path, class: 'trace-line'});
-    const unit = unitOf(data.signal);
+    if (Number.isFinite(mean)) svg('path', {d: `M${x(cutoff)} ${y(mean)} H${x(end - primaryOffset)}`, class: 'trace-mean'});
+    if (minTime < 0) svg('line', {x1: x(0), x2: x(0), y1: TOP, y2: BOTTOM, class: 'trace-change-line'});
+    for (const {series, offset, color} of traces) {
+      let path = '', open = false;
+      series.time.forEach((t, i) => {
+        const v = series.values[i];
+        if (!Number.isFinite(v)) { open = false; return; }
+        path += (open ? ' L' : ' M') + x(t - offset).toFixed(1) + ' ' + y(v).toFixed(1);
+        open = true;
+      });
+      const line = svg('path', {d: path, class: color ? 'trace-compare-line' : 'trace-line'});
+      if (color) line.setAttribute('stroke', color);
+    }
     svg('text', {x: LEFT - 6, y: TOP + 10, 'text-anchor': 'end'}, format(hi));
     svg('text', {x: LEFT - 6, y: BOTTOM, 'text-anchor': 'end'}, format(lo));
-    svg('text', {x: 4, y: (TOP + BOTTOM) / 2}, unit);
-    svg('text', {x: LEFT, y: BOTTOM + 18}, '0 s');
-    if (from > 0) svg('text', {x: x(from), y: BOTTOM + 18, 'text-anchor': 'middle'}, format(from) + ' s');
-    svg('text', {x: RIGHT, y: BOTTOM + 18, 'text-anchor': 'end'}, format(end) + ' s');
+    svg('text', {x: 4, y: (TOP + BOTTOM) / 2}, unitOf(data.signal));
+    svg('text', {x: LEFT, y: BOTTOM + 18}, format(xDomain[0], 's'));
+    if (minTime < 0) svg('text', {x: x(0), y: BOTTOM + 18, 'text-anchor': 'middle'}, '변경 0 s');
+    else if (from > 0) svg('text', {x: x(cutoff), y: BOTTOM + 18, 'text-anchor': 'middle'}, format(from, 's'));
+    svg('text', {x: RIGHT, y: BOTTOM + 18, 'text-anchor': 'end'}, format(xDomain[1], 's'));
   }
+
+  function showResponses() {
+    response.hidden = !data || run?.status !== 'complete';
+    if (response.hidden) return;
+    const rows = data.responses ?? [];
+    byId('trace-response-table').hidden = !rows.length;
+    byId('trace-response-note').textContent = rows.length
+      ? '정착 시간은 압력차가 종료 구간 평균의 ±2% 범위에 들어온 후 다음 변경이나 해석 종료까지 유지된 첫 시각으로 계산합니다. 초과 응답은 직전 압력차에서 종료 구간 평균으로 향하는 방향을 기준으로 합니다.'
+      : '이 실행에 기록된 유량 변경이 없습니다.';
+    const status = {unchanged: '변화 없음', unconfirmed: '정착 미확인', insufficient: '기록 부족'};
+    byId('trace-response-rows').replaceChildren(...rows.map(row => {
+      const tr = document.createElement('tr');
+      const values = [format(row.time_s, 's'), format(row.ml_min, 'mL/min'), format(row.before_pa, 'Pa'),
+        format(row.peak_pa, 'Pa'), format(row.tail_pa, 'Pa'), status[row.status] ?? format(row.settling_s, 's'),
+        format(row.overshoot_percent, '%')];
+      for (const value of values) {
+        const td = document.createElement('td');
+        td.textContent = value;
+        tr.append(td);
+      }
+      return tr;
+    }));
+  }
+
+  function updatePicker() {
+    const previous = picker.value;
+    const options = [...candidates.values()].filter(record => record.id !== run?.id && !selected.has(record.id));
+    picker.replaceChildren(new Option('비정상 해석 선택', ''), ...options.map(record => new Option(titleOf(record), record.id)));
+    picker.value = options.some(record => record.id === previous) ? previous : '';
+    picker.disabled = !options.length || selected.size >= COMPARE_COLORS.length;
+    add.disabled = picker.disabled || !picker.value;
+  }
+
+  function showComparison() {
+    compare.hidden = !data || run?.status !== 'complete' || !BASE_SIGNALS.some(([key]) => key === data.signal);
+    if (compare.hidden) { draw(); return; }
+    const hasChange = !!data.responses?.length;
+    alignment.options[1].disabled = !hasChange;
+    if (!hasChange) alignment.value = 'zero';
+    updatePicker();
+    legend.hidden = !selected.size;
+    legend.replaceChildren();
+    const warnings = [];
+    function legendItem(label, color, id) {
+      const li = document.createElement('li');
+      const swatch = document.createElement('span');
+      swatch.className = 'trace-swatch';
+      if (color) swatch.style.setProperty('--trace-color', color);
+      li.append(swatch, document.createTextNode(label));
+      if (id) {
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = '×';
+        remove.setAttribute('aria-label', label + ' 비교에서 제거');
+        remove.onclick = () => { selected.delete(id); compared.delete(id); loadComparisons(); };
+        li.append(remove);
+      }
+      legend.append(li);
+    }
+    if (selected.size) legendItem(titleOf(run) + ' (현재)', null);
+    for (const [id, color] of selected) {
+      const label = titleOf(candidates.get(id));
+      legendItem(label, color, id);
+      const entry = compared.get(id);
+      if (!entry || (entry.available && entry.signal !== data.signal)) warnings.push(label + ' 불러오는 중');
+      else if (!entry.available) warnings.push(label + ' · ' + (entry.error ?? '매 스텝 기록 없음'));
+      else if (changeOffset(entry) === null) warnings.push(label + ' · 유량 변경 기록이 없어 0초 맞춤에서 표시됩니다.');
+    }
+    compareNote.textContent = warnings.join(' · ') || (!hasChange ? '현재 실행에 유량 변경 기록이 없어 0초 맞춤으로 비교합니다.' : '');
+    draw();
+  }
+
+  async function loadComparisons() {
+    const version = ++comparisonVersion;
+    showComparison();
+    if (compare.hidden) return;
+    const key = data.signal;
+    await Promise.all([...selected.keys()].map(async id => {
+      if (compared.get(id)?.signal === key) return;
+      let entry;
+      try {
+        entry = await request('/api/flow/runs/' + id + '/history?' + new URLSearchParams({signal: key}));
+      } catch (error) {
+        entry = {available: false, error: error.message};
+      }
+      if (version === comparisonVersion) compared.set(id, {...entry, signal: key});
+    }));
+    if (version === comparisonVersion) showComparison();
+  }
+
+  picker.onchange = () => { add.disabled = !picker.value; };
+  add.onclick = () => {
+    if (!picker.value || selected.size >= COMPARE_COLORS.length || !candidates.has(picker.value)) return;
+    const used = new Set(selected.values());
+    selected.set(picker.value, COMPARE_COLORS.find(color => !used.has(color)));
+    loadComparisons();
+  };
+  alignment.onchange = showComparison;
 
   function description(term, value) {
     const wrap = document.createElement('div');
@@ -127,7 +272,7 @@ export function createTimeHistory(request) {
         ? format(result.frequency_hz * reference / 1000 / speed) : '기준 길이를 입력하면 계산']);
     }
     readouts.replaceChildren(...items.map(([term, value]) => description(term, value)));
-    const window = format(result.start_s) + '~' + format(result.end_s) + ' s, ' + result.samples.toLocaleString('ko-KR') + '스텝';
+    const window = format(result.start_s) + '~' + format(result.end_s) + ' s, ' + result.samples.toLocaleString('ko-KR') + '개 기록';
     note.textContent = '분석 구간 ' + window + '. '
       + (result.frequency_hz ? 'U는 설정한 입구 평균 속도 ' + format(speed, 'm/s') + '입니다.'
         : '정상 상태이거나, 구간 안에 2주기 미만이거나, 한 주파수가 두드러지지 않습니다.')
@@ -154,16 +299,19 @@ export function createTimeHistory(request) {
         plot.replaceChildren();
         readouts.replaceChildren();
         steps.textContent = '';
+        showResponses();
+        loadComparisons();
         note.textContent = result.running ? '첫 기록을 기다리는 중입니다. 병렬 계산은 첫 저장 시점에 기록이 옵니다.'
           : '이 실행에는 매 스텝 기록이 없습니다. 2026-11-30 이전에 계산했거나 시험용 데이터입니다.';
         return;
       }
-      setSignals(result.probes);
+      setSignals(result.probes, result.has_forces, result.drag_axis, result.lift_axis);
       // The first answer lists the probes; it may switch the signal to a probe.
       if (result.signal !== signal.value) { loadedKey = ''; again = true; return; }
       data = result;
-      steps.textContent = result.steps.toLocaleString('ko-KR') + '스텝 · ' + format(result.end_s, 's') + (live ? ' (계산 중)' : '');
-      draw();
+      steps.textContent = result.steps.toLocaleString('ko-KR') + '개 기록 · ' + format(result.end_s, 's') + (live ? ' (계산 중)' : '');
+      showResponses();
+      loadComparisons();
       showAnalysis();
     } catch (error) {
       if (run?.id === id) note.textContent = error.message;
@@ -175,32 +323,57 @@ export function createTimeHistory(request) {
   }
 
   signal.onchange = () => load(true);
-  start.onchange = () => load(true);
+  start.onchange = () => {
+    load(true);
+    if (run) onStartChange?.(run, Number(start.value) || 0);
+  };
   length.oninput = showAnalysis;
   plot.onclick = (event) => {
     if (!data?.time?.length) return;
     const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(plot.getScreenCTM().inverse());
-    const end = data.end_s || data.time.at(-1);
-    const time = (point.x - LEFT) / (RIGHT - LEFT) * end;
-    if (!(time >= 0 && time <= end)) return;
+    const [min, max] = xDomain;
+    const time = min + (point.x - LEFT) / (RIGHT - LEFT) * (max - min) + (changeOffset(data) ?? 0);
+    if (point.x < LEFT || point.x > RIGHT || !(time >= 0 && time <= data.end_s)) return;
     start.value = Number(time.toPrecision(3));
     load(true);
+    if (run) onStartChange?.(run, Number(start.value) || 0);
   };
 
   return {
+    setCandidates(runs) {
+      const next = runs.filter(record => record.status === 'complete' && record.setup?.mode === 'transient'
+        && !record.mesh_only && !record.setup.mesh_only);
+      const before = JSON.stringify([...candidates.values()].map(record => [record.id, titleOf(record)]));
+      const after = JSON.stringify(next.map(record => [record.id, titleOf(record)]));
+      if (before === after) return;
+      candidates = new Map(next.map(record => [record.id, record]));
+      for (const id of selected.keys()) {
+        if (!candidates.has(id)) { selected.delete(id); compared.delete(id); }
+      }
+      loadComparisons();
+    },
     setRun(next) {
       const transient = next?.setup?.mode === 'transient' && !next.mesh_only && !next.setup.mesh_only
         && (next.summary || next.status === 'running');
       panel.hidden = !transient;
       clearTimeout(timer);
-      if (!transient) { run = null; return; }
-      if (run?.id !== next.id) {
+      const changed = run?.id !== next?.id;
+      const statusChanged = run?.status !== next?.status;
+      if (changed || !transient) {
+        ++comparisonVersion;
+        selected.clear();
+        compared.clear();
+        alignment.value = 'zero';
+        compare.hidden = response.hidden = true;
+      }
+      if (!transient) { run = null; data = null; return; }
+      if (changed) {
         data = null; loadedKey = ''; probeKey = '';
         plot.replaceChildren(); readouts.replaceChildren(); note.textContent = ''; steps.textContent = '';
         start.value = 0;
       }
       run = next;
-      load();
+      load(changed || statusChanged);
       // Keeps a running history current between run polls; one more read after it ends.
       if (next.status === 'running') timer = setTimeout(() => load(), REFRESH_MS);
     },

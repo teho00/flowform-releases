@@ -7,6 +7,7 @@ from itertools import product
 from math import floor, hypot, isfinite, pi, tau
 from re import fullmatch
 
+from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Fuse
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
@@ -20,7 +21,7 @@ from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.gp import gp_Ax2, gp_Ax3, gp_Circ, gp_Dir, gp_Elips, gp_Pln, gp_Pnt
-from OCP.TopAbs import TopAbs_FACE, TopAbs_IN
+from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Wire
 
@@ -127,6 +128,8 @@ class Sketch:
     legacy_regions: dict
     segments: list
     open_points: list
+    combined_sources: tuple = ()
+    restored: bool = False
 
     def region(self, region_id):
         key = self.aliases.get(region_id, region_id)
@@ -227,6 +230,52 @@ def build_sketch(operation):
         regions.update((region.id, region) for region in merged)
     return Sketch(sketch_id, plane, entities, contours, regions, overlaps, sorted(hidden), aliases,
                   legacy_regions, segments, open_points)
+
+
+def build_combined_sketch(operation, sketches):
+    sketch_id = identifier(operation.get("id"), "병합 스케치")
+    sources = operation.get("sources")
+    restored = operation.get("restored", False)
+    if not isinstance(sources, list) or not 2 <= len(sources) <= MAX_ENTITIES or type(restored) is not bool:
+        raise ValueError("병합하려면 같은 평면의 닫힌 영역을 두 개 이상 선택하세요.")
+
+    plane, refs, faces = None, [], []
+    seen = set()
+    for source in sources:
+        if not isinstance(source, dict):
+            raise ValueError("병합할 스케치 영역을 다시 선택하세요.")
+        ref = (identifier(source.get("sketch"), "원본 스케치"), identifier(source.get("region"), "원본 영역"))
+        if ref in seen:
+            raise ValueError("같은 영역이 두 번 선택되었습니다.")
+        seen.add(ref)
+        sketch = sketches.get(ref[0])
+        region = combined_source(sketch, ref[1]) if sketch else None
+        if region is None:
+            raise ValueError("병합에 쓰인 원본 영역이 사라졌습니다. 원본 윤곽을 닫거나 병합을 복원한 뒤 다시 선택하세요.")
+        if plane is None:
+            plane = sketch.plane
+        else:
+            normal = gp_Dir(*plane.normal)
+            if (abs(normal.Dot(gp_Dir(*sketch.plane.normal))) < 1 - 1e-8
+                    or abs(sum(n * (b - a) for n, a, b in zip(plane.normal, plane.origin, sketch.plane.origin))) > TOLERANCE):
+                raise ValueError("같은 평면의 스케치 영역만 병합할 수 있습니다.")
+        refs.append(ref)
+        faces.append(region.face)
+
+    face = merged_face(faces)
+    # Keep extrusion direction tied to the selected reference sketch.
+    normal = BRepAdaptor_Surface(face).Plane().Axis().Direction()
+    if (normal.Dot(gp_Dir(*plane.normal)) < 0) != (face.Orientation() == TopAbs_REVERSED):
+        face = TopoDS.Face_s(face.Reversed())
+    region = Region("combined", [], face, merged=True)
+    return Sketch(sketch_id, plane, [], [], {region.id: region}, [], [], {}, {}, [], [],
+                  combined_sources=tuple(refs), restored=restored)
+
+
+def combined_source(sketch, region_id):
+    # 2D originals can also span several of the partitioned 3D regions.
+    contour = next((item for item in sketch.contours if item.id == region_id), None)
+    return sketch.region(region_id) or contour
 
 
 def arrange(plane, paths, originals):
@@ -467,7 +516,7 @@ def merged_face(faces):
     face = TopoDS.Face_s(explorer.Current())
     explorer.Next()
     if explorer.More() or not BRepCheck_Analyzer(face).IsValid():
-        raise ValueError("겹친 윤곽을 하나의 유효한 스케치 영역으로 만들지 못했습니다.")
+        raise ValueError("선택한 윤곽이 하나의 닫힌 영역을 만들지 못했습니다. 서로 겹치거나 변이 맞닿는 영역을 선택하세요.")
     return face
 
 

@@ -38,13 +38,13 @@ FIELDS = {
     "ux": Field("U", "vector", "m/s", 0),
     "uy": Field("U", "vector", "m/s", 1),
     "uz": Field("U", "vector", "m/s", 2),
-    # Written after the solve by foamPostProcess (app.DERIVED_FUNCTIONS).
+    # Vorticity and Q are also saved by the transient solver at each write time.
     "vorticity": Field("vorticity", "vector", "1/s", "magnitude", percentile_scale=True),
     "q": Field("Q", "scalar", "1/s²", percentile_scale=True),
     "wall_shear": Field("wallShearStress", "vector", "Pa", "magnitude", to_pa=True, surface_only=True),
 }
 UNITS = {name: ("Pa" if spec is None else spec.unit) for name, spec in FIELDS.items()}
-# Saved transient frames hold p and U only.
+# Pressure and speed use a common scale across saved times.
 BASE_FIELDS = ("pressure", "speed")
 # The channel–GDL contact patches are mostly an internal coupled interface:
 # their wall-type values (e.g. wall shear 20× the real walls) are not shown.
@@ -89,7 +89,7 @@ def timeline(case, rho, cells, area):
     folder = case / "live"
     times = sorted((p for p in folder.iterdir() if p.is_dir() and
                     re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", p.name)
-                    and all((p / name).is_file() for name in ("p", "U"))),
+                    and all(field_path(p, name).is_file() for name in ("p", "U"))),
                    key=lambda p: float(p.name)) if folder.is_dir() else []
     frames, limits = [], {}
     if times:
@@ -113,7 +113,10 @@ def timeline(case, rho, cells, area):
                 if field == "speed":
                     # The workspace prescribes one uniform normal velocity on the inlet.
                     frames.append({"time": time.name, "ml_min": boundary["inlet"][0] * area * 60, "pressure_drop_pa": drop})
-    return {"frames": frames, "limits": limits}
+    fields = set(FIELDS) if times else set()
+    for time in times:
+        fields.intersection_update(available_fields(time))
+    return {"frames": frames, "limits": limits, "frame_fields": [name for name in FIELDS if name in fields]}
 
 
 @dataclass(eq=False)  # Hashed by identity: one object per cached mesh (section_layout key).
@@ -196,7 +199,7 @@ def clear_field_cache():
 
 
 def read_field(time, spec, cells, rho, patches, owners):
-    path = time / spec.file
+    path = field_path(time, spec.file)
     if not path.is_file():
         raise ValueError("이 결과에는 선택한 물리량이 저장되어 있지 않습니다. 이 기능을 넣은 뒤 계산한 실행에서 볼 수 있습니다.")
     key = (str(path), file_stamp(path), spec, cells, rho, len(owners), tuple(patches.items()))
@@ -207,27 +210,73 @@ def read_field(time, spec, cells, rho, patches, owners):
     if cached is not None:
         internal, boundary = cached[0]
         return internal.tolist(), {name: values.tolist() for name, values in boundary.items()}
-    values, boundary = parse_field(path, spec, cells, rho, patches, owners)
+    if path.suffix == ".npz":
+        with np.load(path, allow_pickle=False) as field:
+            expected = {"internal": cells, **{name: size for name, (_, size) in patches.items() if size}}
+            parsed = {}
+            for name, size in expected.items():
+                shape = (size, 3) if spec.kind == "vector" else (size,)
+                array = field[name] if name in field else None
+                if array is None or array.shape != shape or array.dtype != np.float32:
+                    raise ValueError("저장 장면의 필드와 메쉬가 일치하지 않습니다.")
+                parsed[name] = array.tolist()
+        values, boundary = convert_field(parsed.pop("internal"), parsed, spec, rho)
+    else:
+        values, boundary = parse_field(path, spec, cells, rho, patches, owners)
     _remember_field(key, values, boundary)
     return values, boundary
 
 
 def parse_field(path, spec, cells, rho, patches, owners):
+    values, boundary = raw_field(path, spec.kind, cells, patches, owners)
+    return convert_field(values, boundary, spec, rho)
+
+
+def field_path(time, name):
+    compressed = time / (name + ".npz")
+    return compressed if compressed.is_file() else time / name
+
+
+def write_frame(source, snapshot, fields, cells, patches, owners):
+    """Copy physical scalar/vector values for display; OpenFOAM files stay intact."""
+    kinds = {spec.file: spec.kind for spec in FIELDS.values() if spec}
+    for name in fields:
+        path = source / name
+        if not path.is_file():
+            continue
+        values, boundary = raw_field(path, kinds[name], cells, patches, owners)
+        with np.errstate(over="ignore"):
+            arrays = {key: np.asarray(data, dtype=np.float32)
+                      for key, data in {"internal": values, **boundary}.items()}
+        if not all(np.isfinite(values).all() for values in arrays.values()):
+            # Retain the original precision if a field is outside float32's range.
+            (snapshot / name).write_bytes(path.read_bytes())
+            continue
+        np.savez_compressed(snapshot / (name + ".npz"), **arrays)
+
+
+def raw_field(path, kind, cells, patches, owners):
     text = cfd_case.foam_text(path)
-    convert = converter(spec, rho)
-    values = [convert(row) for row in cfd_case.field_values(text, "internalField", spec.kind, cells)]
+    values = cfd_case.field_values(text, "internalField", kind, cells)
     boundary = {}
     for name, (start, size) in patches.items():
         if not size:
             continue
         block = cfd_case.patch_content(text, name)
         if re.search(r"\bvalue\s+(?:uniform|nonuniform)\b", block):
-            data = [convert(row) for row in cfd_case.field_values(block, "value", spec.kind, size)]
-        elif spec.kind == "vector" and re.search(r"\btype\s+noSlip\s*;", block):
-            data = [0.0] * size
+            data = cfd_case.field_values(block, "value", kind, size)
+        elif kind == "vector" and re.search(r"\btype\s+noSlip\s*;", block):
+            data = [(0.0, 0.0, 0.0)] * size
         else:
             data = [values[owner] for owner in owners[start:start + size]]
         boundary[name] = data
+    return values, boundary
+
+
+def convert_field(values, boundary, spec, rho):
+    convert = converter(spec, rho)
+    values = list(map(convert, values))
+    boundary = {name: list(map(convert, data)) for name, data in boundary.items()}
     if any(not math.isfinite(value) for value in values) or any(
         not math.isfinite(value) for patch in boundary.values() for value in patch
     ):
@@ -251,7 +300,7 @@ def field_data(mesh, name):
 
 def available_fields(time):
     """Contour quantities a solved time folder can show."""
-    present = {spec.file for spec in FIELDS.values() if spec and (time / spec.file).is_file()}
+    present = {spec.file for spec in FIELDS.values() if spec and field_path(time, spec.file).is_file()}
     return [name for name, spec in FIELDS.items() if (spec.file if spec else "p") in present
             and (spec is not None or "U" in present)]
 

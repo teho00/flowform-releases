@@ -140,6 +140,27 @@ class MeshTests(unittest.TestCase):
             fluid_types = {parts[1] for parts in map(str.split, elements) if parts[3] == "4"}
             self.assertEqual(fluid_types, {"5", "6"})
 
+    def test_snappy_surface_falls_back_when_3d_tetra_fails(self):
+        import cfd_mesh
+        import gmsh
+
+        with tempfile.TemporaryDirectory() as directory:
+            case = Path(directory)
+            self.make_input(case)
+            gmsh.initialize()
+            try:
+                gmsh.option.setNumber("General.Terminal", 0)
+                gmsh.model.add("fallback")
+                volumes = gmsh.model.occ.importShapes(str(case / "domain.step"))
+                gmsh.model.occ.synchronize()
+                volume = volumes[0][1]
+                bounds = list(gmsh.model.getBoundingBox(3, volume))
+                pt = cfd_mesh._sample_inside_point(gmsh, volume, bounds, 0.2)
+                self.assertEqual(gmsh.model.isInside(3, volume, pt), 1)
+                self.assertTrue(0 < pt[0] < 3 and 0 < pt[1] < 1 and 0 < pt[2] < 0.5)
+            finally:
+                gmsh.finalize()
+
     def test_invalid_port_has_no_mesh(self):
         with tempfile.TemporaryDirectory() as directory:
             case = Path(directory)

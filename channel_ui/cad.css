@@ -235,6 +235,61 @@ h1, h2, p, dl, dd, ol { margin: 0; }
 .sketch-profiles ol { display: grid; gap: 4px; padding: 0; list-style: none; }
 .sketch-profiles button { width: 100%; text-align: start; }
 .sketch-edit-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.domain-subtract-panel {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid #3d526b;
+  border-radius: 7px;
+  background: var(--field);
+}
+.domain-subtract-panel h3 { margin: 0; font-size: .84rem; color: var(--accent); }
+.domain-subtract-group { display: grid; gap: 5px; }
+.domain-subtract-label { color: var(--muted); font-size: .78rem; }
+.domain-subtract-list { display: grid; gap: 4px; max-height: 150px; overflow-y: auto; scrollbar-width: thin; }
+.domain-subtract-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel);
+  font-size: .78rem;
+  cursor: pointer;
+}
+.domain-subtract-item:has(input:checked) { border-color: #638cba; background: var(--accent-field); }
+.domain-subtract-item input { margin: 0; accent-color: var(--accent); flex: none; }
+.domain-subtract-item .component-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+}
+.domain-subtract-item .item-meta { margin-left: auto; color: var(--muted); font-size: .72rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.domain-subtract-summary {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid #2e5d56;
+  border-radius: 5px;
+  background: #102a27;
+  color: #9be8da;
+  font-size: .77rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.domain-subtract-error {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid #8a5364;
+  border-radius: 5px;
+  background: var(--error-field);
+  color: var(--error);
+  font-size: .77rem;
+  line-height: 1.45;
+}
+.domain-subtract-actions { display: flex; gap: 6px; }
+.domain-subtract-actions button { flex: 1; margin-top: 0; }
 .legacy-operations { border-top: 1px solid var(--line); }
 .legacy-operations summary { padding: 12px 13px; cursor: pointer; color: var(--muted); font-size: .8rem; }
 .legacy-toolset { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 13px; }

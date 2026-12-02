@@ -238,6 +238,14 @@ class DesktopFallbackTest(unittest.TestCase):
             finally:
                 desktop.PROFILE = original
 
+    def test_busy_profile_failure_does_not_switch_to_browser(self):
+        # A second launch while a window is open fails with 0x800700AA; that must not stick.
+        sys.path.insert(0, str(APP.parent))
+        import desktop
+
+        self.assertTrue(desktop.transient_window_failure("WebView2 initialization failed with exception:\n  (0x800700AA): busy"))
+        self.assertFalse(desktop.transient_window_failure("WebView2 initialization failed with exception: 0x8007139F"))
+
     def test_window_handle_is_not_exposed_to_the_page(self):
         # pywebview walks public js_api attributes; a public Window froze the UI on one PC.
         sys.path.insert(0, str(APP.parent))
@@ -269,6 +277,53 @@ class DesktopFallbackTest(unittest.TestCase):
         with mock.patch.object(winreg, "OpenKey", mock.MagicMock()), mock.patch.object(winreg, "EnumValue", enum):
             found = desktop.webview_dpi_overrides()
         self.assertEqual(list(found), [values[0][0]])
+
+    def test_mesh_stage_progress_snappy_and_gmsh(self):
+        sys.path.insert(0, str(APP.parent))
+        import app
+
+        pct = 0
+        snappy_events = [
+            ("mesh", "Info    : Meshing 2D..."),
+            ("mesh", "Info    : Writing 'domain.stl'..."),
+            ("background", ""),
+            ("features", ""),
+            ("snappy", "Refinement phase"),
+            ("snappy", "Removing mesh beyond surface intersections"),
+            ("snappy", "Morphing phase"),
+            ("snappy", "Morph iteration 4"),
+            ("snappy", "Shrinking and layer addition phase"),
+            ("snappy", "Layer addition iteration 2"),
+            ("snappy", "Finished meshing without any errors"),
+            ("mergeWalls", ""),
+        ]
+        seen = []
+        for stage, line in snappy_events:
+            pct = app.mesh_stage_progress(stage, line, pct, snappy=True, has_layers=True)
+            seen.append(pct)
+        self.assertEqual(seen, sorted(seen))
+        self.assertGreater(seen[0], 0)
+        self.assertGreaterEqual(seen[-1], 95)
+        self.assertLess(seen[-1], 100)
+
+        gmsh_pct = 0
+        gmsh_seen = []
+        for line in (
+            "Info    : Meshing 1D...",
+            "Info    : Done meshing 1D",
+            "Info    : Meshing 2D...",
+            "Info    : Done meshing 2D",
+            "Info    : Meshing 3D...",
+            "Info    : Done meshing 3D",
+            "Info    : Optimizing mesh...",
+            "Info    : Writing 'domain.msh'...",
+        ):
+            gmsh_pct = app.mesh_stage_progress("mesh", line, gmsh_pct, snappy=False)
+            gmsh_seen.append(gmsh_pct)
+        self.assertEqual(gmsh_seen, sorted(gmsh_seen))
+        self.assertGreater(gmsh_seen[0], 0)
+        self.assertGreaterEqual(gmsh_seen[-1], 90)
+        self.assertLess(gmsh_seen[-1], 100)
 
 
 if __name__ == "__main__":

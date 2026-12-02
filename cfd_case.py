@@ -76,6 +76,21 @@ def prepare(case, setup):
     outlet_boundary = f"type fixedValue; value uniform {outlet_p};"
     if setup.get("outlet_mode") == "ambient":
         outlet_boundary = "type totalPressure; p0 uniform 0; value uniform 0;"
+    has_slip = bool(setup.get("slip_faces") or setup.get("has_slip"))
+    has_freestream = bool(setup.get("freestream_faces") or setup.get("has_freestream"))
+    has_moving_ground = bool(setup.get("moving_ground_faces") or setup.get("has_moving_ground"))
+    has_body = bool(setup.get("has_body"))
+    ground_speed = (float(setup["ground_speed_m_s"]) if setup.get("ground_speed_m_s") is not None
+                    else float(setup["inlet_speed_m_s"]))
+    ground_u = " ".join(foam_number(-component * ground_speed) for component in normal)
+    slip_u = "    slip   { type slip; }\n" if has_slip else ""
+    free_u = f"    freestream {{ type freestreamVelocity; freestreamValue uniform ({inlet}); }}\n" if has_freestream else ""
+    mg_u = f"    movingGround {{ type fixedValue; value uniform ({ground_u}); }}\n" if has_moving_ground else ""
+    body_u = "    body   { type noSlip; }\n" if has_body else ""
+    slip_p = "    slip   { type zeroGradient; }\n" if has_slip else ""
+    free_p = f"    freestream {{ type freestreamPressure; freestreamValue uniform {outlet_p}; }}\n" if has_freestream else ""
+    mg_p = "    movingGround { type zeroGradient; }\n" if has_moving_ground else ""
+    body_p = "    body   { type zeroGradient; }\n" if has_body else ""
     foam_file(case, "0", "U", "volVectorField", f"""dimensions [0 1 -1 0 0 0 0];
 internalField uniform (0 0 0);
 boundaryField
@@ -83,7 +98,7 @@ boundaryField
     inlet  {{ type fixedValue; value uniform ({inlet}); }}
     outlet {{ type pressureInletOutletVelocity; value uniform (0 0 0); }}
     walls  {{ type noSlip; }}
-    defaultFaces {{ type zeroGradient; }}
+{body_u}{mg_u}{slip_u}{free_u}    defaultFaces {{ type zeroGradient; }}
 }}
 """)
     foam_file(case, "0", "p", "volScalarField", f"""dimensions [0 2 -2 0 0 0 0];
@@ -93,7 +108,7 @@ boundaryField
     inlet  {{ type zeroGradient; }}
     outlet {{ {outlet_boundary} }}
     walls  {{ type zeroGradient; }}
-    defaultFaces {{ type zeroGradient; }}
+{body_p}{mg_p}{slip_p}{free_p}    defaultFaces {{ type zeroGradient; }}
 }}
 """)
     if setup.get("gdl"):
@@ -192,6 +207,21 @@ runTimeModifiable no;
     fields ({field});
 }}
 """ for name, patch, operation, field in surface)
+    if transient and setup.get("live"):
+        monitors += "".join(f"""{name}
+{{
+    type {name};
+    libs ("libfieldFunctionObjects.so");
+    field U;
+    result {name};
+    executeAtStart no;
+    executeControl writeTime;
+    executeInterval 1;
+    writeControl writeTime;
+    writeInterval 1;
+    log no;
+}}
+""" for name in ("vorticity", "Q"))
     points = setup.get("probe_points_mm") if transient else None
     if points:
         locations = " ".join("(" + " ".join(foam_number(v / 1000) for v in point) + ")" for point in points)
@@ -204,6 +234,28 @@ runTimeModifiable no;
     log no;
     fields (p U);
     probeLocations ({locations});
+}}
+"""
+    if has_body:
+        monitors += f"""bodyForces
+{{
+    type forces;
+    libs ("libforces.so");
+    writeControl timeStep;
+    writeInterval 1;
+    log no;
+    patches (body);
+    rho rhoInf;
+    rhoInf {foam_number(setup["rho"])};
+    CofR (0 0 0);
+}}
+bodyYPlus
+{{
+    type yPlus;
+    libs ("libfieldFunctionObjects.so");
+    executeControl writeTime;
+    writeControl writeTime;
+    log no;
 }}
 """
     foam_file(case, "system", "functions", "dictionary", """flowformStop
@@ -310,7 +362,20 @@ RAS
          f"type turbulentMixingLengthFrequencyInlet; mixingLength {foam_number(length)}; value uniform {foam_number(omega)};",
          f"type omegaWallFunction; value uniform {foam_number(omega)};"),
     )
+    has_slip = bool(setup.get("slip_faces") or setup.get("has_slip"))
+    has_freestream = bool(setup.get("freestream_faces") or setup.get("has_freestream"))
+    has_moving_ground = bool(setup.get("moving_ground_faces") or setup.get("has_moving_ground"))
+    has_body = bool(setup.get("has_body"))
+    slip_scalar = "    slip   { type zeroGradient; }\n" if has_slip else ""
+    slip_nut = "    slip   { type calculated; value uniform 0; }\n" if has_slip else ""
+    free_nut = "    freestream { type calculated; value uniform 0; }\n" if has_freestream else ""
+    mg_nut = "    movingGround { type nutUSpaldingWallFunction; value uniform 0; }\n" if has_moving_ground else ""
+    body_nut = "    body   { type nutUSpaldingWallFunction; value uniform 0; }\n" if has_body else ""
     for name, dimensions, value, inlet, wall in fields:
+        body_wall = f"    body   {{ {wall} }}\n" if has_body else ""
+        mg_wall = f"    movingGround {{ {wall} }}\n" if has_moving_ground else ""
+        free_scalar = (f"    freestream {{ type inletOutlet; inletValue uniform {foam_number(value)}; "
+                       f"value uniform {foam_number(value)}; }}\n") if has_freestream else ""
         foam_file(case, "0", name, "volScalarField", f"""dimensions {dimensions};
 internalField uniform {foam_number(value)};
 boundaryField
@@ -318,19 +383,19 @@ boundaryField
     inlet  {{ {inlet} }}
     outlet {{ type inletOutlet; inletValue uniform {foam_number(value)}; value uniform {foam_number(value)}; }}
     walls  {{ {wall} }}
-    defaultFaces {{ type zeroGradient; }}
+{body_wall}{mg_wall}{slip_scalar}{free_scalar}    defaultFaces {{ type zeroGradient; }}
 }}
 """)
     # Spalding's law covers the viscous, buffer and log layers in one fit.
-    foam_file(case, "0", "nut", "volScalarField", """dimensions [0 2 -1 0 0 0 0];
+    foam_file(case, "0", "nut", "volScalarField", f"""dimensions [0 2 -1 0 0 0 0];
 internalField uniform 0;
 boundaryField
-{
-    inlet  { type calculated; value uniform 0; }
-    outlet { type calculated; value uniform 0; }
-    walls  { type nutUSpaldingWallFunction; value uniform 0; }
-    defaultFaces { type calculated; value uniform 0; }
-}
+{{
+    inlet  {{ type calculated; value uniform 0; }}
+    outlet {{ type calculated; value uniform 0; }}
+    walls  {{ type nutUSpaldingWallFunction; value uniform 0; }}
+{body_nut}{mg_nut}{slip_nut}{free_nut}    defaultFaces {{ type calculated; value uniform 0; }}
+}}
 """)
 
 
@@ -488,10 +553,10 @@ def read_columns(path, width):
     return rows
 
 
-def transient_history(case, rho):
+def transient_history(case, rho, setup=None):
     """Every solver step of a transient run from its function objects (write_case):
-    time (s), pressure drop (Pa), inlet flow (mL/min) and, per probe point, p (Pa)
-    and U (m/s). None for runs written before the history existed."""
+    time (s), pressure drop (Pa), inlet flow (mL/min), optional body drag/lift (N)
+    and, per probe point, p (Pa) and U (m/s). None for runs written before the history existed."""
     series = {}
     for name in (*PRESSURE_MONITORS, FLOW_MONITOR):
         values = {}
@@ -509,7 +574,34 @@ def transient_history(case, rho):
         # phi sums to a negative inflow at the inlet; m³/s to mL/min.
         "ml_min": [-flow[t] * 6e7 if t in flow else None for t in times],
         "probes": [],
+        "has_forces": False,
     }
+    if setup is None and (case / "setup.json").is_file():
+        try:
+            setup = json.loads((case / "setup.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            setup = None
+    axes = aero_axes(setup) if setup else None
+    force_series = read_body_force_series(case) if axes else []
+    if force_series:
+        by_time = {t: (fp, fv) for t, fp, fv in force_series}
+        d_dir, l_dir = axes["drag_dir"], axes["lift_dir"]
+        drag_n, lift_n = [], []
+        for t in times:
+            row = by_time.get(t)
+            if row is None:
+                drag_n.append(None)
+                lift_n.append(None)
+            else:
+                fp, fv = row
+                drag_n.append(math.fsum((a + b) * c for a, b, c in zip(fp, fv, d_dir)))
+                lift_n.append(math.fsum((a + b) * c for a, b, c in zip(fp, fv, l_dir)))
+        if any(v is not None for v in drag_n):
+            history["drag_n"] = drag_n
+            history["lift_n"] = lift_n
+            history["has_forces"] = True
+            history["drag_axis"] = axes["drag_axis"]
+            history["lift_axis"] = axes["lift_axis"]
     # Columns follow the header's probe lines, in order.
     points, fields = [], {"p": {}, "U": {}}
     for path in monitor_files(case, PROBES):
@@ -579,6 +671,74 @@ def oscillation(times, values, start=0.0):
     return result
 
 
+def inlet_changes(schedule, intervals):
+    """Merge scheduled starts with the recorded flow on each preceding interval."""
+    rates = {float(foam_number(row["time_s"])): row["ml_min"] for row in schedule}
+    start = 0.0
+    for row in sorted(intervals, key=lambda item: item["end_time_s"]):
+        end = float(foam_number(row["end_time_s"]))
+        if end > start:
+            rates[start] = row["ml_min"]  # Actual rate overrides a planned value at this boundary.
+            start = end
+    changes = []
+    previous = None
+    for instant, rate in sorted(rates.items()):
+        if instant > 0 and (previous is None or not math.isclose(rate, previous, rel_tol=1e-9, abs_tol=1e-9)):
+            changes.append((instant, rate))
+        previous = rate
+    return changes
+
+
+def step_responses(times, values, changes):
+    """Measure pressure response from each inlet change until the next change or the end."""
+    from bisect import bisect_right
+
+    if not times:
+        return []
+    changes = [(instant, rate) for instant, rate in changes if instant < times[-1]]
+    responses = []
+    for i, (instant, rate) in enumerate(changes):
+        end = changes[i + 1][0] if i + 1 < len(changes) else times[-1]
+        # The boundary step was solved with the old inlet; the new rate applies after restart.
+        begin = bisect_right(times, instant + 1e-12)
+        stop = bisect_right(times, end + 1e-12)
+        result = {"time_s": instant, "ml_min": rate, "before_pa": None, "tail_pa": None,
+                  "peak_pa": None, "settling_s": None, "overshoot_percent": None, "status": "insufficient"}
+        responses.append(result)
+        before = values[begin - 1] if begin else None
+        if before is None or not math.isfinite(before):
+            continue
+        result["before_pa"] = before
+        tail_start = end - 0.1 * (end - instant)
+        tail = [values[j] for j in range(begin, stop) if times[j] >= tail_start and
+                values[j] is not None and math.isfinite(values[j])]
+        if not tail:
+            continue
+        final = math.fsum(tail) / len(tail)
+        result["tail_pa"] = final
+        observed = [v for v in values[begin:stop] if v is not None and math.isfinite(v)]
+        result["peak_pa"] = max(observed)
+        delta = final - before
+        if not delta or abs(delta) < 0.001 * abs(final):
+            result["status"] = "unchanged"
+            continue
+        direction = 1 if delta > 0 else -1
+        overshoot = max(direction * (value - final) for value in observed)
+        result["overshoot_percent"] = 100 * max(0.0, overshoot) / abs(delta)
+        tolerance = 0.02 * abs(final)
+        settled = stop
+        while settled > begin:
+            value = values[settled - 1]
+            if value is None or not math.isfinite(value) or abs(value - final) > tolerance:
+                break
+            settled -= 1
+        # One terminal sample fits its own tail mean by definition. Require a second sample.
+        result["status"] = "unconfirmed"
+        if stop - settled >= 2:
+            result.update(status="settled", settling_s=max(0.0, times[settled] - instant))
+    return responses
+
+
 def pressure_drop_stability(history):
     """How settled the pressure drop is at the end of a steady run.
 
@@ -632,12 +792,25 @@ boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 
     layers = int(setup.get("boundary_layers", 3))
     wall_regions = mesh.get("wall_regions", {"walls": {"kind": "planar"}})
     ports = {"inlet": "patch", "outlet": "patch"}
+    if mesh.get("has_slip") or setup.get("slip_faces"):
+        ports["slip"] = "patch"
+    if mesh.get("has_freestream") or setup.get("freestream_faces"):
+        ports["freestream"] = "patch"
     regions = {**ports, **dict.fromkeys(wall_regions, "wall")}
     aliases = " ".join(f"{name} {{ name {name}; }}" for name in regions)
     refinement = setup.get("curvature_refinement", 0)
+    target = setup.get("surface_refinement_target", "curved")
     levels = []
     for name, kind in regions.items():
-        level = refinement if wall_regions.get(name, {}).get("kind") == "curved" else 0
+        meta = wall_regions.get(name)
+        if not meta or not refinement:
+            level = 0
+        elif target == "all":
+            level = refinement
+        elif target == "interior":
+            level = refinement if meta.get("interior") else 0
+        else:
+            level = refinement if meta.get("kind") == "curved" else 0
         levels.append(f"{name} {{ level ({level} {level}); patchInfo {{ type {kind}; }} }}")
     surfaces = "\n                ".join(levels)
     wall_layers = " ".join(f"{name} {{ nSurfaceLayers {layers}; }}" for name in wall_regions)
@@ -652,6 +825,15 @@ boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 
     else:
         sizing = (f"relativeSizes true;\n    expansionRatio {foam_number(LAYER_EXPANSION)};\n"
                   f"    finalLayerThickness {foam_number(LAYER_FINAL_RELATIVE)};\n    minThickness 0.05;")
+    box = setup.get("refinement_box")
+    box_geom = ""
+    box_region = ""
+    if isinstance(box, dict) and box.get("min_mm") and box.get("max_mm"):
+        bmin = " ".join(foam_number(v / 1000) for v in box["min_mm"])
+        bmax = " ".join(foam_number(v / 1000) for v in box["max_mm"])
+        blevel = int(box.get("level", 1))
+        box_geom = f"\n    refinementBox {{ type box; min ({bmin}); max ({bmax}); }}"
+        box_region = f"\n        refinementBox {{ mode inside; level {blevel}; }}\n    "
     foam_file(case, "system", "snappyHexMeshDict", "dictionary", f"""castellatedMesh true;
 snap true;
 addLayers {"true" if layers else "false"};
@@ -659,7 +841,7 @@ writeFlags (layerFields);
 geometry
 {{
     domain {{ type triSurface; file "domain.stl";
-        regions {{ {aliases} }} }}
+        regions {{ {aliases} }} }}{box_geom}
 }};
 castellatedMeshControls
 {{
@@ -681,7 +863,7 @@ castellatedMeshControls
         }}
     }}
     resolveFeatureAngle 30;
-    refinementRegions {{}}
+    refinementRegions {{{box_region}}}
     insidePoint ({inside});
     allowFreeStandingZoneFaces false;
 }}
@@ -721,7 +903,19 @@ mergeTolerance 1e-6;
     source = case / "domain.stl"
     if source.is_file():
         (geometry / "domain.stl").write_bytes(source.read_bytes())
-    if any(name != "walls" for name in wall_regions):
+    interior_names = [name for name, meta in wall_regions.items() if meta.get("interior")]
+    outer_names = [name for name, meta in wall_regions.items()
+                   if not meta.get("interior") and not meta.get("moving_ground")]
+    has_mg = any(meta.get("moving_ground") for meta in wall_regions.values())
+    if interior_names and (outer_names or has_mg):
+        entries = []
+        if outer_names:
+            outer_list = " ".join(outer_names)
+            entries.append(f"    {{ name walls; patchInfo {{ type wall; }} constructFrom patches; patches ({outer_list}); }}")
+        inner_list = " ".join(interior_names)
+        entries.append(f"    {{ name body; patchInfo {{ type wall; }} constructFrom patches; patches ({inner_list}); }}")
+        foam_file(case, "system", "mergeWallsDict", "dictionary", "patches\n(\n" + "\n".join(entries) + "\n);\n")
+    elif any(name not in ("walls", "movingGround") for name in wall_regions):
         foam_file(case, "system", "mergeWallsDict", "dictionary", """patches
 (
     { name walls; patchInfo { type wall; } constructFrom patches; patches ("walls.*"); }
@@ -885,23 +1079,54 @@ def read_boundary_patches(path):
 
 def boundary_patches(path):
     patches = read_boundary_patches(path)
-    if any(not patches.get(name, (0, 0))[1] for name in PATCHES):
+    has_wall = any(patches.get(name, (0, 0))[1] for name in ("walls", "body", "movingGround"))
+    if any(not patches.get(name, (0, 0))[1] for name in ("inlet", "outlet")) or not has_wall:
         raise ValueError("메쉬에서 입구, 출구 또는 벽 패치를 찾을 수 없습니다.")
-    extra = {name for name in set(patches) - PATCHES - {"defaultFaces"}
+    extra = {name for name in set(patches) - PATCHES - {"defaultFaces", "slip", "freestream", "movingGround", "body"}
              if name not in GDL_PATCHES and not name.startswith("nonConformal")}
     if extra or patches.get("defaultFaces", (0, 0))[1]:
         raise ValueError("입구, 출구, 벽 이외에 할당되지 않은 메쉬 경계가 있습니다.")
     return patches
 
 
+def match_inlet_flow(case, setup):
+    """Keep a typed flow rate exact when the meshed inlet area differs from the CAD face (curved edges).
+
+    The inlet speed is the flow divided by the CAD area, but a faceted round
+    inlet meshes smaller, so less gas would enter. Rescale the fixed inlet
+    velocity in 0/U to the patch area and return that area in mm², or None
+    when the inlet was given as a speed or the areas already agree.
+    """
+    if setup.get("inlet_kind") != "flow":
+        return None
+    _, areas = mesh_geometry(case)
+    patch = math.fsum(area for _, area in areas["inlet"]) * 1e6
+    intended = setup["inlet"]["area_mm2"]
+    if math.isclose(patch, intended, rel_tol=1e-6):
+        return None
+    speed = setup["inlet_speed_m_s"] * intended / patch
+    vector = " ".join(foam_number(-component * speed) for component in setup["inlet"]["normal"])
+    path = case / "0" / "U"
+    text, count = re.subn(r"(\binlet\s*\{\s*type fixedValue; value uniform )\([^)]*\)",
+                          lambda match: match[1] + f"({vector})", path.read_text(encoding="utf-8"), count=1)
+    if count != 1:
+        raise ValueError("입구 속도 경계를 찾지 못해 유량을 메쉬 면적에 맞추지 못했습니다.")
+    path.write_text(text, encoding="utf-8")
+    return patch
+
+
 def set_wall_type(case):
-    """Promote the walls physical surface to the OpenFOAM wall patch type."""
+    """Promote wall physical surfaces (walls, movingGround, body) to OpenFOAM wall patch type."""
     path = case / "constant" / "polyMesh" / "boundary"
     boundary_patches(path)
     text = path.read_text(encoding="utf-8")
-    adjusted, count = re.subn(r"(\bwalls\s*\{[^{}]*?\btype\s+)(?:patch|wall)(?=\s*;)", r"\g<1>wall",
-                             text, count=1)
-    if count != 1:
+    adjusted = text
+    total = 0
+    for name in ("walls", "movingGround", "body"):
+        adjusted, count = re.subn(rf"(\b{name}\s*\{{[^{{}}]*?\btype\s+)(?:patch|wall)(?=\s*;)", r"\g<1>wall",
+                                  adjusted, count=1)
+        total += count
+    if total < 1:
         raise ValueError("벽 경계 패치의 종류를 확인할 수 없습니다.")
     if adjusted != text:
         temporary = path.with_suffix(".tmp")
@@ -1047,6 +1272,274 @@ def area_average(pressures, faces, total_area):
     return math.fsum(pressure * area for pressure, (_, area) in zip(pressures, faces)) / total_area
 
 
+def aero_axes(setup):
+    """Unit drag/lift/lateral directions and axis names ('x'|'y'|'z') from inlet normal."""
+    normal = (setup or {}).get("inlet", {}).get("normal")
+    if not normal or len(normal) != 3:
+        return None
+    norm = math.hypot(*normal)
+    if norm <= 0:
+        return None
+    drag_dir = [-c / norm for c in normal]
+    axis_names = ("x", "y", "z")
+    unit_axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    drag_idx = max(range(3), key=lambda i: abs(drag_dir[i]))
+    lift_idx = 1 if drag_idx == 2 else 2
+    lateral_idx = 3 - drag_idx - lift_idx
+    return {
+        "drag_dir": drag_dir,
+        "lift_dir": list(unit_axes[lift_idx]),
+        "lateral_dir": list(unit_axes[lateral_idx]),
+        "drag_axis": axis_names[drag_idx],
+        "lift_axis": axis_names[lift_idx],
+        "lateral_axis": axis_names[lateral_idx],
+        "drag_idx": drag_idx,
+    }
+
+
+def frontal_area_info(mesh_dir, patch_name, drag_dir):
+    """Projected frontal area (m²) of `patch_name` normal to `drag_dir`, plus domain cross-section.
+
+    For a closed body the front and back projected sums match, so their average is used.
+    When a grounded/open body misses a contact face (front/back differ by > 5 %), the
+    windward (front) projection sum is used instead so missing faces do not under-report area.
+    """
+    patches = read_boundary_patches(mesh_dir / "boundary")
+    if patch_name not in patches or not patches[patch_name][1]:
+        return None
+    start, count = patches[patch_name]
+    owners = labels(mesh_dir / "owner")
+    points = mesh_points(mesh_dir)
+    if not points:
+        return None
+    faces = list(mesh_faces(mesh_dir, len(owners), len(points)))
+    pos = neg = 0.0
+    dx, dy, dz = drag_dir
+    for face in faces[start:start + count]:
+        if len(face) < 3:
+            continue
+        p0 = points[face[0]]
+        sx = sy = sz = 0.0
+        for i in range(1, len(face) - 1):
+            p1, p2 = points[face[i]], points[face[i + 1]]
+            ax, ay, az = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
+            bx, by, bz = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
+            sx += 0.5 * (ay * bz - az * by)
+            sy += 0.5 * (az * bx - ax * bz)
+            sz += 0.5 * (ax * by - ay * bx)
+        proj = sx * dx + sy * dy + sz * dz
+        if proj > 0:
+            pos += proj
+        elif proj < 0:
+            neg += -proj
+    peak = max(pos, neg)
+    if peak <= 0:
+        return None
+    if abs(pos - neg) / peak > 0.05:
+        area, method = (pos, "front") if pos > 0 else (neg, "back")
+    else:
+        area, method = 0.5 * (pos + neg), "average"
+    xs, ys, zs = zip(*points)
+    spans = (max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs))
+    drag_idx = max(range(3), key=lambda i: abs(drag_dir[i]))
+    other = [spans[i] for i in range(3) if i != drag_idx]
+    cross_area = other[0] * other[1] if other[0] > 0 and other[1] > 0 else None
+    return {
+        "area_m2": area,
+        "method": method,
+        "front_area_m2": pos,
+        "back_area_m2": neg,
+        "domain_cross_area_m2": cross_area,
+    }
+
+
+def frontal_area_m2(mesh_dir, patch_name, drag_dir):
+    """Projected frontal area (m²) of `patch_name` normal to `drag_dir`."""
+    info = frontal_area_info(mesh_dir, patch_name, drag_dir)
+    return info["area_m2"] if info else None
+
+
+def read_body_force_series(case):
+    """Read time-ordered [(time, pressure_xyz, viscous_xyz), ...] across all bodyForces time folders."""
+    root = case / "postProcessing" / "bodyForces"
+    if not root.is_dir():
+        return []
+    folders = []
+    for folder in root.iterdir():
+        if folder.is_dir():
+            try:
+                folders.append((float(folder.name), folder))
+            except ValueError:
+                pass
+    by_time = {}
+    num_re = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+    for _, folder in sorted(folders):
+        for filename in ("forces.dat", "force.dat"):
+            path = folder / filename
+            if not path.is_file():
+                continue
+            with path.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    nums = [float(v) for v in num_re.findall(stripped)]
+                    if len(nums) >= 7 and all(math.isfinite(v) for v in nums[:7]):
+                        by_time[nums[0]] = (nums[1:4], nums[4:7])
+            break
+    return [(t, *by_time[t]) for t in sorted(by_time)]
+
+
+def read_body_forces(case):
+    """Read the latest (pressure_xyz, viscous_xyz) force vectors in N from postProcessing/bodyForces."""
+    series = read_body_force_series(case)
+    return (series[-1][1], series[-1][2]) if series else None
+
+
+def read_body_yplus(case, patch_name="body"):
+    """Read latest (min, max, mean) y+ for `patch_name` from postProcessing/bodyYPlus."""
+    root = case / "postProcessing" / "bodyYPlus"
+    if not root.is_dir():
+        return None
+    folders = []
+    for folder in root.iterdir():
+        if folder.is_dir():
+            try:
+                folders.append((float(folder.name), folder))
+            except ValueError:
+                pass
+    latest = None
+    for _, folder in sorted(folders):
+        path = folder / "yPlus.dat"
+        if not path.is_file():
+            continue
+        with path.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parts = stripped.split()
+                if len(parts) >= 5 and parts[1] == patch_name:
+                    try:
+                        vals = [float(parts[2]), float(parts[3]), float(parts[4])]
+                    except ValueError:
+                        continue
+                    if all(math.isfinite(v) for v in vals):
+                        latest = {"min": vals[0], "max": vals[1], "mean": vals[2]}
+    return latest
+
+
+def _mean_std(values):
+    mean = math.fsum(values) / len(values)
+    var = math.fsum((v - mean) ** 2 for v in values) / len(values)
+    return mean, math.sqrt(max(0.0, var))
+
+
+# CFD best practice for bluff bodies (COST 732 / Franke et al.): blockage <= 3 %.
+# Same limit as channel_ui/flow.js BLOCKAGE_LIMIT (user decision 2026-12-02).
+BLOCKAGE_LIMIT_PERCENT = 3.0
+
+
+def external_flow(setup):
+    """Whether the run models flow around a body: some outer face is slip, freestream or a moving ground.
+
+    An internal channel also has walls away from its bounding box (rib sides of
+    a serpentine), which the mesh still names 'body' and the fields must cover,
+    but drag, Cd and blockage of those walls mean nothing. Keep in step with
+    flow.js externalFlow.
+    """
+    return any(setup.get(key) for key in ("slip_faces", "has_slip", "freestream_faces", "has_freestream",
+                                          "moving_ground_faces", "has_moving_ground"))
+
+
+def aerodynamics(case, setup, start=None):
+    """Compute drag/lift/lateral forces (N), frontal area (m²), blockage (%), y+ and Cd/Cl on body."""
+    series = read_body_force_series(case)
+    if not series:
+        return None
+    axes = aero_axes(setup)
+    if not axes:
+        return None
+    area_info = frontal_area_info(case / "constant" / "polyMesh", "body", axes["drag_dir"])
+    if not area_info or area_info["area_m2"] <= 0:
+        return None
+    area = area_info["area_m2"]
+    q = 0.5 * setup["rho"] * (setup["inlet_speed_m_s"] ** 2)
+    denom = q * area
+    d_dir, l_dir, lat_dir = axes["drag_dir"], axes["lift_dir"], axes["lateral_dir"]
+
+    transient = setup.get("mode") == "transient"
+    if transient:
+        if start is None:
+            end_t = float(setup.get("end_time_s") or series[-1][0] or 0.0)
+            save_start = float(setup.get("save_start_s") or 0.0)
+            avg_start = max(0.5 * end_t, save_start)
+        else:
+            avg_start = float(start)
+        window = [row for row in series if row[0] >= avg_start - 1e-12] or series
+    else:
+        window = [series[-1]]
+
+    drag_p_vals = [math.fsum(a * b for a, b in zip(fp, d_dir)) for _, fp, _ in window]
+    drag_v_vals = [math.fsum(a * b for a, b in zip(fv, d_dir)) for _, _, fv in window]
+    drag_vals = [p + v for p, v in zip(drag_p_vals, drag_v_vals)]
+    lift_vals = [math.fsum((a + b) * c for a, b, c in zip(fp, fv, l_dir)) for _, fp, fv in window]
+    lat_vals = [math.fsum((a + b) * c for a, b, c in zip(fp, fv, lat_dir)) for _, fp, fv in window]
+
+    drag, drag_std = _mean_std(drag_vals)
+    drag_p, _ = _mean_std(drag_p_vals)
+    drag_v, _ = _mean_std(drag_v_vals)
+    lift, lift_std = _mean_std(lift_vals)
+    lateral, lateral_std = _mean_std(lat_vals)
+
+    cross = area_info.get("domain_cross_area_m2")
+    blockage = (100.0 * area / cross) if cross and cross > 0 else None
+    yplus = read_body_yplus(case, "body")
+    sst = setup.get("flow_model", "laminar") == "kOmegaSST"
+    # Walls use Spalding's law (write_case), valid from the viscous sublayer to the log layer,
+    # so only y+ above the log layer is a problem. Same bands as flow.js yPlusBand.
+    yplus_warning = bool(sst and yplus and yplus["max"] > 300.0)
+    result = {
+        "drag_force_n": drag,
+        "drag_pressure_n": drag_p,
+        "drag_viscous_n": drag_v,
+        "lift_force_n": lift,
+        "lateral_force_n": lateral,
+        "drag_axis": axes["drag_axis"],
+        "lift_axis": axes["lift_axis"],
+        "lateral_axis": axes["lateral_axis"],
+        "frontal_area_m2": area,
+        "frontal_area_method": area_info["method"],
+        "domain_cross_area_m2": cross,
+        "blockage_percent": blockage,
+        "blockage_warning": bool(blockage is not None and blockage > BLOCKAGE_LIMIT_PERCENT),
+        "has_freestream": bool(setup.get("freestream_faces")),
+        "dynamic_pressure_pa": q,
+        "cd": drag / denom if denom > 0 else None,
+        "cl": lift / denom if denom > 0 else None,
+        "time_averaged": transient,
+    }
+    if transient:
+        result.update(
+            drag_force_std_n=drag_std,
+            lift_force_std_n=lift_std,
+            lateral_force_std_n=lateral_std,
+            cd_std=drag_std / denom if denom > 0 else None,
+            cl_std=lift_std / denom if denom > 0 else None,
+            avg_start_s=window[0][0],
+            avg_end_s=window[-1][0],
+            avg_samples=len(window),
+        )
+    if yplus:
+        result.update(
+            yplus_min=yplus["min"],
+            yplus_mean=yplus["mean"],
+            yplus_max=yplus["max"],
+            yplus_warning=yplus_warning,
+        )
+    return result
+
+
 def analyse(case, setup):
     """Extract SI-unit fields and pressure drop from the latest solved time."""
     time = latest_time(case)
@@ -1106,6 +1599,9 @@ def analyse(case, setup):
         inflow = gdl_flux(case, time)
         summary["gdl_inflow_m3_s"] = inflow
         summary["gdl_inflow_percent"] = 100 * inflow / abs(q_in) if inflow is not None and q_in else None
+    aero = aerodynamics(case, setup) if external_flow(setup) else None
+    if aero is not None:
+        summary["aerodynamics"] = aero
     write_json(analysis / "profile.json", profile)
     write_json(analysis / "summary.json", summary)
     return summary, profile

@@ -233,6 +233,10 @@ class FoamRunEmulator(FakeSolver):
                     "internalField uniform 5; boundaryField { outlet { value uniform 1; } }", encoding="utf-8",
                 )
             emit("ExecutionTime = 1 s  ClockTime = 1 s")
+            for root in roots:
+                saved = root / cfd_case.foam_number(instant)
+                (saved / "vorticity").write_text(f"internalField uniform ({instant} 0 0);", encoding="utf-8")
+                (saved / "Q").write_text(f"internalField uniform {instant};", encoding="utf-8")
             self.runs[-1]["writes"].append(folder.name)
             previous = instant
             if self.after_write:
@@ -291,8 +295,9 @@ class ParallelSolver(FoamRunEmulator):
             source = (max(times, key=lambda folder: float(folder.name)) if "-latestTime" in command
                       else parts[0] / command[command.index("-time") + 1])
             (case / source.name).mkdir(exist_ok=True)
-            for field in ("p", "U"):
-                (case / source.name / field).write_bytes((source / field).read_bytes())
+            for field in ("p", "U", "vorticity", "Q"):
+                if (source / field).is_file():
+                    (case / source.name / field).write_bytes((source / field).read_bytes())
             log.write_text("End\n", encoding="utf-8")
             return 0
         return super().capture(store, command, case, log, on_line=on_line)
@@ -481,7 +486,8 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertEqual(cfd_case.processor_folders(case), [])
         reconstructs = [command for _, _, command in solver.steps if command[0] == "reconstructPar"]
         self.assertEqual(reconstructs[-1], ["reconstructPar", "-latestTime"])
-        self.assertIn(["reconstructPar", "-time", "0.025", "-fields", "(p U)"], reconstructs)
+        self.assertIn(["reconstructPar", "-time", "0.025", "-fields", "(p U vorticity Q)"], reconstructs)
+        self.assertTrue(all((case / "live" / frame / "Q.npz").is_file() for frame in frames))
         self.assertIn("value uniform (1.25 0 0)", (case / "0" / "U").read_text(encoding="utf-8"))
 
     def live_case(self, run_id):
@@ -496,6 +502,13 @@ class SavedMeshFlowTest(unittest.TestCase):
             status, accepted = self.start(url, save_count=4)
             self.assertEqual(status, 202, accepted)
             detail = self.wait_for_run(url, accepted["id"])
+            route = f"{RUNS_PATH}/{accepted['id']}"
+            self.assertTrue({"vorticity", "q"} <= set(get_json(url, route + "/timeline")[1]["frame_fields"]))
+            for quantity in ("vorticity", "q"):
+                code, contour = get_json(url, route + f"/contour?field={quantity}&time=0.02")
+                self.assertEqual(code, 200, contour)
+                self.assertEqual(contour["time_directory"], "0.02")
+                self.assertAlmostEqual(contour["maximum"], 0.02)
         self.assertEqual(detail["status"], "complete", detail)
         self.assertEqual([run["writes"] for run in solver.runs], [["0.01", "0.02", "0.03", "0.04"]])
         case, times, frames = self.live_case(accepted["id"])
@@ -524,6 +537,18 @@ class SavedMeshFlowTest(unittest.TestCase):
             [(row["end_time_s"], row["ml_min"]) for row in detail["inlet_history"]],
             [(0.01, 37.5), (0.02, 37.5), (0.025, 37.5), (0.03, 45), (0.04, 45)],
         )
+
+    def test_restart_checkpoint_before_save_window_is_not_a_frame(self):
+        solver = FoamRunEmulator()
+        with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, accepted = self.start(url, save_count=3, save_start_s=0.02,
+                                          flow_schedule=[{"time_s": 0.01, "ml_min": 45}])
+            self.assertEqual(status, 202, accepted)
+            detail = self.wait_for_run(url, accepted["id"])
+        self.assertEqual(detail["status"], "complete", detail)
+        self.assertEqual(self.live_case(accepted["id"])[2], ["0.02", "0.03", "0.04"])
+        self.assertEqual([run["velocity"] for run in solver.runs], ["1.25 0 0", "1.5 0 0"])
+        self.assertEqual(detail["inlet_history"][0], {"end_time_s": 0.01, "ml_min": 37.5})
 
     def test_inlet_change_during_run_applies_from_the_next_save_time(self):
         started, changed = threading.Event(), {}

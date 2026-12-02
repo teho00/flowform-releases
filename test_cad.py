@@ -39,6 +39,47 @@ def pull(sketch_id, region_id, distance):
 
 @unittest.skipUnless(importlib.util.find_spec("OCP"), "Install requirements-cad.txt for CAD tests")
 class CadIntegrationTest(unittest.TestCase):
+    def test_serpentine_channel_volume_and_invalid_radius(self):
+        values = {"type": "serpentine", "width": 10, "length": 10, "channel": 1,
+                  "rib": 1, "depth": 1, "extension": 2, "parallel": 1}
+        with tempfile.TemporaryDirectory(prefix="openfoam-cad-test-") as temporary:
+            with running_server(Path(temporary)) as server:
+                # Five 7 mm passes plus two 3.5 mm terminal legs.
+                # Each right-angle turn includes its square corners, 1 + 2 + 1 mm.
+                for turn, expected in (("square", 42 + 4 * 4), ("curved", 42 + 4 * math.pi)):
+                    with self.subTest(turn=turn):
+                        setup = {**document({**values, "turn": turn}), "domainSerpentine": "body-1-1"}
+                        status, result = get_json(server, "/api/flow/domain", data=encode(setup))
+                        self.assertEqual(status, 200, result)
+                        self.assertAlmostEqual(result["domain"]["volume"], expected, places=5)
+                        preferred = result["preferredPorts"]
+                        faces = {face["ref"]: face for face in result["domain"]["faces"]}
+                        centers = [faces[preferred[role]["ref"]]["center_mm"] for role in ("inlet", "outlet")]
+                        self.assertEqual([[round(value, 5) for value in center] for center in centers],
+                                         [[-2, 1, 0.5], [12, 9, 0.5]])
+                # Through-holes replace the 2 mm side legs with two 1 mm holes, 2 mm long, at the diagonal ends.
+                holes = {**values, "turn": "square", "port": "hole", "portDiameter": 1}
+                status, result = get_json(server, "/api/flow/domain",
+                                          data=encode({**document(holes), "domainSerpentine": "body-1-1"}))
+                self.assertEqual(status, 200, result)
+                self.assertAlmostEqual(result["domain"]["volume"], 54 + math.pi, places=5)
+                faces = {face["ref"]: face for face in result["domain"]["faces"]}
+                centers = [faces[result["preferredPorts"][role]["ref"]]["center_mm"] for role in ("inlet", "outlet")]
+                self.assertEqual([[round(value, 5) for value in center] for center in centers],
+                                 [[0.5, 1, -2], [9.5, 9, -2]])
+                # Parallel through-hole plates keep the headers and holes inside the 10 x 10 mm active area.
+                plate = {**values, "turn": "square", "channel": 0.5, "rib": 0.6, "extension": 1,
+                         "parallel": 3, "port": "hole", "portDiameter": 0.6}
+                status, result = get_json(server, MODEL, data=encode(document(plate)))
+                self.assertEqual(status, 200, result)
+                bounds = result["part"]["bounds"]
+                self.assertGreaterEqual(min(bounds[0], bounds[1]), -1e-6)
+                self.assertLessEqual(max(bounds[3], bounds[4]), 10 + 1e-6)
+                invalid = {**values, "turn": "curved", "radius": 0.4}
+                status, response = get_json(server, MODEL, data=encode(document(invalid)))
+                self.assertEqual(status, 400)
+                self.assertIn("곡률 반경", response["error"])
+
     def assert_bounds(self, mesh, expected):
         for value, target in zip(mesh["bounds"], expected, strict=True):
             self.assertAlmostEqual(value, target, delta=1e-5)
@@ -278,6 +319,38 @@ class CadIntegrationTest(unittest.TestCase):
                 self.assertEqual(len(outline), 8)
                 self.assertAlmostEqual(after["part"]["volume"], (48 + 42 - 12) * 2, places=5)
 
+    def test_combining_selected_profiles_across_sketches_can_restore_the_originals(self):
+        a = {"id": "a", "kind": "rectangle", "x": 0, "y": 0, "width": 8, "length": 6}
+        b = {"id": "b", "kind": "rectangle", "x": 5, "y": 2, "width": 7, "length": 6}
+        c = {"id": "c", "kind": "circle", "x": 20, "y": 0, "radius": 2}
+        first, second = sketch("first", a, c), sketch("second", b)
+        sources = [{"sketch": "first", "region": "a"}, {"sketch": "second", "region": "b"}]
+        combine = {"type": "sketchCombine", "id": "union", "sources": sources}
+        extrude = pull("union", "combined", 2)
+        with tempfile.TemporaryDirectory(prefix="openfoam-cad-test-") as temporary:
+            with running_server(Path(temporary)) as server:
+                status, result = get_json(server, MODEL, data=encode(document(first, second, combine, extrude)))
+                self.assertEqual(status, 200, result)
+                data = {item["id"]: item for item in result["sketches"]}
+                self.assertEqual([item["id"] for item in data["first"]["profiles"]], ["c"])
+                self.assertEqual(data["second"]["profiles"], [])
+                self.assertTrue(data["union"]["combined"])
+                self.assertEqual(len(data["union"]["regions"][0]["outlines"]), 8)
+                self.assertAlmostEqual(result["part"]["volume"], 156)
+                restored = {**combine, "restored": True}
+                status, result = get_json(server, MODEL, data=encode(document(first, second, restored, extrude)))
+                self.assertEqual(status, 200, result)
+                self.assertEqual([item["id"] for item in result["sketches"]], ["first", "second"])
+                self.assertEqual(result["sketches"][0]["entities"], [a, c])
+                self.assertEqual(result["sketches"][1]["entities"], [b])
+                self.assertAlmostEqual(result["part"]["volume"], 156)
+                moved = sketch("second", {**b, "x": 60})
+                status, _ = get_json(server, MODEL, data=encode(document(first, moved, combine)))
+                self.assertEqual(status, 400)
+                moved_plane = {**XY, "origin": [0, 0, 1]}
+                status, _ = get_json(server, MODEL, data=encode(document(first, sketch("second", b, plane=moved_plane), combine)))
+                self.assertEqual(status, 400)
+
     def test_coincident_contours_remain_independently_addressable(self):
         plane = {"origin": [10, 2, 3], "x": [0, 1, 0], "y": [0, 0, 1]}
         first = {"id": "base", "kind": "rectangle", "x": 0, "y": 0, "width": 6, "length": 4}
@@ -470,6 +543,111 @@ class CadIntegrationTest(unittest.TestCase):
                 self.assertEqual(status, 200, result)
                 self.assertEqual(result["bodies"], [b])
                 self.assertAlmostEqual(result["part"]["volume"], 160)
+
+    def test_sketch_subtract_fluid_domain_exact_volume_preview_step_and_flow(self):
+        part = {"type": "extrude", "profile": "rectangle", "x": 7, "y": 3, "z": 1, "width": 6, "length": 4, "height": 3}
+        outer = sketch("fluid-base", {"id": "outer", "kind": "rectangle", "x": 0, "y": 0, "width": 20, "length": 10})
+        subtract = {"sketch": "fluid-base", "region": "outer", "distance": 5, "excludeBodies": ["body-1-1"]}
+        design = {**document(part, outer), "domainSubtract": subtract}
+        with tempfile.TemporaryDirectory(prefix="openfoam-cad-test-") as temporary:
+            with running_server(Path(temporary)) as server:
+                status, preview_data = get_json(server, "/api/cad/domain-subtract-preview", data=encode(design))
+                self.assertEqual(status, 200, preview_data)
+                self.assertAlmostEqual(preview_data["prism"]["volume"], 1000, places=5)
+                self.assertEqual(len(preview_data["components"]), 1)
+                self.assertFalse(preview_data["requiresSelection"])
+                self.assertAlmostEqual(preview_data["components"][0]["volume"], 928, places=5)
+
+                status, built = get_json(server, MODEL, data=encode(design))
+                self.assertEqual(status, 200, built)
+                self.assertEqual(len(built["bodies"]), 1)
+                self.assertAlmostEqual(built["part"]["volume"], 72, places=5)
+                self.assertAlmostEqual(built["domain"]["volume"], 928, places=5)
+                self.assertEqual(built["domain"]["solids"], 1)
+
+                request = Request(server + "/api/cad/export/domain.step", data=encode(design),
+                                  headers={"Content-Type": "application/json"})
+                with urlopen(request, timeout=20) as response:
+                    step = response.read()
+                imported = {"type": "import", "name": "fluid.step", "step": base64.b64encode(step).decode("ascii")}
+                status, roundtrip = get_json(server, MODEL, data=encode(document(imported)))
+                self.assertEqual(status, 200, roundtrip)
+                self.assertAlmostEqual(roundtrip["part"]["volume"], 928, places=5)
+
+                status, flow_a = get_json(server, "/api/flow/domain", data=encode(design))
+                self.assertEqual(status, 200, flow_a)
+                self.assertAlmostEqual(flow_a["domain"]["volume"], 928, places=5)
+                taller = {**design, "domainSubtract": {**subtract, "distance": 6}}
+                status, flow_b = get_json(server, "/api/flow/domain", data=encode(taller))
+                self.assertEqual(status, 200, flow_b)
+                self.assertNotEqual(flow_a["revision"], flow_b["revision"])
+
+                # Partial overlap (x=17..23 overlaps x=0..20 by 3 x 4 x 3 = 36 mm^3)
+                partial_part = {**part, "x": 17}
+                partial_design = {**document(partial_part, outer), "domainSubtract": subtract}
+                status, partial = get_json(server, MODEL, data=encode(partial_design))
+                self.assertEqual(status, 200, partial)
+                self.assertAlmostEqual(partial["part"]["volume"], 72, places=5)
+                self.assertAlmostEqual(partial["domain"]["volume"], 964, places=5)
+
+                # Multiple excluded parts
+                second_part = {"type": "extrude", "profile": "rectangle", "x": 1, "y": 1, "z": 1, "width": 2, "length": 2, "height": 2}
+                multi_design = {
+                    **document(part, second_part, outer),
+                    "domainSubtract": {**subtract, "excludeBodies": ["body-1-1", "body-2-1"]},
+                }
+                status, multi = get_json(server, MODEL, data=encode(multi_design))
+                self.assertEqual(status, 200, multi)
+                self.assertAlmostEqual(multi["domain"]["volume"], 920, places=5)
+
+    def test_sketch_subtract_disconnected_components_and_error_cases(self):
+        # Divider splits 20 x 10 x 5 box into 300 mm^3 (x=0..6) and 500 mm^3 (x=10..20)
+        divider = {"type": "extrude", "profile": "rectangle", "x": 6, "y": 0, "z": 0, "width": 4, "length": 10, "height": 5}
+        outer = sketch("fluid-base", {"id": "outer", "kind": "rectangle", "x": 0, "y": 0, "width": 20, "length": 10})
+        base_sub = {"sketch": "fluid-base", "region": "outer", "distance": 5, "excludeBodies": ["body-1-1"]}
+        split_doc = {**document(divider, outer), "domainSubtract": base_sub}
+        with tempfile.TemporaryDirectory(prefix="openfoam-cad-test-") as temporary:
+            with running_server(Path(temporary)) as server:
+                status, preview_data = get_json(server, "/api/cad/domain-subtract-preview", data=encode(split_doc))
+                self.assertEqual(status, 200, preview_data)
+                self.assertTrue(preview_data["requiresSelection"])
+                self.assertEqual(len(preview_data["components"]), 2)
+                volumes = [round(item["volume"], 4) for item in preview_data["components"]]
+                self.assertEqual(volumes, [500.0, 300.0])
+
+                # Unselected disconnected result must fail on build
+                status, err = get_json(server, MODEL, data=encode(split_doc))
+                self.assertEqual(status, 400, err)
+
+                # Explicit selection of the smaller 300 mm^3 component succeeds
+                picked_id = preview_data["components"][1]["id"]
+                picked_doc = {**split_doc, "domainSubtract": {**base_sub, "component": picked_id}}
+                status, built = get_json(server, MODEL, data=encode(picked_doc))
+                self.assertEqual(status, 200, built)
+                self.assertAlmostEqual(built["domain"]["volume"], 300, places=5)
+                self.assertEqual(built["domain"]["solids"], 1)
+
+                # Moving divider invalidates selected component identity
+                shifted = {**divider, "x": 7}
+                stale_doc = {**document(shifted, outer), "domainSubtract": {**base_sub, "component": picked_id}}
+                status, stale_err = get_json(server, MODEL, data=encode(stale_doc))
+                self.assertEqual(status, 400, stale_err)
+
+                # Regression error cases: empty remainder, no overlap, zero distance, no bodies, missing ref, conflict
+                full_cover = {"type": "extrude", "profile": "rectangle", "x": 0, "y": 0, "z": 0, "width": 20, "length": 10, "height": 5}
+                for invalid in (
+                    {**document(full_cover, outer), "domainSubtract": base_sub},
+                    {**document(divider, outer), "domainSubtract": {**base_sub, "distance": -5}},
+                    {**document(divider, outer), "domainSubtract": {**base_sub, "distance": 0}},
+                    {**document(divider, outer), "domainSubtract": {**base_sub, "excludeBodies": []}},
+                    {**document(divider, outer), "domainSubtract": {**base_sub, "excludeBodies": ["body-9-1"]}},
+                    {**document(divider, outer), "domainSubtract": {**base_sub, "sketch": "missing"}},
+                    {**document(BLOCK, POCKET, outer, domain_cut=1), "domainSubtract": base_sub},
+                ):
+                    with self.subTest(invalid=invalid["domainSubtract"]):
+                        status, result = get_json(server, MODEL, data=encode(invalid))
+                        self.assertEqual(status, 400, result)
+                        self.assertTrue(result["error"])
 
 
 if __name__ == "__main__":

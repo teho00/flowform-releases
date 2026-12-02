@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -65,6 +66,8 @@ STATIC = {
     "/flow.css": ("flow.css", "text/css; charset=utf-8"),
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
     "/contour-view.js": ("contour-view.js", "text/javascript; charset=utf-8"),
+    "/contour-playback.js": ("contour-playback.js", "text/javascript; charset=utf-8"),
+    "/contour-webm.js": ("contour-webm.js", "text/javascript; charset=utf-8"),
     "/time-history.js": ("time-history.js", "text/javascript; charset=utf-8"),
     "/run-estimate.js": ("run-estimate.js", "text/javascript; charset=utf-8"),
     "/fluid-properties.js": ("fluid-properties.js", "text/javascript; charset=utf-8"),
@@ -94,6 +97,8 @@ SNAPPY_STEPS = (
 MAX_MESH_CELLS = cfd_mesh.SNAPPY_MAX_CELLS  # snappyHexMesh meshes
 # foamPostProcess functions for contour quantities (flow_contours.FIELDS).
 DERIVED_FUNCTIONS = "(vorticity Q wallShearStress)"
+FRAME_FIELDS = ("p", "U")
+OPTIONAL_FRAME_FIELDS = ("vorticity", "Q")
 GDL_STEPS = (
     ("gdlZone", ("topoSet",)), ("gdlPatch", ("createPatch",)), ("gdlMesh", ("blockMesh", "-region", "gdl")),
     ("gdlMerge", ("mergeMeshes", "-addRegions", "(gdl)")),
@@ -117,9 +122,69 @@ COURANT_MAX = re.compile(rf"^Courant Number[^\n]*\bmax:\s*({LOG_NUMBER})", re.MU
 SOLVER_TIME = re.compile(rf"^Time\s*=\s*({LOG_NUMBER})", re.MULTILINE)
 STEP_TIMING = re.compile(rf"{COURANT_MAX.pattern}|{SOLVER_TIME.pattern}", re.MULTILINE)
 SOLVER_CLOCK = re.compile(r"ClockTime = (\d+(?:\.\d+)?) s")
+MORPH_ITER = re.compile(r"^\s*Morph iteration\s+(\d+)")
+LAYER_ITER = re.compile(r"^\s*Layer addition iteration\s+(\d+)")
 # Larger solver logs are skipped when learning this PC's solver speed.
 SPEED_LOG_LIMIT = 256 * 1024 * 1024
 COMPARE_LIMIT = 20  # Runs in one design comparison table (flow.js compareLimit).
+
+
+def mesh_stage_progress(stage, line="", current=0, snappy=False, has_layers=True):
+    """Estimate monotonic 0..99% progress for the meshing stage from subprocess log lines."""
+    pct = max(0, int(current or 0))
+    text = line.strip() if line else ""
+    if snappy:
+        starts = {"mesh": 2, "background": 15, "features": 20, "snappy": 24, "mergeWalls": 96}
+        pct = max(pct, starts.get(stage, 0))
+        if stage == "mesh":
+            if "Meshing 1D" in text:
+                pct = max(pct, 4)
+            elif "Meshing 2D" in text:
+                pct = max(pct, 6)
+            elif "Writing 'domain.stl'" in text:
+                pct = max(pct, 10)
+            elif "Meshing 3D" in text:
+                pct = max(pct, 12)
+        elif stage == "snappy":
+            if text.startswith("Refinement phase"):
+                pct = max(pct, 28)
+            elif text.startswith("Surface refinement iteration"):
+                pct = max(pct, 34)
+            elif text.startswith("Shell refinement iteration"):
+                pct = max(pct, 40)
+            elif text.startswith("Removing mesh beyond surface intersections"):
+                pct = max(pct, 48)
+            elif text.startswith("Morphing phase"):
+                pct = max(pct, 54 if has_layers else 60)
+            elif (match := MORPH_ITER.match(text)):
+                step = min(int(match.group(1)), 9)
+                pct = max(pct, (56 + step * 2) if has_layers else (62 + step * 3))
+            elif text.startswith("Shrinking and layer addition phase"):
+                pct = max(pct, 78)
+            elif (match := LAYER_ITER.match(text)):
+                step = min(int(match.group(1)), 4)
+                pct = max(pct, 82 + step * 2)
+            elif text.startswith("Finished meshing"):
+                pct = max(pct, 94)
+    elif stage == "mesh":
+        pct = max(pct, 5)
+        if "Meshing 1D" in text:
+            pct = max(pct, 15)
+        elif "Done meshing 1D" in text:
+            pct = max(pct, 25)
+        elif "Meshing 2D" in text:
+            pct = max(pct, 30)
+        elif "Done meshing 2D" in text:
+            pct = max(pct, 50)
+        elif "Meshing 3D" in text:
+            pct = max(pct, 55)
+        elif "Done meshing 3D" in text:
+            pct = max(pct, 80)
+        elif "Optimizing mesh" in text:
+            pct = max(pct, 85)
+        elif "Writing '" in text:
+            pct = max(pct, 95)
+    return min(99, pct)
 
 
 def speed_mode(setup):
@@ -409,9 +474,9 @@ HISTORY_PLOT_POINTS = 2000
 
 def history_signal(history, key):
     """Values of one signal of cfd_case.transient_history: pressure_drop_pa,
-    ml_min or probe<N>.<p_pa|ux|uy|uz|speed>; None when there is no such signal."""
-    if key in ("pressure_drop_pa", "ml_min"):
-        return history[key]
+    ml_min, drag_n, lift_n or probe<N>.<p_pa|ux|uy|uz|speed>; None when there is no such signal."""
+    if key in ("pressure_drop_pa", "ml_min", "drag_n", "lift_n"):
+        return history.get(key)
     match = re.fullmatch(r"probe(\d)\.(p_pa|ux|uy|uz|speed)", key)
     if not match or int(match[1]) >= len(history["probes"]):
         return None
@@ -922,7 +987,7 @@ class FlowRuns(Runs):
 
         With `parallel` ({"env", "parts"}: the folder holding processorN/) the
         case is decomposed: the solver reads and writes the parts, the inlet is
-        set in each part, and each save time is reconstructed (p and U only) and
+        set in each part, and each save time's contour fields are reconstructed and
         copied into the case in the background while the solver runs.
         """
         parallel_env = parallel and parallel["env"]
@@ -932,7 +997,10 @@ class FlowRuns(Runs):
         mesh = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
         area = mesh["inlet_area_mm2"]
         rate = setup["inlet_speed_m_s"] * area * 60
+        # A round inlet meshes smaller than its CAD face; velocities use the patch area (cfd_case.match_inlet_flow).
+        patch_area = mesh.get("inlet_patch_area_mm2", area)
         end = float(number(setup["end_time_s"]))
+        save_start = setup.get("save_start_s", 0)
         scheduled = {float(number(row["time_s"])): row["ml_min"] for row in setup.get("flow_schedule", [])}
         changes = {t for t in scheduled if t > 0}
         targets = sorted({float(number(time)) for time in flow_setup.contour_times(setup)} | {end} | changes)
@@ -946,6 +1014,9 @@ class FlowRuns(Runs):
         template = re.sub(r"writeControl [^;]+;", "writeControl adjustableRunTime;", template)
         frames = case / "live"
         frames.mkdir()
+        poly = case / "constant" / "polyMesh"
+        patches = cfd_case.boundary_patches(poly / "boundary")
+        owners = cfd_case.labels(poly / "owner")
         finish_marker = case.parent / "finish.request"
         segment_marker = case / "flowformSegment"
         run_id = run["id"]
@@ -962,14 +1033,16 @@ class FlowRuns(Runs):
 
         def save_frame(instant, applied):
             folder = time_folder(instant)
-            if folder is None or not all((folder / field).is_file() for field in ("p", "U")):
+            if folder is None or not all((folder / field).is_file() for field in FRAME_FIELDS):
                 return
             snapshot = frames / folder.name
             if snapshot.is_dir():
                 return
-            snapshot.mkdir()
-            for field in ("p", "U"):
-                shutil.copyfile(folder / field, snapshot / field)
+            with TemporaryDirectory(dir=frames) as temporary:
+                pending_snapshot = Path(temporary)
+                flow_contours.write_frame(folder, pending_snapshot, (*FRAME_FIELDS, *OPTIONAL_FRAME_FIELDS),
+                                          mesh["cells"], patches, owners)
+                pending_snapshot.replace(snapshot)
             run.setdefault("inlet_history", []).append({"end_time_s": float(folder.name), "ml_min": applied})
             progress = {"frame": folder.name, "frame_ml_min": applied}
             if instant > last_change or same(instant, last_change):
@@ -977,6 +1050,9 @@ class FlowRuns(Runs):
                     self.inlets.pop(run_id, None)
                 progress["inlet_open"] = False
             self.update(run, **progress)
+            discard_older_times(instant)
+
+        def discard_older_times(instant):
             # The solver restarts from the latest time only.
             for root in (case, *parts):
                 for older in root.iterdir():
@@ -999,12 +1075,13 @@ class FlowRuns(Runs):
             if folder is None:
                 return
             name = folder.name
+            fields = (*FRAME_FIELDS, *(field for field in OPTIONAL_FRAME_FIELDS if (folder / field).is_file()))
             argv = flow_setup.parallel_command(parallel_env, case, run_id, "collect",
-                                               "reconstructPar", "-time", name, "-fields", "(p U)")
+                                               "reconstructPar", "-time", name, "-fields", f"({' '.join(fields)})")
             log = self.log_path(run, FLOW_LOGS["reconstruct"])
             for attempt in range(3):
                 # The master prints ExecutionTime once its own part is written; others may lag.
-                if all((part / name / field).is_file() for part in parts for field in ("p", "U")):
+                if all((part / name / field).is_file() for part in parts for field in fields):
                     if self.capture(argv, case, log) == 0:
                         save_frame(instant, applied)
                         return
@@ -1028,6 +1105,11 @@ class FlowRuns(Runs):
             Thread(target=reconstruct_worker, daemon=True).start()
 
         def keep_frame(instant, applied):
+            if instant < save_start and not same(instant, save_start):
+                # An earlier inlet checkpoint is only needed by the solver for restart.
+                run.setdefault("inlet_history", []).append({"end_time_s": instant, "ml_min": applied})
+                discard_older_times(instant)
+                return
             if parallel_env:
                 pending.put((instant, applied))
             else:
@@ -1059,7 +1141,7 @@ class FlowRuns(Runs):
                     inlet_open = run_id in self.inlets
                 stop, interval, begin = flow_setup.segment_plan(at, targets, changes | {end})
                 self.update(run, stage="foamRun", inlet_open=inlet_open, applied_ml_min=rate)
-                velocity = " ".join(number(-n * rate / (60 * area)) for n in setup["inlet"]["normal"])
+                velocity = " ".join(number(-n * rate / (60 * patch_area)) for n in setup["inlet"]["normal"])
                 # A decomposed run reads processorN/<time>/U; case/0/U stays for the portable case.
                 paths = [part / start.name / "U" for part in parts] if parts else []
                 if not parts or start.name == "0":
@@ -1075,7 +1157,7 @@ class FlowRuns(Runs):
                 # beginTime anchors the write times, also after a restart.
                 control.write_text(config.replace("stopAt endTime;", f"beginTime {number(begin)};\nstopAt endTime;"))
                 segment_marker.unlink(missing_ok=True)
-                state = {"time": None, "signalled": False, "error": None}
+                state = {"time": None, "step_done": False, "signalled": False, "error": None}
 
                 def on_line(line, applied=rate, state=state):
                     if state["error"] is not None:
@@ -1083,16 +1165,20 @@ class FlowRuns(Runs):
                     try:
                         step = SOLVER_TIME.match(line)
                         if step:
+                            # OpenFOAM writes function-object fields after ExecutionTime
+                            # and before the next Time line. The final step is saved on exit.
+                            previous = state["time"]
+                            if state["step_done"] and any(same(previous, t) for t in targets):
+                                keep_frame(previous, applied)
                             state["time"] = float(step[1])
+                            state["step_done"] = False
                             with self.inlet_lock:
                                 changed = self.inlets.get(run_id, applied) != applied
                             if changed and not state["signalled"]:
                                 segment_marker.touch()
                                 state["signalled"] = True
                         elif line.startswith("ExecutionTime") and state["time"] is not None:
-                            # foamRun prints this after writing the step's fields.
-                            if any(same(state["time"], t) for t in targets):
-                                keep_frame(state["time"], applied)
+                            state["step_done"] = True
                     except (OSError, ValueError) as error:
                         state["error"] = error
 
@@ -1202,6 +1288,8 @@ class FlowRuns(Runs):
                 detail["summary"], detail["profile"] = cfd_case.read_results(case)
                 detail["contours"] = (case / "constant" / "polyMesh" / "faces").is_file()
                 detail["contour_fields"] = flow_contours.available_fields(case / detail["summary"]["time_directory"])
+            elif run["status"] == "running" and run.get("frame"):
+                detail["contour_fields"] = flow_contours.available_fields(case / "live" / run["frame"])
         except (OSError, ValueError, KeyError, TypeError) as error:
             detail["result_error"] = f"저장된 결과를 읽을 수 없습니다. {error}"
         return detail
@@ -1220,13 +1308,40 @@ class FlowRuns(Runs):
                     shutil.copyfile(source / name, case / name)
             if (source / cfd_case.SNAPPY_MESH).is_dir():
                 shutil.copytree(source / cfd_case.SNAPPY_MESH, case / cfd_case.SNAPPY_MESH, dirs_exist_ok=True)
+            mesh_meta = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+            if mesh_meta.get("has_body") and not setup.get("has_body"):
+                setup["has_body"] = True
+                cfd_case.prepare(case, setup)
         else:
             shutil.move(case.parent / "domain.step", case / "domain.step")
-            self.run_command(run, case, "mesh", [sys.executable, "-u", str(ROOT / "cfd_mesh.py"), str(case)])
-            if setup.get("mesh_method") == flow_setup.SNAPPY_METHOD:
+            snappy = setup.get("mesh_method") == flow_setup.SNAPPY_METHOD
+            has_layers = bool(setup.get("boundary_layers", 3))
+            self.run_command(
+                run, case, "mesh", [sys.executable, "-u", str(ROOT / "cfd_mesh.py"), str(case)],
+                on_line=self.mesh_progress_updater(run, "mesh", snappy=snappy, has_layers=has_layers),
+            )
+            if snappy:
                 self.snappy_mesh(run, case, setup)
-        json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+            self.update(run, mesh_progress=100)
+        mesh_meta = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+        if mesh_meta.get("has_body") and not setup.get("has_body"):
+            setup["has_body"] = True
+            cfd_case.prepare(case, setup)
         self.archive_case(case)
+
+    def mesh_progress_updater(self, run, stage, snappy=False, has_layers=True):
+        """Return an on_line callback that updates run['mesh_progress'] monotonically."""
+        initial = mesh_stage_progress(stage, "", run.get("mesh_progress") or 0, snappy=snappy, has_layers=has_layers)
+        if initial != run.get("mesh_progress"):
+            self.update(run, mesh_progress=initial)
+
+        def on_line(line):
+            current = run.get("mesh_progress") or 0
+            updated = mesh_stage_progress(stage, line, current, snappy=snappy, has_layers=has_layers)
+            if updated > current:
+                self.update(run, mesh_progress=updated)
+
+        return on_line
 
     def snappy_mesh(self, run, case, setup):
         """Hex-dominant mesh with boundary layers from the named STL (cfd_case.write_snappy)."""
@@ -1237,16 +1352,23 @@ class FlowRuns(Runs):
         mesh = json.loads(path.read_text(encoding="utf-8"))
         cfd_case.write_snappy(case, setup, mesh)
         command = flow_setup.solver_command
+        has_layers = bool(setup.get("boundary_layers", 3))
         # snappyHexMesh maps any fields in 0/ onto the new mesh; keep the app's own.
         fields, parked = case / "0", case / "0.flowform"
         fields.rename(parked)
         try:
             for stage, argv in SNAPPY_STEPS:
-                self.run_command(run, case, stage, command(env, case, *argv))
+                self.run_command(
+                    run, case, stage, command(env, case, *argv),
+                    on_line=self.mesh_progress_updater(run, stage, snappy=True, has_layers=has_layers),
+                )
             snappy = self.log_path(run, FLOW_LOGS["snappy"]).read_text(encoding="utf-8", errors="replace")
             regions = cfd_case.snappy_layer_regions(case, snappy, mesh["wall_regions"], setup.get("boundary_layers", 3))
             if (case / "system" / "mergeWallsDict").is_file():
-                self.run_command(run, case, "mergeWalls", command(env, case, "createPatch", "-overwrite", "-dict", "mergeWallsDict"))
+                self.run_command(
+                    run, case, "mergeWalls", command(env, case, "createPatch", "-overwrite", "-dict", "mergeWallsDict"),
+                    on_line=self.mesh_progress_updater(run, "mergeWalls", snappy=True, has_layers=has_layers),
+                )
             self.run_command(run, case, "checkMesh", command(env, case, "checkMesh"))
         finally:
             if fields.exists():
@@ -1263,8 +1385,14 @@ class FlowRuns(Runs):
         if report.get("cells", 0) > MAX_MESH_CELLS:
             raise ValueError(f"메쉬가 {report['cells']:,}셀로 너무 큽니다. 목표 메쉬 길이(mm)를 키우세요.")
         shutil.copytree(case / "constant" / "polyMesh", case / cfd_case.SNAPPY_MESH / "polyMesh", dirs_exist_ok=True)
+        wall_regions = mesh.get("wall_regions", {})
+        has_body = (any(m.get("interior") for m in wall_regions.values())
+                    and (any(not m.get("interior") for m in wall_regions.values()) or bool(mesh.get("has_moving_ground"))))
         mesh.update(report, cells_estimated=False, boundary_layers=setup.get("boundary_layers"),
                     curvature_refinement=setup.get("curvature_refinement", 0),
+                    surface_refinement_target=setup.get("surface_refinement_target", "curved"),
+                    refinement_box=setup.get("refinement_box"),
+                    has_body=has_body,
                     layer_thickness_mm=setup.get("layer_thickness_mm"), first_layer_mm=flow_setup.first_layer_mm(setup))
         path.write_text(json.dumps(mesh, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -1296,6 +1424,11 @@ class FlowRuns(Runs):
             raise ValueError("선택한 헥스 메쉬에 사면체 셀이 포함되어 있습니다.")
         tuned = cfd_case.set_non_orthogonal_correctors(case, mesh_check)
         mesh_info = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+        patch_area = cfd_case.match_inlet_flow(case, setup)
+        if patch_area is not None:
+            # Transient segments read this to turn mL/min into the patch velocity.
+            mesh_info["inlet_patch_area_mm2"] = patch_area
+            cfd_case.write_json(case / "mesh.json", mesh_info)
         cells = mesh_info["cells"]
         bounds = mesh_info.get("bounds_mm")
         outside = flow_setup.probes_outside(setup.get("probe_points_mm") or [], bounds) if bounds else []
@@ -1461,7 +1594,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        cache = "public, max-age=31536000, immutable" if content_type == "font/woff2" and status == 200 else "no-store"
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -1594,6 +1728,9 @@ class Handler(BaseHTTPRequestHandler):
             if action == "history" and run["setup"].get("mode") == "transient" and not run["mesh_only"]:
                 self.send_time_history(store, run, query)
                 return
+            if action == "aero" and not run["mesh_only"]:
+                self.send_aerodynamics(store, run, query)
+                return
             if action in ("timeline", "comparison") and run["status"] == "complete" and not run["mesh_only"]:
                 case = store.directory / run["id"] / "case"
                 try:
@@ -1630,7 +1767,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_json({"error": "분석 시작 시각을 숫자로 입력하세요."}, 400)
             return
-        history = cfd_case.transient_history(store.directory / run["id"] / "case", run["setup"]["rho"])
+        history = cfd_case.transient_history(store.directory / run["id"] / "case", run["setup"]["rho"], run["setup"])
         if history is None:
             self.send_json({"available": False, "running": run["status"] in ("running", "queued")})
             return
@@ -1640,13 +1777,42 @@ class Handler(BaseHTTPRequestHandler):
             return
         times = history["time"]
         indices = thin_indices(values, HISTORY_PLOT_POINTS)
+        changes = cfd_case.inlet_changes(run["setup"].get("flow_schedule", []), run.get("inlet_history", []))
+        responses = (cfd_case.step_responses(times, history["pressure_drop_pa"], changes)
+                     if run["status"] == "complete" else [])
         self.send_json({
             "available": True, "signal": key, "steps": len(times), "end_s": times[-1],
             "probes": [probe["point_mm"] for probe in history["probes"]],
+            "has_forces": bool(history.get("has_forces")),
+            "drag_axis": history.get("drag_axis"),
+            "lift_axis": history.get("lift_axis"),
             "missing": sum(1 for v in values if v is None or not math.isfinite(v)),
             "time": [times[i] for i in indices], "values": [plain(values[i]) for i in indices],
             "analysis": cfd_case.oscillation(times, values, start),
+            "responses": responses,
         })
+
+    def send_aerodynamics(self, store, run, query):
+        """Recompute body aerodynamics from a requested start time (s) for transient runs."""
+        try:
+            params = parse_qs(query, max_num_fields=3)
+            raw_start = params.get("start", [None])[0]
+            start = None if raw_start in (None, "") else float(raw_start)
+            if start is not None and not math.isfinite(start):
+                raise ValueError
+        except ValueError:
+            self.send_json({"error": "분석 시작 시각을 숫자로 입력하세요."}, 400)
+            return
+        case = store.directory / run["id"] / "case"
+        try:
+            aero = cfd_case.aerodynamics(case, run["setup"], start=start)
+        except (OSError, ValueError) as error:
+            self.send_json({"error": str(error)}, 422)
+            return
+        if aero is None:
+            self.send_json({"available": False})
+            return
+        self.send_json({"available": True, "aerodynamics": aero})
 
     def send_mesh_preview(self, store, run, query):
         mesh_file = store.download(run, "domain.msh")
@@ -1712,7 +1878,7 @@ class Handler(BaseHTTPRequestHandler):
             mesh = flow_contours.load(case, instant, run["setup"]["rho"], cells, bool(live or requested_time))
             result = flow_contours.preview(mesh, field, axis, fraction)
             if requested_time is not None and field in timeline["limits"]:
-                # One colour scale across saved times; derived quantities scale per frame.
+                # Pressure and speed share a scale across the saved times.
                 result["minimum"], result["maximum"] = timeline["limits"][field]
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.send_json({"error": f"컨투어 결과를 읽을 수 없습니다. {error}"}, 422)
@@ -1759,7 +1925,7 @@ class Handler(BaseHTTPRequestHandler):
         Thread(target=self.server.shutdown, daemon=True).start()
 
     def handle_post(self):
-        if self.path in ("/api/cad/model", "/api/flow/domain", "/api/flow/runs") or self.path in CAD_EXPORTS:
+        if self.path in ("/api/cad/model", "/api/cad/domain-subtract-preview", "/api/flow/domain", "/api/flow/runs") or self.path in CAD_EXPORTS:
             self.cad_request()
             return
         solve = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/solve", self.path)
@@ -1951,6 +2117,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/cad/model":
                 result = cad_model.model(document)
+            elif self.path == "/api/cad/domain-subtract-preview":
+                result = cad_model.preview_domain_subtract(document)
             elif self.path == "/api/flow/domain":
                 result = cad_model.flow_domain(document)
                 if isinstance(document, dict) and "previousPorts" in document:
@@ -1969,9 +2137,22 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 step, faces = cad_model.flow_domain(document["document"], refs)
                 setup["inlet"], setup["outlet"] = faces[:2]
+                offset = 2
                 if setup.get("gdl"):
                     setup["gdl"]["face"] = faces[2]
+                    offset = 3
                     flow_setup.gdl_block(setup)  # Rejects an unusable slab before queueing.
+                slip_n = len(dict.fromkeys(document.get("slip_refs") or ()))
+                free_n = len(dict.fromkeys(document.get("freestream_refs") or ()))
+                mg_n = len(dict.fromkeys(document.get("moving_ground_refs") or ()))
+                if slip_n:
+                    setup["slip_faces"] = list(faces[offset:offset + slip_n])
+                offset += slip_n
+                if free_n:
+                    setup["freestream_faces"] = list(faces[offset:offset + free_n])
+                offset += free_n
+                if mg_n:
+                    setup["moving_ground_faces"] = list(faces[offset:offset + mg_n])
                 setup["cad_revision"] = cad_model.revision(document["document"])
                 setup["project_name"] = str(document["document"].get("projectName") or "CAD 프로젝트")[:80]
                 result = store.start(setup, step)
@@ -1990,7 +2171,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": message}, 500)
             return
 
-        if self.path in ("/api/cad/model", "/api/flow/domain"):
+        if self.path in ("/api/cad/model", "/api/cad/domain-subtract-preview", "/api/flow/domain"):
             self.send_json(result)
         elif self.path == "/api/flow/runs":
             self.send_json(result, 202)

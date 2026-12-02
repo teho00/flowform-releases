@@ -268,11 +268,11 @@ class RuntimeSetupTest(unittest.TestCase):
         snappy, _ = flow_setup.parse({**body, "mesh_method": "snappy-hex"})
         self.assertEqual(snappy["boundary_layers"], 3)
         self.assertEqual(snappy["curvature_refinement"], flow_setup.CURVATURE_REFINEMENT_DEFAULT)
-        for level in (0, 1, 2):
+        for level in (0, 1, 2, 3):
             parsed, _ = flow_setup.parse({**body, "mesh_method": "snappy-hex", "curvature_refinement": level})
             self.assertEqual(parsed["curvature_refinement"], level)
-        for level in (-1, 3, True, 1.0, "2"):
-            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "곡면 세분화"):
+        for level in (-1, 4, True, 1.0, "2"):
+            with self.subTest(level=level), self.assertRaisesRegex(ValueError, "표면 세분화"):
                 flow_setup.parse({**body, "mesh_method": "snappy-hex", "curvature_refinement": level})
         self.assertEqual(flow_setup.parse({**body, "mesh_method": "snappy-hex", "boundary_layers": 0})[0]["boundary_layers"], 0)
         with self.assertRaisesRegex(ValueError, "경계층"):
@@ -288,7 +288,7 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(refs, ("a", "b", "c"))
         self.assertEqual(setup["gdl"]["permeability_through_m2"], 5e-12)
         for change, message in (({"compute_backend": "gpu-pressure"}, "CPU"), ({"flow_model": "kOmegaSST"}, "층류"),
-                                ({"gdl": {**gdl, "ref": "a"}}, "입구·출구와 다른"),
+                                ({"gdl": {**gdl, "ref": "a"}}, "입구·출구"),
                                 ({"gdl": {**gdl, "thickness_mm": 0}}, "GDL 두께"),
                                 ({"gdl": {**gdl, "layers": 2}}, "셀 수"), ({"gdl": {"thickness_mm": 0.2}}, "맞닿는 면")):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
@@ -362,3 +362,73 @@ class RuntimeSetupTest(unittest.TestCase):
         restored = flow_setup.apply_conditions(adaptive, {"save_count": None, "save_interval_s": 0.25})
         self.assertNotIn("save_count", restored)
         self.assertEqual(flow_setup.contour_times(restored), [0.25, 0.5, 0.75, 1])
+        window = flow_setup.parse_conditions(dict(body, time_step_mode="adaptive", save_start_s=0.42))
+        self.assertEqual([round(t, 2) for t in flow_setup.contour_times(window)], [0.42, 0.71, 1])
+        fixed_window = flow_setup.parse_conditions(dict(body, time_step_mode="fixed", save_start_s=0.42))
+        self.assertEqual([round(t, 2) for t in flow_setup.contour_times(fixed_window)], [0.5, 0.7, 1])
+        with self.assertRaisesRegex(ValueError, "시작 시각"):
+            flow_setup.parse_conditions(dict(body, save_start_s=1))
+        with self.assertRaisesRegex(ValueError, "고정 솔버 스텝"):
+            flow_setup.parse_conditions(dict(body, time_step_mode="fixed", save_start_s=0.81))
+
+    def test_surface_refinement_target_and_slip_refs(self):
+        base = {
+            "document": {"version": 1, "operations": []},
+            "inlet_ref": "face-in",
+            "outlet_ref": "face-out",
+            "mesh_method": "snappy-hex",
+            "mesh_mm": 4.0,
+            "curvature_refinement": 3,
+            "surface_refinement_target": "interior",
+            "slip_refs": ["face-top", "face-left", "face-top"],
+            "mode": "steady",
+            "fluid": "air",
+            "rho": 1.204,
+            "mu": 1.825e-5,
+            "inlet_speed_m_s": 10.0,
+            "outlet_pressure_pa": 0.0,
+        }
+        setup, refs = flow_setup.parse(base)
+        self.assertEqual(setup["curvature_refinement"], 3)
+        self.assertEqual(setup["surface_refinement_target"], "interior")
+        self.assertEqual(refs, ("face-in", "face-out", "face-top", "face-left"))
+        with self.assertRaisesRegex(ValueError, "0~3"):
+            flow_setup.parse({**base, "curvature_refinement": 4})
+        with self.assertRaisesRegex(ValueError, "세분화 대상"):
+            flow_setup.parse({**base, "surface_refinement_target": "invalid"})
+        with self.assertRaisesRegex(ValueError, "입구·출구와 다른"):
+            flow_setup.parse({**base, "slip_refs": ["face-in"]})
+        with_box, _ = flow_setup.parse({**base, "refinement_box": {"min_mm": [-10, -25, 0], "max_mm": [80, 25, 35], "level": 2}})
+        self.assertEqual(with_box["refinement_box"], {"min_mm": [-10.0, -25.0, 0.0], "max_mm": [80.0, 25.0, 35.0], "level": 2})
+        with self.assertRaisesRegex(ValueError, "최대 좌표"):
+            flow_setup.parse({**base, "refinement_box": {"min_mm": [10, 0, 0], "max_mm": [10, 10, 10], "level": 1}})
+        with self.assertRaisesRegex(ValueError, "1~3"):
+            flow_setup.parse({**base, "refinement_box": {"min_mm": [0, 0, 0], "max_mm": [10, 10, 10], "level": 4}})
+
+    def test_external_boundary_roles_and_ground_speed(self):
+        base = {
+            "document": {"version": 1, "operations": []},
+            "inlet_ref": "face-in",
+            "outlet_ref": "face-out",
+            "mesh_method": "snappy-hex",
+            "mesh_mm": 6.0,
+            "freestream_refs": ["face-top", "face-left", "face-right"],
+            "moving_ground_refs": ["face-bottom"],
+            "mode": "steady",
+            "fluid": "air",
+            "rho": 1.204,
+            "mu": 1.825e-5,
+            "inlet_speed_m_s": 5.0,
+            "outlet_pressure_pa": 0.0,
+        }
+        setup, refs = flow_setup.parse(base)
+        self.assertAlmostEqual(setup["ground_speed_m_s"], 5.0)
+        self.assertEqual(refs, ("face-in", "face-out", "face-top", "face-left", "face-right", "face-bottom"))
+        custom, _ = flow_setup.parse({**base, "ground_speed_m_s": 7.5})
+        self.assertAlmostEqual(custom["ground_speed_m_s"], 7.5)
+        with self.assertRaisesRegex(ValueError, "한 가지 역할"):
+            flow_setup.parse({**base, "slip_refs": ["face-top"]})
+        with self.assertRaisesRegex(ValueError, "한 가지 역할"):
+            flow_setup.parse({**base, "freestream_refs": ["face-bottom"]})
+        with self.assertRaisesRegex(ValueError, "입구·출구와 다른"):
+            flow_setup.parse({**base, "moving_ground_refs": ["face-out"]})

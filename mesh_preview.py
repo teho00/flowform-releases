@@ -8,7 +8,8 @@ from cfd_mesh import MAX_CELLS
 
 
 PATCH_NAMES = ("inlet", "outlet", "walls")
-PATCH_LIMITS = {"inlet": 8_000, "outlet": 8_000, "walls": 40_000}
+OPTIONAL_PATCH_NAMES = ("slip", "freestream", "movingGround", "body")
+PATCH_LIMITS = {"inlet": 8_000, "outlet": 8_000, "walls": 40_000, "slip": 20_000, "freestream": 20_000, "movingGround": 20_000, "body": 30_000}
 SECTION_LIMIT = 30_000
 TET_EDGES = tuple(combinations(range(4), 2))
 HEX_EDGES = (
@@ -64,7 +65,10 @@ def read_groups(source):
             raise ValueError("duplicate group")
         groups[int(label)] = group
     expect(source, "$EndPhysicalNames")
-    if set(groups.values()) != {(2, name) for name in PATCH_NAMES} | {(3, "fluid")}:
+    required = {(2, name) for name in PATCH_NAMES} | {(3, "fluid")}
+    allowed = required | {(2, name) for name in OPTIONAL_PATCH_NAMES}
+    found = set(groups.values())
+    if not required <= found or not found <= allowed:
         raise ValueError("boundary names")
     return groups
 
@@ -129,7 +133,8 @@ def read_elements(source, groups, points, bounds, axis, fraction, clip=False):
     With clip, a section also keeps the boundary faces wholly on the low side
     of the cutting plane, so objects inside the fluid show behind the section.
     """
-    patch_samples = {name: PreviewSample(PATCH_LIMITS[name]) for name in PATCH_NAMES}
+    active_names = PATCH_NAMES + tuple(name for name in OPTIONAL_PATCH_NAMES if (2, name) in groups.values())
+    patch_samples = {name: PreviewSample(PATCH_LIMITS[name]) for name in active_names}
     section_sample = PreviewSample(SECTION_LIMIT)
     position = None
     if axis is not None:
@@ -297,9 +302,10 @@ def preview_polymesh(mesh_dir, axis=None, fraction=0.5, clip=False):
         epsilon = max((high - low) * 1e-12, math.ulp(position) * 8)
         offsets = [point[index] - position for point in points]
         offsets = [offset if abs(offset) > epsilon else 0 for offset in offsets]
-    patch_samples = {name: PreviewSample(PATCH_LIMITS[name]) for name in PATCH_NAMES}
+    active_names = tuple(name for name in (*PATCH_NAMES, *OPTIONAL_PATCH_NAMES) if patches.get(name, (0, 0))[1])
+    patch_samples = {name: PreviewSample(PATCH_LIMITS[name]) for name in active_names}
     if axis is None or clip:
-        for name in PATCH_NAMES:
+        for name in active_names:
             start, size = patches[name]
             boundary = faces[start:start + size]
             for face, region in zip(boundary, smooth_regions(boundary, points)):

@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>3D CAD · FlowForm</title>
+  <link rel="preload" href="/fonts/PretendardVariable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/cad.css">
   <script type="module" src="/cad.js"></script>
   <link rel="icon" type="image/svg+xml" href="/flowform.svg">
@@ -34,6 +35,7 @@
       <button type="button" id="new-sketch-face" title="먼저 3D 솔리드에서 평면 면을 선택하세요">선택면 스케치</button>
       <button type="button" id="finish-sketch" class="minor" title="3D 모델링으로 돌아가기 (D)" aria-keyshortcuts="D" hidden>3D 모델링으로 돌아가기</button>
       <button type="button" id="activate-pull" title="3D 돌출·절삭 및 면 편집 (P)" aria-keyshortcuts="P">Pull (당기기)</button>
+      <button type="button" id="serpentine-tool" aria-controls="serpentine-form" aria-expanded="false">Serpentine Channel (사행 유로)</button>
     </div>
     <div class="tool-group" aria-label="스케치 도구">
       <span class="ribbon-label">Sketch Tools (스케치 도구)</span>
@@ -173,6 +175,35 @@
 
     <aside class="pane inspector" aria-labelledby="sketch-inspector-heading">
       <div class="pane-heading"><h2 id="sketch-inspector-heading">스케치와 직접 편집</h2><span class="secondary">mm</span></div>
+      <form class="pane-section sketch-inspector" id="serpentine-form" aria-labelledby="serpentine-heading" novalidate hidden>
+        <h2 id="serpentine-heading">Serpentine Channel (사행 유로)</h2>
+        <div class="field-grid">
+          <label class="field"><span>Width (활성면적 가로, mm)</span><input type="number" name="width" step="any" required></label>
+          <label class="field"><span>Length (활성면적 세로, mm)</span><input type="number" name="length" step="any" required></label>
+          <label class="field"><span>Channel Width (채널 폭, mm)</span><input type="number" name="channel" step="any" required></label>
+          <label class="field"><span>Rib Width (리브 폭, mm)</span><input type="number" name="rib" step="any" required></label>
+          <label class="field"><span>Depth (깊이, mm)</span><input type="number" name="depth" step="any" required></label>
+          <label class="field"><span>Parallel Channels (병렬 채널 수)</span><input type="number" name="parallel" min="1" step="1" required></label>
+          <label class="field"><span>Turn (턴 형식)</span><select name="turn">
+            <option value="square">Right Angle (직각)</option><option value="curved">Curved (곡률)</option>
+          </select></label>
+          <label class="field"><span>Ports (입·출구 형식)</span><select name="port">
+            <option value="side">Side Extension (옆으로 연장)</option><option value="hole">Through Hole (관통 구멍)</option>
+          </select></label>
+          <label class="field"><span id="serpentine-extension-label">Port Extension (입·출구 연장, mm)</span><input type="number" name="extension" step="any" required></label>
+          <label class="field" id="serpentine-hole-field" hidden><span>Hole Diameter (관통 구멍 지름, mm)</span>
+            <input type="number" name="portDiameter" step="any" aria-describedby="serpentine-hole-note"></label>
+          <label class="field" id="serpentine-radius-field" hidden><span>Centerline Radius (중심선 반경 R, mm)</span>
+            <input type="number" name="radius" step="any" aria-describedby="serpentine-radius-note"></label>
+        </div>
+        <p class="secondary" id="serpentine-radius-note" hidden>비워 두면 피치의 절반으로 계산합니다.</p>
+        <p class="secondary" id="serpentine-hole-note" hidden>관통 구멍은 유로 대각선 양 끝(병렬이면 헤더 끝)의 바닥에서 아래로 뚫리고, 구멍 끝면이 입구·출구가 됩니다.</p>
+        <p class="secondary" id="serpentine-count" role="status"></p>
+        <div class="sketch-edit-actions">
+          <button type="submit" id="serpentine-apply">Create (생성)</button>
+          <button type="button" class="minor" id="serpentine-cancel">취소</button>
+        </div>
+      </form>
       <div class="pane-section sketch-inspector">
         <p id="sketch-plane-info" class="sketch-plane-info" hidden></p>
         <p id="sketch-region-info" class="secondary" hidden></p>
@@ -200,10 +231,37 @@
             <option value="auto">자동 (끌기 방향 기준)</option>
             <option value="join">Extrude &amp; Join (돌출·결합)</option>
             <option value="cut">Cut (절삭)</option>
+            <option value="domain-subtract">Fluid Domain (유체 체적 만들기)</option>
           </select>
         </label>
+        <section id="domain-subtract-panel" class="domain-subtract-panel" aria-labelledby="domain-subtract-heading" hidden>
+          <h3 id="domain-subtract-heading">Fluid Domain (유체 체적 만들기)</h3>
+          <p class="secondary" id="domain-subtract-guide">제외할 파트를 체크한 뒤 닫힌 스케치 영역을 위아래로 끌거나 거리를 입력하세요.</p>
+          <label class="field" for="domain-subtract-region"><span>Sketch Region (스케치 영역)</span>
+            <select id="domain-subtract-region"></select>
+          </label>
+          <label class="field" for="domain-subtract-distance"><span>Extrude Distance (돌출 거리 · mm)</span>
+            <input id="domain-subtract-distance" type="number" step="any" placeholder="예: 30 (음수는 반대 방향)">
+          </label>
+          <div class="domain-subtract-group">
+            <span class="domain-subtract-label">Exclude Parts (제외할 파트)</span>
+            <div id="domain-subtract-bodies" class="domain-subtract-list"></div>
+          </div>
+          <div class="domain-subtract-group" id="domain-subtract-components-wrap" hidden>
+            <span class="domain-subtract-label">Connected Regions (유체 공간 선택)</span>
+            <div id="domain-subtract-components" class="domain-subtract-list"></div>
+          </div>
+          <p id="domain-subtract-summary" class="domain-subtract-summary" role="status" hidden></p>
+          <p id="domain-subtract-error" class="domain-subtract-error" role="alert" hidden></p>
+          <div class="domain-subtract-actions">
+            <button type="button" id="domain-subtract-apply" class="primary" disabled>Apply (유체 체적 적용)</button>
+            <button type="button" id="domain-subtract-cancel" class="minor">Cancel (취소)</button>
+          </div>
+        </section>
         <div class="sketch-edit-actions">
           <button type="button" id="merge-sketch-overlaps" class="minor" title="3D에서 끌어 작업할 영역의 외곽선을 합칩니다." hidden disabled>겹친 윤곽 합치기</button>
+          <button type="button" id="combine-sketch-regions" class="minor" aria-keyshortcuts="I" hidden disabled>Combine (선택 영역 병합)</button>
+          <button type="button" id="restore-sketch-regions" class="minor" aria-keyshortcuts="Shift+I" hidden disabled>Restore (원본 영역 복원)</button>
           <button type="button" id="delete-element" class="minor" aria-keyshortcuts="Delete" disabled>선택 삭제</button>
         </div>
         <form id="direct-form" autocomplete="off" hidden>

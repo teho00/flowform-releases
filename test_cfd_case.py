@@ -75,6 +75,23 @@ class CfdCaseTests(unittest.TestCase):
         self.assertIn("maxDeltaT 0.0001;", self.stored("system/controlDict"))
         self.assertIn("writeInterval 0.02;", self.stored("system/controlDict"))
 
+    def test_flow_inlet_speed_follows_meshed_inlet_area(self):
+        # The fixture inlet meshes to 2.5 m²; a round CAD face of 2.6 m² would let 4 % less flow in.
+        self.fixture("5")
+        setup = {**STEADY, "inlet": {"normal": [-1, 0, 0], "area_mm2": 2.6e6}}
+        cfd_case.prepare(self.case, setup)
+        self.assertIsNone(cfd_case.match_inlet_flow(self.case, setup))
+        flow = {**setup, "inlet_kind": "flow"}
+        self.assertAlmostEqual(cfd_case.match_inlet_flow(self.case, flow), 2.5e6)
+        self.assertIn("inlet  { type fixedValue; value uniform (0.78 0 0); }", self.stored("0/U"))
+
+    def test_only_external_flow_has_a_body(self):
+        # A serpentine's rib walls sit inside its bounding box but are channel walls, not a body.
+        self.assertFalse(cfd_case.external_flow({**STEADY, "has_body": True}))
+        for key in ("slip_faces", "freestream_faces", "moving_ground_faces"):
+            self.assertTrue(cfd_case.external_flow({**STEADY, key: [{"ref": "a"}]}))
+        self.assertFalse(cfd_case.external_flow({**STEADY, "slip_faces": []}))
+
     def test_solver_settings_follow_mesh_non_orthogonality(self):
         cfd_case.prepare(self.case, STEADY)
         steady = self.stored("system/fvSolution")
@@ -286,6 +303,26 @@ class CfdCaseTests(unittest.TestCase):
         self.assertEqual(second["uz"][:2], [6, 6])
         self.assertTrue(math.isnan(second["uz"][2]) and math.isnan(second["p_pa"][2]))
 
+    def test_step_responses_recover_applied_change_and_measure_overshoot(self):
+        schedule = [{"time_s": 0, "ml_min": 1}, {"time_s": 0.1, "ml_min": 2}]
+        intervals = [{"end_time_s": 0.1, "ml_min": 1},
+                     {"end_time_s": 0.6, "ml_min": 2},
+                     {"end_time_s": 0.9, "ml_min": 3}]
+        changes = cfd_case.inlet_changes(schedule, intervals)
+        self.assertEqual(changes, [(0.1, 2), (0.6, 3)])
+        times = [0.05, 0.1, 0.15, 0.2, 0.3, 0.56, 0.6, 0.7, 0.9]
+        responses = cfd_case.step_responses(times, [10, 10, 25, 19, 20, 20, 20, 16, 15], changes)
+        first, second = responses
+        self.assertEqual(first["status"], "settled")
+        self.assertEqual(first["before_pa"], 10)
+        self.assertEqual(first["tail_pa"], 20)
+        self.assertEqual(first["peak_pa"], 25)
+        self.assertAlmostEqual(first["settling_s"], 0.2)
+        self.assertEqual(first["overshoot_percent"], 50)
+        self.assertEqual(second["status"], "unconfirmed")
+        self.assertIsNone(second["settling_s"])
+        self.assertEqual(second["overshoot_percent"], 0)
+
     def test_oscillation_frequency_amplitude_and_steady_signals(self):
         # Adaptive steps: uneven spacing around 0.2 ms; 15 Hz after a decaying start.
         times, t = [], 0.0
@@ -462,6 +499,228 @@ class CfdCaseTests(unittest.TestCase):
         self.assertEqual(summary["inlet_mesh_area_m2"], 4)
         self.assertEqual(summary["outlet_mesh_area_m2"], 2)
         self.assertEqual(summary["pressure_drop_pa"], 8)
+
+    def test_snappy_interior_surface_refinement_and_slip_walls(self):
+        setup = {
+            **STEADY,
+            "mesh_method": "snappy-hex",
+            "mesh_mm": 6.0,
+            "curvature_refinement": 2,
+            "surface_refinement_target": "interior",
+            "boundary_layers": 3,
+            "flow_model": "kOmegaSST",
+            "inlet": {"normal": [-1.0, 0.0, 0.0], "area_mm2": 100.0, "perimeter_mm": 40.0},
+            "slip_faces": [{"ref": "face-top", "center_mm": [0, 0, 50], "normal": [0, 0, 1], "area_mm2": 500}],
+            "refinement_box": {"min_mm": [-10.0, -30.0, 0.0], "max_mm": [90.0, 30.0, 35.0], "level": 1},
+        }
+        mesh = {
+            "bounds_mm": [-50, -50, 0, 100, 50, 50],
+            "inside_mm": [0, 0, 25],
+            "has_slip": True,
+            "wall_regions": {
+                "walls": {"kind": "planar", "interior": False},
+                "walls_body": {"kind": "planar", "interior": True},
+                "walls_curve_1": {"kind": "curved", "interior": True, "surface_type": "Cylinder"},
+            },
+        }
+        cfd_case.prepare(self.case, setup)
+        cfd_case.write_snappy(self.case, setup, mesh)
+        u_text = (self.case / "0/U").read_text(encoding="utf-8")
+        k_text = (self.case / "0/k").read_text(encoding="utf-8")
+        nut_text = (self.case / "0/nut").read_text(encoding="utf-8")
+        snappy = (self.case / "system/snappyHexMeshDict").read_text(encoding="utf-8")
+        self.assertIn("slip   { type slip; }", u_text)
+        self.assertIn("slip   { type zeroGradient; }", k_text)
+        self.assertIn("slip   { type calculated; value uniform 0; }", nut_text)
+        self.assertIn("slip { level (0 0); patchInfo { type patch; } }", snappy)
+        self.assertIn("walls { level (0 0); patchInfo { type wall; } }", snappy)
+        self.assertIn("walls_body { level (2 2); patchInfo { type wall; } }", snappy)
+        self.assertIn("walls_curve_1 { level (2 2); patchInfo { type wall; } }", snappy)
+        layers_block = snappy.split("addLayersControls", 1)[1]
+        self.assertIn("walls_body { nSurfaceLayers 3; }", layers_block)
+        self.assertNotIn("slip { nSurfaceLayers", layers_block)
+        self.assertIn("refinementBox { type box; min (-0.01 -0.03 0); max (0.09 0.03 0.035); }", snappy)
+        self.assertIn("refinementBox { mode inside; level 1; }", snappy)
+        merge_walls = (self.case / "system/mergeWallsDict").read_text(encoding="utf-8")
+        self.assertIn("name walls;", merge_walls)
+        self.assertIn("name body;", merge_walls)
+
+    def test_aerodynamics_reads_forces_and_computes_cd_cl(self):
+        setup = {
+            **STEADY,
+            "rho": 1.2,
+            "inlet_speed_m_s": 10.0,
+            "has_body": True,
+            "inlet": {"normal": [-1.0, 0.0, 0.0], "area_mm2": 100.0, "perimeter_mm": 40.0},
+        }
+        cfd_case.prepare(self.case, setup)
+        self.assertIn("body   { type noSlip; }", (self.case / "0/U").read_text(encoding="utf-8"))
+        self.assertIn("type forces;", (self.case / "system/functions").read_text(encoding="utf-8"))
+        # Build a 1 m x 1 m x 1 m cube body patch (frontal area along +X = 1.0 m²)
+        poly = self.case / "constant/polyMesh"
+        poly.mkdir(parents=True, exist_ok=True)
+        prefix = "FoamFile { format ascii; class IOList; }\n"
+        (poly / "points").write_text(prefix + "8((0 0 0)(1 0 0)(1 1 0)(0 1 0)(0 0 1)(1 0 1)(1 1 1)(0 1 1))", encoding="utf-8")
+        (poly / "faces").write_text(
+            prefix + "2(4(0 3 7 4)4(1 5 6 2))", encoding="utf-8",
+        )
+        (poly / "owner").write_text(prefix + "2(0 0)", encoding="utf-8")
+        (poly / "boundary").write_text(
+            prefix + "1(body { type wall; nFaces 2; startFace 0; })", encoding="utf-8",
+        )
+        forces_dir = self.case / "postProcessing/bodyForces/0"
+        forces_dir.mkdir(parents=True, exist_ok=True)
+        # q = 0.5 * 1.2 * 100 = 60 Pa, A = 1.0 m² => Fd = 48 + 12 = 60 N => Cd = 1.0, Fl = 6 + 0 = 6 N => Cl = 0.1
+        (forces_dir / "forces.dat").write_text(
+            "# Time (force)\n100\t((48 0 6) (12 0 0)) ((0 0 0) (0 0 0))\n", encoding="utf-8",
+        )
+        aero = cfd_case.aerodynamics(self.case, setup)
+        self.assertAlmostEqual(aero["frontal_area_m2"], 1.0, places=6)
+        self.assertAlmostEqual(aero["drag_force_n"], 60.0, places=6)
+        self.assertAlmostEqual(aero["cd"], 1.0, places=6)
+        self.assertAlmostEqual(aero["cl"], 0.1, places=6)
+
+    def test_transient_aerodynamics_multi_folder_average_blockage_yplus_and_open_front(self):
+        setup = {
+            **TRANSIENT,
+            "rho": 1.2,
+            "inlet_speed_m_s": 10.0,
+            "flow_model": "kOmegaSST",
+            "has_body": True,
+            "save_start_s": 0.2,
+            "inlet": {"normal": [-1.0, 0.0, 0.0], "area_mm2": 4000000.0, "perimeter_mm": 8000.0},
+        }
+        cfd_case.prepare(self.case, setup)
+        self.assertIn("type yPlus;", (self.case / "system/functions").read_text(encoding="utf-8"))
+        # Domain box: 4 x 2 x 2 m (cross-section perpendicular to +X = 4 m²).
+        # Open body with windward face only (1 m² along +X) -> blockage = 25 % (> 3 %), method = 'front'.
+        poly = self.case / "constant/polyMesh"
+        poly.mkdir(parents=True, exist_ok=True)
+        prefix = "FoamFile { format ascii; class IOList; }\n"
+        (poly / "points").write_text(
+            prefix + "8((0 0 0)(4 0 0)(4 2 0)(0 2 0)(0 0 2)(1 0 1)(1 1 1)(0 1 1))", encoding="utf-8",
+        )
+        # Single windward face with normal along +X (area = 1.0 m²), no back face -> open front projection.
+        (poly / "faces").write_text(
+            prefix + "1(4(0 3 7 4))", encoding="utf-8",
+        )
+        (poly / "owner").write_text(prefix + "1(0)", encoding="utf-8")
+        (poly / "boundary").write_text(
+            prefix + "1(body { type wall; nFaces 1; startFace 0; })", encoding="utf-8",
+        )
+        # Split forces.dat across two time folders (restarted segment at 0.3 s).
+        # Window >= 0.2 s: t=0.2 (Fd=50, Fl=4, Flat=2), t=0.3 (Fd=70, Fl=8, Flat=-2) -> mean Fd=60 (std=10), Fl=6 (std=2).
+        for folder, lines in (
+            ("0", "# Time\n0.1\t((100 0 0) (0 0 0)) ((0 0 0) (0 0 0))\n0.2\t((45 2 4) (5 0 0)) ((0 0 0) (0 0 0))\n"),
+            ("0.3", "# Time\n0.3\t((65 -2 8) (5 0 0)) ((0 0 0) (0 0 0))\n"),
+        ):
+            d = self.case / "postProcessing/bodyForces" / folder
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "forces.dat").write_text(lines, encoding="utf-8")
+        yd = self.case / "postProcessing/bodyYPlus/0.3"
+        yd.mkdir(parents=True, exist_ok=True)
+        (yd / "yPlus.dat").write_text("# Time patch min max average\n0.3\tbody\t1.2\t18.5\t6.4\n", encoding="utf-8")
+
+        aero = cfd_case.aerodynamics(self.case, setup)
+        self.assertTrue(aero["time_averaged"])
+        self.assertEqual(aero["avg_samples"], 2)
+        self.assertAlmostEqual(aero["avg_start_s"], 0.2)
+        self.assertAlmostEqual(aero["drag_force_n"], 60.0, places=6)
+        self.assertAlmostEqual(aero["drag_force_std_n"], 10.0, places=6)
+        self.assertAlmostEqual(aero["lift_force_n"], 6.0, places=6)
+        self.assertAlmostEqual(aero["lateral_force_n"], 0.0, places=6)
+        self.assertEqual(aero["lift_axis"], "z")
+        self.assertEqual(aero["lateral_axis"], "y")
+        self.assertEqual(aero["frontal_area_method"], "front")
+        self.assertGreater(aero["blockage_percent"], 5.0)
+        self.assertTrue(aero["blockage_warning"])
+        self.assertAlmostEqual(aero["yplus_mean"], 6.4, places=6)
+        self.assertAlmostEqual(aero["yplus_max"], 18.5, places=6)
+        self.assertFalse(aero["yplus_warning"])  # Spalding covers y+ 1~30; only > 300 warns
+
+    def test_transient_aerodynamics_defaults_to_second_half_and_honors_start(self):
+        setup = {
+            **TRANSIENT,
+            "rho": 1.2,
+            "inlet_speed_m_s": 10.0,
+            "end_time_s": 1.0,
+            "has_body": True,
+            "inlet": {"normal": [-1.0, 0.0, 0.0], "area_mm2": 100.0, "perimeter_mm": 40.0},
+        }
+        poly = self.case / "constant/polyMesh"
+        poly.mkdir(parents=True, exist_ok=True)
+        prefix = "FoamFile { format ascii; class IOList; }\n"
+        (poly / "points").write_text(prefix + "8((0 0 0)(1 0 0)(1 1 0)(0 1 0)(0 0 1)(1 0 1)(1 1 1)(0 1 1))", encoding="utf-8")
+        (poly / "faces").write_text(prefix + "2(4(0 3 7 4)4(1 5 6 2))", encoding="utf-8")
+        (poly / "owner").write_text(prefix + "2(0 0)", encoding="utf-8")
+        (poly / "boundary").write_text(prefix + "1(body { type wall; nFaces 2; startFace 0; })", encoding="utf-8")
+        d = self.case / "postProcessing/bodyForces/0"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "forces.dat").write_text(
+            "# Time\n"
+            "0.2\t((200 0 0) (0 0 0)) ((0 0 0) (0 0 0))\n"
+            "0.5\t((50 0 0) (0 0 0)) ((0 0 0) (0 0 0))\n"
+            "1.0\t((70 0 0) (0 0 0)) ((0 0 0) (0 0 0))\n",
+            encoding="utf-8",
+        )
+        # Default start = 0.5 * end_time_s = 0.5 -> average of (50, 70) = 60 N (Cd = 1.0)
+        default_aero = cfd_case.aerodynamics(self.case, setup)
+        self.assertEqual(default_aero["avg_samples"], 2)
+        self.assertAlmostEqual(default_aero["avg_start_s"], 0.5)
+        self.assertAlmostEqual(default_aero["drag_force_n"], 60.0, places=6)
+        # Explicit start = 0.0 -> average of (200, 50, 70) = 106.6667 N
+        full_aero = cfd_case.aerodynamics(self.case, setup, start=0.0)
+        self.assertEqual(full_aero["avg_samples"], 3)
+        self.assertAlmostEqual(full_aero["avg_start_s"], 0.2)
+        self.assertAlmostEqual(full_aero["drag_force_n"], (200 + 50 + 70) / 3, places=6)
+
+    def test_freestream_and_moving_ground_fields_and_snappy_dict(self):
+        setup = {
+            **STEADY,
+            "flow_model": "kOmegaSST",
+            "inlet_speed_m_s": 5.0,
+            "outlet_pressure_pa": 0.0,
+            "inlet": {"normal": [0.0, -1.0, 0.0], "area_mm2": 1000.0, "perimeter_mm": 120.0},
+            "has_freestream": True,
+            "has_moving_ground": True,
+            "ground_speed_m_s": 6.5,
+            "has_body": True,
+            "mesh_mm": 4.0,
+            "boundary_layers": 3,
+        }
+        cfd_case.prepare(self.case, setup)
+        u_text = (self.case / "0/U").read_text(encoding="utf-8")
+        p_text = (self.case / "0/p").read_text(encoding="utf-8")
+        k_text = (self.case / "0/k").read_text(encoding="utf-8")
+        w_text = (self.case / "0/omega").read_text(encoding="utf-8")
+        nut_text = (self.case / "0/nut").read_text(encoding="utf-8")
+        self.assertIn("freestreamVelocity", u_text)
+        self.assertIn("freestreamValue uniform (0 5 0);", u_text)
+        self.assertIn("movingGround", u_text)
+        self.assertIn("value uniform (0 6.5 0);", u_text)
+        self.assertIn("freestreamPressure", p_text)
+        self.assertIn("inletOutlet", k_text)
+        self.assertIn("inletOutlet", w_text)
+        self.assertIn("nutUSpaldingWallFunction", nut_text)
+        # snappyHexMeshDict & mergeWallsDict: freestream is a non-layered patch, movingGround gets layers and stays independent
+        surface = {
+            "bounds_mm": [-50.0, -50.0, 0.0, 50.0, 50.0, 50.0],
+            "inside_mm": [0.0, 0.0, 25.0],
+            "has_freestream": True,
+            "has_moving_ground": True,
+            "has_body": True,
+            "wall_regions": {
+                "movingGround": {"kind": "planar", "interior": False, "moving_ground": True},
+                "wall_1": {"kind": "curved", "interior": True},
+            },
+        }
+        cfd_case.write_snappy(self.case, setup, surface)
+        snappy = (self.case / "system/snappyHexMeshDict").read_text(encoding="utf-8")
+        merge = (self.case / "system/mergeWallsDict").read_text(encoding="utf-8")
+        self.assertIn("freestream { level (0 0); patchInfo { type patch; } }", snappy)
+        self.assertIn("movingGround { nSurfaceLayers 3; }", snappy)
+        self.assertNotIn("movingGround", merge)
+        self.assertIn("name body;", merge)
 
 
 if __name__ == "__main__":

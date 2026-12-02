@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenFOAM CFD · FlowForm</title>
+  <link rel="preload" href="/fonts/PretendardVariable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/flow.css">
   <script type="module" src="/flow.js"></script>
@@ -58,7 +59,24 @@
                   <label class="check-field"><input type="checkbox" id="gdl-enabled"><i class="port-color gdl" aria-hidden="true"></i>GDL Contact Face (GDL 접촉 면 · 다공층)</label>
                   <select id="gdl-face" aria-label="GDL Contact Face (GDL 접촉 면)" disabled></select>
                 </div>
+                <div class="field slip-field">
+                  <span>Outer &amp; Ground Boundaries (외벽·바닥 경계 역할)</span>
+                  <div class="slip-actions">
+                    <select id="outer-auto-role" aria-label="외곽 외벽 자동 선택 역할">
+                      <option value="slip" selected>Slip (미끄럼 외벽)</option>
+                      <option value="freestream">Freestream (자유류)</option>
+                    </select>
+                    <button type="button" class="secondary-button" id="slip-auto">외곽 외벽 자동 선택</button>
+                    <button type="button" class="secondary-button" id="slip-clear" disabled>선택 해제</button>
+                  </div>
+                  <p class="subtle" id="slip-summary">미지정 · 모든 벽에 무미끄럼 조건과 경계층을 적용합니다.</p>
+                  <label class="field ground-speed-field" id="ground-speed-field" hidden>
+                    <span><i class="port-color moving-ground" aria-hidden="true"></i>Ground Speed (바닥 속도, m/s)</span>
+                    <input type="number" id="ground-speed" min="0" step="any" placeholder="비우면 입구 속도와 같음">
+                  </label>
+                </div>
                 <p class="subtle" id="wall-note">나머지 면에는 고정 벽과 무미끄럼 조건을 적용합니다.</p>
+                <p class="subtle" id="blockage-preview" role="status" hidden></p>
                 <h3 class="group-title">Mesh Settings (메쉬 설정)</h3>
                 <label class="field">Mesh Method (메쉬 방식)
                   <select id="mesh-method">
@@ -68,17 +86,52 @@
                   </select>
                 </label>
                 <p class="subtle" id="mesh-method-note"></p>
-                <label class="field">Target Size (목표 메쉬 길이) · mm
+                <label class="field">Target Size (배경 메쉬 길이) · mm
                   <input type="number" id="mesh-size" min="0.0001" step="any" value="0.2" required>
                 </label>
-                <label class="field" id="curvature-field">Curvature Refinement (곡면 세분화)
-                  <!-- Default 1 = flow_setup.CURVATURE_REFINEMENT_DEFAULT -->
-                  <select id="curvature-refinement">
-                    <option value="0">0 · Off (끔)</option>
-                    <option value="1" selected>1 · 곡면 셀 1/2 (기본)</option>
-                    <option value="2">2 · 곡면 셀 1/4</option>
-                  </select>
-                </label>
+                <div class="field-pair" id="curvature-field">
+                  <label class="field">Surface Refinement (표면 세분화)
+                    <!-- Default 1 = flow_setup.CURVATURE_REFINEMENT_DEFAULT -->
+                    <select id="curvature-refinement">
+                      <option value="0">0 · Off (끔)</option>
+                      <option value="1" selected>1 · 셀 1/2 (기본)</option>
+                      <option value="2">2 · 셀 1/4</option>
+                      <option value="3">3 · 셀 1/8</option>
+                    </select>
+                  </label>
+                  <label class="field">Refinement Target (세분화 대상)
+                    <select id="surface-refinement-target">
+                      <option value="curved" selected>곡면 벽만 (기본)</option>
+                      <option value="interior">내부 물체 벽 (외부 유동)</option>
+                      <option value="all">모든 일반 벽</option>
+                    </select>
+                  </label>
+                </div>
+                <p class="subtle" id="surface-refinement-note"></p>
+                <div class="field refinement-box-field" id="refinement-box-wrap">
+                  <label class="check-field"><input type="checkbox" id="refinement-box-enabled">Wake / Region Box (후류·관심 영역 세분화 박스)</label>
+                  <div id="refinement-box-fields" class="refinement-box-fields" hidden>
+                    <div class="slip-actions">
+                      <button type="button" class="secondary-button" id="refinement-box-auto">물체 + 후류 자동 맞춤</button>
+                    </div>
+                    <label class="field">Box Refinement (박스 세분화 단계)
+                      <select id="refinement-box-level">
+                        <option value="1" selected>1 · 셀 1/2 (기본)</option>
+                        <option value="2">2 · 셀 1/4</option>
+                        <option value="3">3 · 셀 1/8</option>
+                      </select>
+                    </label>
+                    <div class="box-coords">
+                      <label class="field">X 최소 (mm)<input type="number" id="box-xmin" step="any"></label>
+                      <label class="field">X 최대 (mm)<input type="number" id="box-xmax" step="any"></label>
+                      <label class="field">Y 최소 (mm)<input type="number" id="box-ymin" step="any"></label>
+                      <label class="field">Y 최대 (mm)<input type="number" id="box-ymax" step="any"></label>
+                      <label class="field">Z 최소 (mm)<input type="number" id="box-zmin" step="any"></label>
+                      <label class="field">Z 최대 (mm)<input type="number" id="box-zmax" step="any"></label>
+                    </div>
+                    <p class="subtle" id="refinement-box-note"></p>
+                  </div>
+                </div>
                 <div class="field-pair" id="layers-field">
                   <label class="field">Boundary Layers (벽 경계층 수)
                     <input type="number" id="boundary-layers" min="0" max="10" step="1" value="3" required>
@@ -210,8 +263,12 @@
                     <select id="save-mode" disabled>
                       <option value="auto">Auto (자동)</option>
                       <option value="count" disabled>By Count (저장 개수)</option>
+                      <option value="video">Video (영상용 120장)</option>
                       <option value="interval">By Interval (저장 간격)</option>
                     </select>
+                  </label>
+                  <label class="field">Save From (저장 시작 시각) · s
+                    <input type="number" id="save-start" min="0" step="any" value="0" required disabled>
                   </label>
                   <label class="field" id="save-count-field" hidden>컨투어 저장 개수
                     <input type="number" id="save-count" min="1" max="200" step="1" value="20" required disabled>
@@ -311,9 +368,13 @@
           <div id="domain-preview" hidden>
             <div class="preview-tools">
               <fieldset class="face-pick" aria-label="3D에서 지정할 면">
-                <label><input type="radio" name="pick-role" value="inlet" checked><i class="port-color inlet" aria-hidden="true"></i>입구 선택</label>
-                <label><input type="radio" name="pick-role" value="outlet"><i class="port-color outlet" aria-hidden="true"></i>출구 선택</label>
-                <label id="pick-gdl" hidden><input type="radio" name="pick-role" value="gdl"><i class="port-color gdl" aria-hidden="true"></i>GDL 선택</label>
+                <label><input type="radio" name="pick-role" value="inlet" checked><i class="port-color inlet" aria-hidden="true"></i>입구</label>
+                <label><input type="radio" name="pick-role" value="outlet"><i class="port-color outlet" aria-hidden="true"></i>출구</label>
+                <label><input type="radio" name="pick-role" value="wall"><i class="port-color wall" aria-hidden="true"></i>Wall (벽)</label>
+                <label><input type="radio" name="pick-role" value="slip"><i class="port-color slip" aria-hidden="true"></i>Slip (미끄럼 외벽)</label>
+                <label><input type="radio" name="pick-role" value="freestream"><i class="port-color freestream" aria-hidden="true"></i>Freestream (자유류)</label>
+                <label><input type="radio" name="pick-role" value="movingGround"><i class="port-color moving-ground" aria-hidden="true"></i>Moving Ground (움직이는 바닥)</label>
+                <label id="pick-gdl" hidden><input type="radio" name="pick-role" value="gdl"><i class="port-color gdl" aria-hidden="true"></i>GDL</label>
               </fieldset>
               <div class="view-buttons" aria-label="유체 체적 보기">
                 <button type="button" data-view="iso">등각</button>
@@ -321,7 +382,19 @@
                 <button type="button" data-view="left">−X 방향</button>
                 <button type="button" id="port-view" disabled>선택 면 정면</button>
                 <button type="button" id="fit-view">맞춤</button>
+                <button type="button" id="domain-section" aria-pressed="false" aria-controls="domain-section-controls">Section (단면)</button>
               </div>
+            </div>
+            <div id="domain-section-controls" class="mesh-slice domain-section-controls" hidden>
+              <label for="domain-cut-axis">절단축
+                <select id="domain-cut-axis">
+                  <option value="0">X</option>
+                  <option value="1">Y</option>
+                  <option value="2" selected>Z</option>
+                </select>
+              </label>
+              <input type="range" id="domain-cut-fraction" aria-label="유체 체적 단면 위치" min="0" max="1000" value="500">
+              <output id="domain-cut-location" for="domain-cut-fraction"></output>
             </div>
             <div class="domain-viewport">
               <canvas id="domain-canvas" aria-label="유체 체적. 평면을 클릭해 경계를 지정하세요."></canvas>
@@ -394,6 +467,9 @@
                   <span><i class="port-color inlet" aria-hidden="true"></i>입구</span>
                   <span><i class="port-color outlet" aria-hidden="true"></i>출구</span>
                   <span><i class="port-color wall" aria-hidden="true"></i>벽</span>
+                  <span><i class="port-color slip" aria-hidden="true"></i>미끄럼</span>
+                  <span><i class="port-color freestream" aria-hidden="true"></i>자유류</span>
+                  <span><i class="port-color moving-ground" aria-hidden="true"></i>움직이는 바닥</span>
                 </div>
                 <p class="subtle preview-caption">드래그로 회전 · Shift + 드래그 또는 우클릭 드래그로 이동 · 휠로 확대 · 클릭으로 면 선택</p>
               </div>
@@ -489,6 +565,7 @@
             <p id="early-result-note" class="notice" hidden></p>
             <p class="subtle" id="convergence-note" hidden></p>
             <p class="subtle reynolds-note" id="reynolds-result-note" role="status" hidden></p>
+            <p class="subtle" id="aero-note" role="status" hidden></p>
             <section id="result-readouts" class="result-readouts" aria-label="해석 결과 요약" hidden>
               <dl class="metrics result-pressure" id="pressure-data"></dl>
               <dl class="facts result-facts" id="field-data"></dl>
@@ -500,20 +577,13 @@
                 <span class="badge" id="contour-sample" data-tone="warning" hidden>시험용 데이터</span>
               </div>
               <div id="contour-controls">
-                <div class="review-tools" id="playback" hidden>
-                  <button type="button" id="play-frames">재생</button><label>재생 속도<select id="play-speed"><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select>×</label>
-                  <label>해석 시간 <input type="range" min="0" value="0" step="1" id="frame-index" list="frame-marks"></label>
-                  <datalist id="frame-marks"></datalist>
-                  <span id="rate-transitions"></span>
-                  <svg id="response-plot" viewBox="0 0 700 158" role="img" aria-label="입구 유량과 입출구 압력차의 시간 응답"></svg>
-                </div>
                 <div class="preview-tools">
                   <div class="axis-select">
                     <label for="contour-field">물리량</label>
                     <select id="contour-field">
                       <option value="pressure">Gauge Pressure (게이지 압력)</option>
                       <option value="total_pressure">Total Pressure (전압 · p + ½ρU²)</option>
-                      <option value="speed">Speed (속력)</option>
+                      <option value="speed" selected>Speed (속력)</option>
                       <option value="ux">Velocity X (속도 X 성분)</option>
                       <option value="uy">Velocity Y (속도 Y 성분)</option>
                       <option value="uz">Velocity Z (속도 Z 성분)</option>
@@ -542,30 +612,58 @@
                   <input type="range" id="contour-position" min="0" max="1000" value="500">
                   <output id="contour-position-value" for="contour-position"></output>
                 </div>
-                <div class="domain-viewport mesh-viewport">
-                  <canvas id="contour-canvas" role="img" aria-label="유동 컨투어"></canvas>
-                  <span data-view-axis="x" aria-hidden="true">X</span>
-                  <span data-view-axis="y" aria-hidden="true">Y</span>
-                  <span data-view-axis="z" aria-hidden="true">Z</span>
-                </div>
-                <div id="contour-legend" class="contour-legend" hidden>
-                  <p id="contour-legend-label"></p>
-                  <div id="contour-colors" class="contour-colors" aria-hidden="true"></div>
-                  <div class="contour-values"><span id="contour-min"></span><span id="contour-max"></span></div>
-                  <p id="contour-range" class="subtle" hidden></p>
-                  <div class="color-range-tools">
-                    <label for="color-range-mode">Color Range (색 범위)</label>
-                    <select id="color-range-mode">
-                      <option value="auto">Auto (자동)</option>
-                      <option value="manual">Manual (직접 입력)</option>
-                    </select>
-                    <span id="color-range-inputs" hidden>
-                      <label>최소 <input type="number" id="color-range-min" step="any" inputmode="decimal"></label>
-                      <label>최대 <input type="number" id="color-range-max" step="any" inputmode="decimal"></label>
-                      <span id="color-range-unit" class="subtle"></span>
-                    </span>
+                <div class="review-tools" id="playback" hidden>
+                  <div class="playback-actions">
+                    <button type="button" id="play-frames">재생</button>
+                    <label for="playback-length">Playback Length (재생 길이)
+                      <input type="number" id="playback-length" min="1" max="60" step="any" value="5"> s
+                    </label>
+                    <label for="playback-timing">Timing (시간 배분)
+                      <select id="playback-timing">
+                        <option value="physical">Simulation Time (해석 시간 비례)</option>
+                        <option value="uniform">Equal Scenes (장면 균등)</option>
+                      </select>
+                    </label>
+                    <button type="button" id="export-contour">Download WebM (영상 저장)</button>
                   </div>
-                  <p id="color-range-note" class="subtle" role="status"></p>
+                  <p id="playback-details" class="subtle" aria-live="polite"></p>
+                  <p id="playback-status" class="subtle" role="status" hidden></p>
+                  <label class="playback-scrub">해석 시간 <input type="range" min="0" value="0" step="1" id="frame-index" list="frame-marks"></label>
+                  <datalist id="frame-marks"></datalist>
+                </div>
+                <div class="contour-display">
+                  <div class="contour-view">
+                    <div class="domain-viewport mesh-viewport">
+                      <canvas id="contour-canvas" role="img" aria-label="유동 컨투어"></canvas>
+                      <span data-view-axis="x" aria-hidden="true">X</span>
+                      <span data-view-axis="y" aria-hidden="true">Y</span>
+                      <span data-view-axis="z" aria-hidden="true">Z</span>
+                    </div>
+                    <div id="contour-legend" class="contour-legend" hidden>
+                      <p id="contour-legend-label"></p>
+                      <div id="contour-colors" class="contour-colors" aria-hidden="true"></div>
+                      <div class="contour-values"><span id="contour-min"></span><span id="contour-max"></span></div>
+                      <p id="contour-range" class="subtle" hidden></p>
+                      <div class="color-range-tools">
+                        <label for="color-range-mode">Color Range (색 범위)</label>
+                        <select id="color-range-mode">
+                          <option value="auto">Auto (자동)</option>
+                          <option value="manual">Manual (직접 입력)</option>
+                        </select>
+                        <span id="color-range-inputs" hidden>
+                          <label>최소 <input type="number" id="color-range-min" step="any" inputmode="decimal"></label>
+                          <label>최대 <input type="number" id="color-range-max" step="any" inputmode="decimal"></label>
+                          <span id="color-range-unit" class="subtle"></span>
+                        </span>
+                      </div>
+                      <p id="color-range-note" class="subtle" role="status"></p>
+                    </div>
+                  </div>
+                  <section class="contour-response" id="contour-response" aria-labelledby="contour-response-title" hidden>
+                    <h4 id="contour-response-title">Flow and Pressure Drop (유량·압력차)</h4>
+                    <svg id="response-plot" viewBox="0 0 400 158" role="img" aria-label="입구 유량과 입출구 압력차의 시간 응답"></svg>
+                    <p id="rate-transitions" class="subtle"></p>
+                  </section>
                 </div>
               </div>
               <p id="contour-status" class="subtle" role="status"></p>
@@ -586,9 +684,44 @@
                   <input type="number" id="trace-length" min="0" step="any" placeholder="St 계산용">
                 </label>
               </div>
+              <div class="trace-compare" id="trace-compare" hidden>
+                <div class="trace-compare-tools">
+                  <label class="field">Compare (겹쳐 보기)
+                    <select id="trace-compare-run"><option value="">비정상 해석 선택</option></select>
+                  </label>
+                  <button type="button" id="trace-compare-add" disabled>Add (추가)</button>
+                  <label class="field">Time Alignment (시간 맞춤)
+                    <select id="trace-align">
+                      <option value="zero">Start Time (0초 맞춤)</option>
+                      <option value="change">First Flow Change (첫 유량 변경 맞춤)</option>
+                    </select>
+                  </label>
+                </div>
+                <ul id="trace-compare-legend" class="trace-compare-legend" aria-label="그래프 실행 범례" hidden></ul>
+                <p id="trace-compare-note" class="subtle" role="status"></p>
+              </div>
               <svg id="trace-plot" viewBox="0 0 700 200" role="img" aria-labelledby="trace-heading" aria-describedby="trace-note"></svg>
               <dl class="facts trace-analysis" id="trace-analysis"></dl>
               <p id="trace-note" class="subtle" role="status"></p>
+              <section id="trace-response" class="trace-response" aria-labelledby="trace-response-title" hidden>
+                <h4 id="trace-response-title">Flow Step Response (유량 변경 응답)</h4>
+                <div class="comparison" id="trace-response-table" hidden>
+                  <table>
+                    <thead><tr>
+                      <th scope="col">Change (변경 시각)</th>
+                      <th scope="col">New Flow (변경 유량)</th>
+                      <th scope="col">Before ΔP (직전 압력차)</th>
+                      <th scope="col">Peak ΔP (최고 압력차)</th>
+                      <th scope="col">Tail ΔP (종료 구간 평균)</th>
+                      <th scope="col">Settling Time (정착 시간)</th>
+                      <th scope="col">Overshoot (초과 응답)</th>
+                    </tr></thead>
+                    <tbody id="trace-response-rows"></tbody>
+                  </table>
+                </div>
+                <p class="subtle" id="trace-response-note"></p>
+                <p class="subtle">비압축 해석에서 압력은 유량 변화에 거의 즉시 반응합니다. 이후 변화는 주로 유로 안의 속도 분포가 새로 자리 잡는 과정입니다. 매니폴드, 압축성, 블로어에 의한 공급 지연은 모델에 포함되지 않습니다.</p>
+              </section>
               <p class="subtle">그래프를 누르면 그 시각부터 분석합니다. 시작 직후의 과도 구간을 빼야 주기·진폭이 정확합니다.</p>
             </section>
             <div id="result-residuals"></div>
@@ -732,8 +865,12 @@
             <select id="saved-save-mode" disabled>
               <option value="auto">Auto (자동)</option>
               <option value="count" disabled>By Count (저장 개수)</option>
+              <option value="video">Video (영상용 120장)</option>
               <option value="interval">By Interval (저장 간격)</option>
             </select>
+          </label>
+          <label class="field">Save From (저장 시작 시각) · s
+            <input type="number" id="saved-save-start" min="0" step="any" value="0" required disabled>
           </label>
           <label class="field" id="saved-save-count-field" hidden>컨투어 저장 개수
             <input type="number" id="saved-save-count" min="1" max="200" step="1" value="20" required disabled>

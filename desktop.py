@@ -85,6 +85,63 @@ def remember_browser_mode(app_version, reason):
     }, ensure_ascii=False), encoding="utf-8")
 
 
+# 0x800700AA: another WebView2 already holds this profile's data folder, i.e. a FlowForm
+# window from the same profile is still open. That is not a broken WebView2, so it must
+# not switch later launches to the browser (2026-12-02: the work-folder app kept opening
+# in Chrome after a second launch).
+BUSY_PROFILE = "0x800700AA"
+
+
+def transient_window_failure(reason):
+    return BUSY_PROFILE in reason
+
+
+def end_windowless_launches(port):
+    """End earlier desktop.py launches for this port that no longer show a window.
+
+    Called only after focus_open_window found no window but WebView2 reported the profile
+    busy: such a process (seen 2026-12-02, window gone, process left) only hosts the window,
+    while analyses run in the separate app.py server, so ending it loses nothing.
+    """
+    query = (
+        "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | "
+        "Where-Object { $_.CommandLine -like '*desktop.py*' -and $_.CommandLine -like '*--port " + str(int(port)) + "*' } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    try:
+        found = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", query], capture_output=True, text=True,
+            timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        ).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    own = {os.getpid(), os.getppid()}  # a venv pythonw launcher is this process's parent
+    ended = []
+    for pid in (int(value) for value in found if value.isdigit()):
+        if pid in own:
+            continue
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        ended.append(pid)
+    return ended
+
+
+def focus_open_window(title):
+    """Bring an already open window of this app forward; False when there is none.
+
+    A second WebView2 on the same profile folder fails, so one window per app. The title
+    tells the apps apart: the work-folder app has no version, installed builds carry it.
+    """
+    user = ctypes.windll.user32
+    handle = user.FindWindowW(None, title)
+    if not handle:
+        return False
+    if user.IsIconic(handle):
+        user.ShowWindow(handle, 9)  # SW_RESTORE
+    user.SetForegroundWindow(handle)
+    return True
+
+
 def open_in_browser(url, page):
     import webbrowser
 
@@ -192,9 +249,12 @@ def main():
     parser.add_argument("--page", choices=("flow", "cad"), default="flow")
     parser.add_argument("--result-run")
     parser.add_argument("--browser", action="store_true", help="창 대신 기본 브라우저로 엽니다.")
+    parser.add_argument("--retried", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port 값은 1~65535 범위여야 합니다.")
+    if args.retried:
+        time.sleep(1.5)  # let the ended launches release the WebView2 profile folder
     page = args.page
     if args.result_run:
         if not re.fullmatch(r"[0-9a-f]{12}", args.result_run):
@@ -215,6 +275,10 @@ def main():
         else:
             if isinstance(installed_version, str):
                 title = f"FlowForm v{installed_version} · CAD & CFD"
+
+    if not args.browser and focus_open_window(title):
+        write_log("window already open for this profile; brought it forward")
+        return
 
     if args.browser or browser_mode_for(installed_version):
         open_in_browser(url, page)
@@ -256,12 +320,25 @@ def main():
             return
         reason = " | ".join(errors.messages) or f"{WINDOW_TIMEOUT}초 안에 화면을 불러오지 못함"
         write_log("window fallback to browser: " + reason)
-        remember_browser_mode(installed_version, reason)
+        if not transient_window_failure(reason):
+            remember_browser_mode(installed_version, reason)
         fallback.append(reason)
         window.destroy()
 
     # Use a separate persistent profile for project autosave and workspace preferences.
     webview.start(watch_window, gui="edgechromium", private_mode=False, storage_path=str(PROFILE / "WebView2"))
+    if fallback and transient_window_failure(fallback[0]):
+        ended = end_windowless_launches(args.port)
+        if ended and "--retried" not in sys.argv:
+            write_log(f"ended windowless launches {ended}; retrying the window")
+            subprocess.Popen([sys.executable, *sys.argv, "--retried"], cwd=os.getcwd())
+            return
+        open_in_browser(url, page)
+        message_box(
+            "이미 열린 FlowForm 창이 있어 이번에는 기본 브라우저로 열었습니다.\n"
+            "작업 표시줄의 FlowForm 창을 쓰거나, 그 창을 닫고 다시 실행하면 창으로 열립니다."
+        )
+        return
     if fallback:
         if offer_dpi_fix():
             return

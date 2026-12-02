@@ -57,6 +57,37 @@ export function formatDisplayNumber(value) {
 }
 
 export const formatCount = value => Number.isFinite(value) ? COUNTS.format(value) : '—';
+
+export function formatArea(mm2) {
+  if (!Number.isFinite(mm2)) return '—';
+  const magnitude = Math.abs(mm2);
+  if (magnitude === 0) return '0 mm²';
+  if (magnitude >= 1e6) return `${formatDisplayNumber(mm2 / 1e6)} m²`;
+  if (magnitude >= 1e4) return `${formatDisplayNumber(mm2 / 100)} cm²`;
+  if (magnitude >= 0.01) return `${formatDisplayNumber(mm2)} mm²`;
+  return `${formatDisplayNumber(mm2 * 1e6)} µm²`;
+}
+
+export function formatVolume(mm3) {
+  if (!Number.isFinite(mm3)) return '—';
+  const magnitude = Math.abs(mm3);
+  if (magnitude === 0) return '0 mm³';
+  if (magnitude >= 1e9) return `${formatDisplayNumber(mm3 / 1e9)} m³`;
+  if (magnitude >= 1e6) return `${formatDisplayNumber(mm3 / 1e6)} L`;
+  if (magnitude >= 1e4) return `${formatDisplayNumber(mm3 / 1e3)} cm³`;
+  if (magnitude >= 0.001) return `${formatDisplayNumber(mm3)} mm³`;
+  return `${formatDisplayNumber(mm3 * 1e9)} µm³`;
+}
+
+export function formatFlowRate(mlMin) {
+  if (!Number.isFinite(mlMin)) return '—';
+  const magnitude = Math.abs(mlMin);
+  if (magnitude === 0) return '0 mL/min';
+  if (magnitude >= 6e6) return `${formatDisplayNumber(mlMin / 6e7)} m³/s`;
+  if (magnitude >= 1e3) return `${formatDisplayNumber(mlMin / 1e3)} L/min`;
+  if (magnitude >= 0.01) return `${formatDisplayNumber(mlMin)} mL/min`;
+  return `${formatDisplayNumber(mlMin * 1e3)} µL/min`;
+}
 function roundMm(value) {
   const rounded = Math.round(value * 1000) / 1000;
   return rounded === 0 ? 0 : rounded;
@@ -464,12 +495,19 @@ function wireCoordinates(mesh, bodyId) {
   return values;
 }
 
+export const DOMAIN_COMPONENT_PALETTE = [
+  [0.95, 0.68, 0.32, 0.72],
+  [0.78, 0.56, 0.96, 0.72],
+  [0.64, 0.86, 0.42, 0.72],
+  [0.96, 0.52, 0.66, 0.72],
+];
+
 export function createViewport(canvas, {
   onPick, onSketch, onChange, onDepthChange, onDepthCommit, onDepthCancel, onSnapChange,
   onSketchCreate, onSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany, onFillet, onDirectPreview, onDirectCommit, onDimensionPick,
-  onSketchToolPick, previewSketchEdit, inspectMesh = false,
+  onSketchToolPick, onDomainComponentPick, previewSketchEdit, inspectMesh = false, captureFrames = false, allowSectionPick = false,
 } = {}) {
-  const gl = canvas.getContext('webgl', {alpha: true, antialias: true});
+  const gl = canvas.getContext('webgl', {alpha: true, antialias: true, preserveDrawingBuffer: captureFrames});
   if (!gl) throw new Error('이 브라우저에서 WebGL 3D 뷰포트를 열 수 없습니다.');
   const program = linkProgram(gl);
   gl.useProgram(program);
@@ -500,6 +538,7 @@ export function createViewport(canvas, {
   let focus = 'part';
   let selection = null;
   let faceHighlights = [];
+  let refinementBox = null;
   // 'layer:faceId' keys not drawn or picked (CAD "숨기기"); cleared with setHiddenFaces([]).
   let hiddenFaces = new Set();
   let bodySelection = null;
@@ -525,31 +564,48 @@ export function createViewport(canvas, {
   let gestureHover = null;
   const intersectionsBySketch = new WeakMap();
   const shapes = {part: null, domain: null};
+  let domainPreview = null;
   let sectionAxis = -1, sectionAt = 0;
   let outlines = {};
   let portCaps = [], markedPorts = [], onPortPick;
+  function sectionOutline(mesh, axis, coordinate) {
+    const segments = [];
+    for (const face of mesh?.faces || []) {
+      const p = face.positions;
+      for (let i = 0; i < p.length; i += 9) {
+        const hits = [];
+        for (let edge = 0; edge < 3; edge++) {
+          const a = i + edge * 3, b = i + (edge + 1) % 3 * 3;
+          const da = p[a + axis] - coordinate, db = p[b + axis] - coordinate;
+          if ((da < 0) === (db < 0)) continue;
+          const t = da / (da - db);
+          hits.push(...[0, 1, 2].map(k => p[a + k] + t * (p[b + k] - p[a + k])));
+        }
+        if (hits.length === 6) segments.push(...hits);
+      }
+    }
+    return segments;
+  }
+  function updateDomainPreviewOutlines() {
+    if (!domainPreview) return;
+    if (sectionAxis < 0) {
+      domainPreview.prismOutline = [];
+      for (const component of domainPreview.components) component.outline = [];
+      return;
+    }
+    domainPreview.prismOutline = domainPreview.prism ? sectionOutline(domainPreview.prism.mesh, sectionAxis, sectionAt) : [];
+    for (const component of domainPreview.components) {
+      component.outline = component.shape ? sectionOutline(component.shape.mesh, sectionAxis, sectionAt) : [];
+    }
+  }
   function setSection(axis, coordinate) {
     sectionAxis = axis;
     sectionAt = coordinate;
     outlines = {};
     if (axis >= 0) for (const [layer, shape] of Object.entries(shapes)) {
-      const segments = [];
-      for (const face of shape?.mesh.faces || []) {
-        const p = face.positions;
-        for (let i = 0; i < p.length; i += 9) {
-          const hits = [];
-          for (let edge = 0; edge < 3; edge++) {
-            const a = i + edge * 3, b = i + (edge + 1) % 3 * 3;
-            const da = p[a + axis] - coordinate, db = p[b + axis] - coordinate;
-            if ((da < 0) === (db < 0)) continue;
-            const t = da / (da - db);
-            hits.push(...[0, 1, 2].map(k => p[a+k] + t * (p[b+k] - p[a+k])));
-          }
-          if (hits.length === 6) segments.push(...hits);
-        }
-      }
-      outlines[layer] = segments;
+      outlines[layer] = sectionOutline(shape?.mesh, axis, coordinate);
     }
+    updateDomainPreviewOutlines();
     schedule();
   }
   let wireframe = null;
@@ -755,6 +811,79 @@ export function createViewport(canvas, {
     gl.depthMask(true);
   }
 
+  function disposeShape(shape) {
+    if (!shape) return;
+    gl.deleteBuffer(shape.faces);
+    gl.deleteBuffer(shape.edges);
+  }
+
+  function setDomainSubtractPreview(data) {
+    if (domainPreview) {
+      disposeShape(domainPreview.prism);
+      for (const component of domainPreview.components) disposeShape(component.shape);
+      domainPreview = null;
+    }
+    if (!data) {
+      canvas.dataset.domainPreview = 'false';
+      schedule();
+      return;
+    }
+    const prism = uploadMesh(gl, data.prism);
+    const components = (data.components ?? []).map((item, index) => ({
+      id: item.id,
+      shape: uploadMesh(gl, item.mesh),
+      colorIndex: index,
+      outline: [],
+    })).filter((item) => item.shape);
+    domainPreview = {
+      prism,
+      prismOutline: [],
+      components,
+      selectedComponent: data.selectedComponent ?? null,
+    };
+    updateDomainPreviewOutlines();
+    canvas.dataset.domainPreview = String(Boolean(prism || components.length));
+    schedule();
+  }
+
+  function drawDomainSubtractPreview() {
+    if (!domainPreview) return;
+    const single = domainPreview.components.length === 1;
+    gl.depthMask(true);
+    for (const component of domainPreview.components) {
+      const picked = single || component.id === domainPreview.selectedComponent;
+      const fill = picked
+        ? [0.19, 0.78, 0.68, 0.90]
+        : DOMAIN_COMPONENT_PALETTE[component.colorIndex % DOMAIN_COMPONENT_PALETTE.length];
+      const edgeColor = picked ? [0.05, 0.22, 0.22, 0.95] : [0.24, 0.14, 0.08, 0.85];
+      paint(component.shape.faces, 0, component.shape.faceCount, gl.TRIANGLES, fill, picked ? -0.0001 : 0);
+      if (component.shape.edgeCount) {
+        paint(component.shape.edges, 0, component.shape.edgeCount, gl.LINES, edgeColor, -0.0005);
+      }
+    }
+    if (domainPreview.prism) {
+      gl.depthMask(false);
+      paint(domainPreview.prism.faces, 0, domainPreview.prism.faceCount, gl.TRIANGLES, [0.48, 0.84, 1, 0.10]);
+      if (domainPreview.prism.edgeCount) {
+        paint(domainPreview.prism.edges, 0, domainPreview.prism.edgeCount, gl.LINES, [0.55, 0.88, 1, 0.86], -0.0006);
+      }
+      gl.depthMask(true);
+    }
+  }
+
+  function drawDomainSubtractPreviewOutlines() {
+    if (!domainPreview) return;
+    if (domainPreview.prismOutline?.length) {
+      lines(domainPreview.prismOutline, [0.55, 0.88, 1, 0.95], -0.0006);
+    }
+    const single = domainPreview.components.length === 1;
+    for (const component of domainPreview.components) {
+      if (!component.outline?.length) continue;
+      const picked = single || component.id === domainPreview.selectedComponent;
+      lines(component.outline, picked ? [0.35, 1, 0.88, 1] : [1, 0.76, 0.40, 1], -0.0008);
+    }
+  }
+
   function setPreview(model) {
     const mesh = model?.part;
     const bodyId = drag?.operation?.body;
@@ -857,7 +986,7 @@ export function createViewport(canvas, {
     const changed = new Set(linked?.map((entity) => entity.id));
     const preview = linked || drag?.channel ? null : precision?.entity ?? drag?.entity ?? draftHover?.entity;
     gl.disable(gl.DEPTH_TEST);
-    for (const entry of current ? [current] : workspace.sketches) {
+    for (const entry of workspace.sketches) {
       const active = entry === current;
       const selected = workspace.selectedEntity?.sketchId === entry.id ? workspace.selectedEntity.entityId : null;
       const selectedIds = new Set((workspace.selectedEntities ?? [])
@@ -865,20 +994,23 @@ export function createViewport(canvas, {
       const hidden = new Set(entry.hiddenEntityIds ?? []);
       const hotRegion = gestureHover?.kind === 'work-pull' && gestureHover.entry === entry ? gestureHover.region : null;
       const moving = drag?.kind === 'work-move' && drag.entry === entry ? drag : null;
-      const selectedProfile = active && entry.profiles?.find((profile) => profile.id === workspace.activeRegion);
-      const hotProfile = active && gestureHover?.kind === 'work-move' ? gestureHover.region : null;
+      const selectedProfiles = new Set((workspace.selectedRegions ?? [])
+        .filter(ref => ref.sketch === entry.id).map(ref => ref.region));
+      if (active && workspace.activeRegion) selectedProfiles.add(workspace.activeRegion);
+      const hotProfile = gestureHover?.entry === entry && ['work-move', 'work-select-region'].includes(gestureHover.kind)
+        ? gestureHover.region : null;
       const inspectedChannel = active && entry.editableChannels?.find((channel) => channel.id === workspace.channelSelection);
       const channelOutline = active ? (gestureHover?.channel ?? inspectedChannel)?.outlineIds : null;
       const movingPlane = moving ? {...entry.plane, origin: worldPoint(entry.plane, moving.offset)} : null;
-      if (active) {
+      if (current) {
         const shift = movingPlane ? subtract(movingPlane.origin, entry.plane.origin) : null;
         for (const profile of entry.profiles ?? []) {
           if (profile.entityIds?.some((id) => changed.has(id) || (preview && drag?.hit?.entity.id === id))) continue;
           const moved = moving?.region.id === profile.id;
-          const highlighted = moved || (!moving && (profile === selectedProfile || profile === hotProfile));
-          if (!highlighted && profile.entityIds?.every((id) => hidden.has(id))) continue;
+          const highlighted = moved || (!moving && (selectedProfiles.has(profile.id) || profile === hotProfile));
+          if (!highlighted && profile.entityIds?.length && profile.entityIds.every(id => hidden.has(id))) continue;
           const positions = moved ? profile.positions.map((value, index) => value + shift[index % 3]) : profile.positions;
-          const fill = highlighted ? [0.96, 0.68, 0.29, 0.35] : [0.25, 0.77, 0.93, 0.20];
+          const fill = highlighted ? [0.96, 0.68, 0.29, 0.35] : [0.25, 0.77, 0.93, active || entry.combined ? 0.20 : 0.12];
           fillRegion(positions, sketchNormal(entry.plane), fill);
         }
       } else if (hotRegion || !shapes.part) {
@@ -896,7 +1028,7 @@ export function createViewport(canvas, {
       }
       for (const entity of entry.entities || []) {
         if (!active && entity.construction) continue;
-        const inSelected = selectedProfile?.entityIds?.includes(entity.id);
+        const inSelected = entry.profiles?.some(profile => selectedProfiles.has(profile.id) && profile.entityIds.includes(entity.id));
         const inMove = moving?.entityIds.includes(entity.id);
         const inChannel = channelOutline?.includes(entity.id);
         if (changed.has(entity.id) || (hidden.has(entity.id) && !inSelected && !inMove && !inChannel) ||
@@ -930,12 +1062,13 @@ export function createViewport(canvas, {
       if (curve) drawEntity(current.plane, curve, tint);
       if (edge) lines(edge.points, tint, -0.001, gl.LINE_STRIP);
     }
-    if (drag?.kind === 'work-pull' && drag.value && !previewCount) {
+    if (drag?.kind === 'work-pull' && drag.value && !previewCount && !domainPreview) {
       const {entry, region, value} = drag;
       const outward = sketchNormal(entry.plane);
       const next = {...entry.plane, origin: entry.plane.origin.map((valueAtAxis, axis) => valueAtAxis + value * outward[axis])};
       const cutting = drag.mode === 'cut' || (drag.mode === 'auto' && value < 0 && shapes.part);
-      const color = cutting ? [1, 0.69, 0.42, 0.95] : [0.43, 0.88, 1, 0.95];
+      const color = drag.mode === 'domain-subtract' ? [0.35, 0.95, 0.84, 0.95]
+        : cutting ? [1, 0.69, 0.42, 0.95] : [0.43, 0.88, 1, 0.95];
       if (region.outlines?.length) {
         for (const outline of region.outlines) {
           const top = outline.map((coordinate, i) => coordinate + value * outward[i % 3]);
@@ -1198,7 +1331,7 @@ export function createViewport(canvas, {
       if (!precision.valid) return;
       const gesture = precision.gesture;
       precision.committed = true;
-      clearDirectPreview(gesture);
+      if (!(gesture.kind === 'work-pull' && gesture.mode === 'domain-subtract')) clearDirectPreview(gesture);
       closePrecision(true);
       commitGestureValues(gesture);
       return;
@@ -1415,12 +1548,30 @@ export function createViewport(canvas, {
     if (wireframeCount) paint(wireframeBuffer, 0, wireframeCount, gl.LINES, [0.54, 0.68, 0.83, 0.38]);
     gl.depthMask(true);
     if (sectionAxis >= 0) gl.uniform4f(uniforms.Section, +(sectionAxis === 0), +(sectionAxis === 1), +(sectionAxis === 2), sectionAt);
-    if (focus !== 'part') drawShape('domain');
-    if (focus !== 'domain') drawShape('part', sectionAxis >= 0 || (focus === 'both' && !!shapes.domain));
+    if (!domainPreview && focus !== 'part') drawShape('domain');
+    if (focus !== 'domain') drawShape('part', sectionAxis >= 0 || Boolean(domainPreview) || (focus === 'both' && !!shapes.domain));
+    if (domainPreview) drawDomainSubtractPreview();
+    if (refinementBox) {
+      const [x0, y0, z0] = refinementBox.min_mm;
+      const [x1, y1, z1] = refinementBox.max_mm;
+      const c = [
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+      ];
+      const edges = [
+        ...c[0], ...c[1], ...c[1], ...c[2], ...c[2], ...c[3], ...c[3], ...c[0],
+        ...c[4], ...c[5], ...c[5], ...c[6], ...c[6], ...c[7], ...c[7], ...c[4],
+        ...c[0], ...c[4], ...c[1], ...c[5], ...c[2], ...c[6], ...c[3], ...c[7],
+      ];
+      gl.uniform4f(uniforms.Section, 0, 0, 0, 0);
+      lines(edges, [0.38, 0.92, 0.98, 0.95], -0.0008);
+      if (sectionAxis >= 0) gl.uniform4f(uniforms.Section, +(sectionAxis === 0), +(sectionAxis === 1), +(sectionAxis === 2), sectionAt);
+    }
     if (sectionAxis >= 0) {
       gl.uniform4f(uniforms.Section, 0, 0, 0, 0);
       if (focus !== 'domain') lines(outlines.part || [], [0.99, 0.79, 0.45, 1], -0.0005);
-      if (focus !== 'part') lines(outlines.domain || [], [0.49, 1, 0.85, 1], -0.0007);
+      if (!domainPreview && focus !== 'part') lines(outlines.domain || [], [0.49, 1, 0.85, 1], -0.0007);
+      if (domainPreview) drawDomainSubtractPreviewOutlines();
       drawAxes(view, dpr);
       drawOverlays(view);
       return;
@@ -1444,6 +1595,10 @@ export function createViewport(canvas, {
     const bounds = Object.entries(shapes)
       .filter(([layer, shape]) => shape && (focus === 'both' || layer === focus))
       .map(([, shape]) => shape.mesh.bounds);
+    if (domainPreview?.prism) bounds.push(domainPreview.prism.mesh.bounds);
+    for (const component of domainPreview?.components ?? []) {
+      if (component.shape) bounds.push(component.shape.mesh.bounds);
+    }
     if (wireframe) bounds.push(wireframe.bounds);
     if (!bounds.length) return null;
     return [0, 1, 2, 3, 4, 5].map((axis) => {
@@ -1609,7 +1764,7 @@ export function createViewport(canvas, {
     return target.point;
   }
 
-  function triangleHit(points, view, worldX, worldY) {
+  function triangleHit(points, view, worldX, worldY, clipSection = false) {
     let nearest = -Infinity;
     for (let i = 0; i < points.length; i += 9) {
       const a = points.slice(i, i + 3), b = points.slice(i + 3, i + 6), c = points.slice(i + 6, i + 9);
@@ -1623,9 +1778,32 @@ export function createViewport(canvas, {
       const v = ((cy - ay) * -cx + (ax - cx) * -cy) / area;
       const w = 1 - u - v;
       if (Math.min(u, v, w) < -1e-8) continue;
+      if (clipSection && sectionAxis >= 0) {
+        const coord = u * a[sectionAxis] + v * b[sectionAxis] + w * c[sectionAxis];
+        if (coord > sectionAt + 1e-6) continue;
+      }
       nearest = Math.max(nearest, u * dot(a, view.forward) + v * dot(b, view.forward) + w * dot(c, view.forward));
     }
     return nearest;
+  }
+
+  function pickDomainComponent(event) {
+    if (!domainPreview || domainPreview.components.length < 2) return null;
+    const view = camera();
+    const [x, y] = pointOnView(event, view);
+    const worldX = x + dot(center, view.right), worldY = y + dot(center, view.up);
+    let nearestDepth = -Infinity;
+    let nearestId = null;
+    for (const component of domainPreview.components) {
+      for (const face of component.shape.mesh.faces) {
+        const depth = triangleHit(face.positions, view, worldX, worldY);
+        if (depth > nearestDepth) {
+          nearestDepth = depth;
+          nearestId = component.id;
+        }
+      }
+    }
+    return nearestId;
   }
 
   function pick(event) {
@@ -1639,7 +1817,7 @@ export function createViewport(canvas, {
     let nearestFace = null;
     for (const face of shape.mesh.faces) {
       if (hiddenFaces.has(layer + ':' + face.id)) continue;
-      const depth = triangleHit(face.positions, view, worldX, worldY);
+      const depth = triangleHit(face.positions, view, worldX, worldY, true);
       if (depth > nearestDepth) {
         nearestDepth = depth;
         nearestFace = face;
@@ -1796,7 +1974,8 @@ export function createViewport(canvas, {
       for (const region of entry.regions || []) {
         const at = triangleHit(region.positions, view, worldX, worldY);
         if (at > depth) {
-          const used = entry.pulledRegionIds?.some((id) => id === region.id || region.entityIds.includes(id));
+          const used = workspace.pullMode !== 'domain-subtract' &&
+            entry.pulledRegionIds?.some((id) => id === region.id || region.entityIds.includes(id));
           if (used && Math.abs(at - frontDepth) < 1e-6) continue;
           hit = {kind: 'work-pull', entry, region};
           depth = at;
@@ -1812,7 +1991,7 @@ export function createViewport(canvas, {
     let top = null;
     for (const profile of entry.profiles ?? []) {
       if (!Number.isFinite(triangleHit(profile.positions, view, worldX, worldY))) continue;
-      if (profile.id === workspace.activeRegion) return profile;
+      if (entry.id === workspace.activeId && profile.id === workspace.activeRegion) return profile;
       top = profile;
     }
     return top;
@@ -1834,7 +2013,14 @@ export function createViewport(canvas, {
           translate: workspace.tool === 'move' && !channel};
       }
       const region = profileHit(event, view, current);
-      return region ? {kind: 'work-move', entry: current, region, channel: channelForOutline(current, region.entityIds)} : null;
+      if (region) return {kind: 'work-move', entry: current, region, channel: channelForOutline(current, region.entityIds)};
+      if (workspace.tool !== 'select') return null;
+      for (const entry of [...workspace.sketches].reverse()) {
+        if (entry === current) continue;
+        const neighbor = profileHit(event, view, entry);
+        if (neighbor) return {kind: 'work-select-region', entry, region: neighbor};
+      }
+      return null;
     }
     const frontDepth = face?.depth ?? -Infinity;
     const edge = partEdgeHit(view, pixel, frontDepth);
@@ -1981,6 +2167,7 @@ export function createViewport(canvas, {
   function previewOperation(operation, gesture = drag) {
     if (!operation && !gesture.operation) return;
     if (operation && gesture.operation && operation.type === gesture.operation.type &&
+        operation.mode === gesture.operation.mode &&
         operation.radius === gesture.operation.radius && operation.distance === gesture.operation.distance) return;
     gesture.operation = operation;
     if (!operation) setPreview(null);
@@ -1992,7 +2179,8 @@ export function createViewport(canvas, {
 
   function gestureValueFields(gesture) {
     if (gesture.kind === 'work-pull') {
-      const label = gesture.mode === 'cut' ? '절삭' : gesture.mode === 'join' ? '결합' : '돌출';
+      const label = gesture.mode === 'domain-subtract' ? '유체 체적 돌출'
+        : gesture.mode === 'cut' ? '절삭' : gesture.mode === 'join' ? '결합' : '돌출';
       return [{label: label + ' 거리 (mm) · 음수는 반대 방향', value: gesture.value ?? 0}];
     }
     if (gesture.kind === 'work-face') {
@@ -2083,6 +2271,9 @@ export function createViewport(canvas, {
     if (hit.kind === 'work-edit' && !hit.translate && !hit.locked) {
       return {...hit, start: localPoint(event, hit.entry, hit.hit.entity.id, false)};
     }
+    if (hit.kind === 'work-move' && addsToSelection(event)) {
+      return {kind: 'work-select-region', entry: hit.entry, region: hit.region, additive: true};
+    }
     if (hit.kind === 'work-move' || hit.translate) {
       const start = localPoint(event, entry, null, false);
       const source = hit.hit?.entity ?? entry.entities.find((entity) => hit.region.entityIds.includes(entity.id));
@@ -2142,7 +2333,8 @@ export function createViewport(canvas, {
         ? roundToIncrement(distance, snapIncrement(Math.hypot(...direction))) : roundMm(distance));
       previewOperation(Math.hypot(...motion) >= DEPTH_DRAG_THRESHOLD && drag.value ?
         {type: 'pull', sketch: drag.entry.id, region: drag.region.id, distance: drag.value, body: drag.body, mode: drag.mode} : null);
-      const label = drag.mode === 'cut' || (drag.mode === 'auto' && drag.value < 0 && shapes.part) ? '절삭 '
+      const label = drag.mode === 'domain-subtract' ? '유체 체적 '
+        : drag.mode === 'cut' || (drag.mode === 'auto' && drag.value < 0 && shapes.part) ? '절삭 '
         : drag.mode === 'join' ? '결합 ' : '돌출 ';
         showCursorValues(event, (snapped === null ? '' : '면 스냅 · ') + label + formatDisplayNumber(Math.abs(drag.value)) + ' mm\nSpace: 수치 입력');
     } else if (drag.kind === 'work-face') {
@@ -2201,6 +2393,11 @@ export function createViewport(canvas, {
       } else if (drawable(entity)) {
         commitDraftEntity(entity);
       }
+    } else if (kind === 'work-select-region') {
+      if (motion < DEPTH_DRAG_THRESHOLD) {
+        onSketchSelect?.({kind: 'region', sketch: entry.id, region: region.id},
+          {toggle: gesture.additive || addsToSelection(event)});
+      }
     } else if (kind === 'work-move') {
       onSketchSelect?.({kind: 'region', sketch: entry.id, region: region.id});
       if (motion >= DEPTH_DRAG_THRESHOLD && gesture.offset.some(Boolean)) {
@@ -2221,6 +2418,11 @@ export function createViewport(canvas, {
       if (overlapRegion) selection.overlapRegion = overlapRegion;
       onSketchSelect?.(selection, {toggle: addsToSelection(event) && !overlapRegion});
     } else {
+      const pickedComponent = pickDomainComponent(event);
+      if (pickedComponent) {
+        onDomainComponentPick?.(pickedComponent);
+        return;
+      }
       if (!addsToSelection(event)) onSketchSelect?.(null);
       onPick?.(pick(event));
     }
@@ -2354,7 +2556,7 @@ export function createViewport(canvas, {
       if(ref) onPortPick(ref);
       return;
     }
-    if (sectionAxis >= 0 && event.button === 0) return;
+    if (sectionAxis >= 0 && event.button === 0 && !allowSectionPick) return;
     if (drag || depthDrag || ![0, 1, 2].includes(event.button)) return;
     if (event.button !== 0 || inspectMesh) event.preventDefault();
     if (precision) closePrecision();
@@ -2365,7 +2567,7 @@ export function createViewport(canvas, {
     const kind = event.button === 2 ? (event.shiftKey && !flat ? 'orbit' : 'pan')
       : inspectMesh ? (event.shiftKey ? 'pan' : 'orbit') : event.button === 1
         ? (event.shiftKey || flat ? 'pan' : 'orbit') : point ? 'sketch' : 'pick';
-    const workspaceGesture = !inspectMesh && event.button === 0 && !sketch ? beginWorkspaceGesture(event) : null;
+    const workspaceGesture = !inspectMesh && sectionAxis < 0 && event.button === 0 && !sketch ? beginWorkspaceGesture(event) : null;
     drag = {kind, id: event.pointerId, x: event.clientX, y: event.clientY, distance: 0, start: point, end: point,
       downX: event.clientX, downY: event.clientY, ...workspaceGesture};
     canvas.setPointerCapture(event.pointerId);
@@ -2439,7 +2641,7 @@ export function createViewport(canvas, {
       } else if (!inspectMesh && !portCaps.length) {
         const labels = {'work-face':'파트 면 · 크기 변경','work-fillet':'솔리드 모서리 · 필렛','work-move':'스케치 영역 · 이동','work-edit':'스케치 모서리 · 치수 변경','work-pull':'스케치 영역 · 돌출 또는 절삭'};
         const label = labels[nextGesture?.kind] || (face?'파트 면':'');
-        showCursorValues(event,sectionAxis>=0 ? '단면 검사 · 편집하려면 단면 검사 해제' : label + (nextGesture?.choices>1?' · N 다음 후보':''));
+        showCursorValues(event, sectionAxis >= 0 && !allowSectionPick ? '단면 검사 · 편집하려면 단면 검사 해제' : label + (nextGesture?.choices>1?' · N 다음 후보':''));
       }
       gestureHover = nextGesture;
       hovered = id;
@@ -2453,7 +2655,8 @@ export function createViewport(canvas, {
     if (drag.kind.startsWith('work-')) {
       if (drag.kind !== 'work-edit' || drag.start) moveWorkspaceGesture(event);
       const current = drag;
-      clearDirectPreview(current);
+      const keepDomainPreview = current.kind === 'work-pull' && current.mode === 'domain-subtract' && Math.hypot(event.clientX - current.downX, event.clientY - current.downY) >= 4 && Boolean(current.value);
+      if (!keepDomainPreview) clearDirectPreview(current);
       drag = null;
       canvas.style.cursor = isSketchSelectionTool(workspace.tool) ? '' : 'crosshair';
       setSnapTarget(null);
@@ -2591,7 +2794,15 @@ export function createViewport(canvas, {
   }
 
   return {
-    fit, goToOrigin, setView, setPreview, viewSketchPlane, setSection, cancelInteraction,
+    fit, goToOrigin, setView, setPreview, setDomainSubtractPreview, viewSketchPlane, setSection, cancelInteraction,
+    captureTo(context, x, y, width, height) {
+      if (!canvas.clientWidth || !canvas.clientHeight || gl.isContextLost()) return false;
+      if (frame !== null) cancelAnimationFrame(frame);
+      // The default WebGL buffer is cleared after compositing. Copy within this draw.
+      draw();
+      context.drawImage(canvas, x, y, width, height);
+      return true;
+    },
     setPortPicker(caps, marked, pick) {portCaps = caps; markedPorts = marked; onPortPick = pick; schedule();},
     setModel(model) {
       hovered = null;
@@ -2631,6 +2842,10 @@ export function createViewport(canvas, {
     },
     setFaceHighlights(highlights) {
       faceHighlights = highlights;
+      schedule();
+    },
+    setRefinementBox(box) {
+      refinementBox = box && Array.isArray(box.min_mm) && Array.isArray(box.max_mm) ? box : null;
       schedule();
     },
     setHiddenFaces(ids) {
