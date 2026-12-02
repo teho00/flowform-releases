@@ -334,6 +334,9 @@ html:has(> .flow-workspace) { scrollbar-gutter: stable; }
 #section-controls { position:absolute; z-index:2; right:8px; top:42px; max-width:calc(100% - 16px); }
 #section-controls output { min-width:7em; font-variant-numeric:tabular-nums; }
 #section-controls label { white-space:nowrap; }
+/* Section position mm entry (cad-view.js sectionEntry): CAD, fluid domain, mesh and contour sections. */
+.section-entry { display:inline-flex; align-items:center; gap:5px; white-space:nowrap; color:var(--text); font-variant-numeric:tabular-nums; }
+.section-entry input[type="number"] { width:8.5ch; min-width:0; flex:none; padding:3px 5px; }
 #mesh-compare { margin:12px 0; }
 #mesh-compare summary { color:var(--accent); cursor:pointer; }
 .comparison { overflow-x:auto; font-size:.84rem; }

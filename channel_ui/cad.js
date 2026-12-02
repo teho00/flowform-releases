@@ -1,4 +1,4 @@
-import { createViewport, DOMAIN_COMPONENT_PALETTE, formatCount, formatDisplayNumber as formatNumber, formatVolume } from '/cad-view.js';
+import { createViewport, DOMAIN_COMPONENT_PALETTE, formatCount, formatDisplayNumber as formatNumber, formatVolume, sectionEntry } from '/cad-view.js';
 import {
   buildSketchChannel, editConnectedSketchCurve, recoverSketchChannels, roundSketchCorner, splitSketchCurve, trimSketchSegment,
 } from '/cad-sketch-tools.js';
@@ -2715,9 +2715,8 @@ function updateSection() {
   const axis = byId('cut-axis').selectedIndex;
   const low = Math.min(...bounds.map(b => b[axis]));
   const high = Math.max(...bounds.map(b => b[axis+3]));
-  const coordinate = low + (high-low) * byId('cut-fraction').valueAsNumber / 1000;
-  byId('cut-location').textContent = byId('cut-axis').value + ' = ' + formatNumber(coordinate) + ' mm';
-  viewport?.setSection(axis, coordinate);
+  cutEntry.show(byId('cut-axis').value, low, high);
+  viewport?.setSection(axis, low + (high-low) * cutEntry.fraction());
 }
 byId('inspect-section').onclick = event => {
   const button = event.currentTarget;
@@ -2726,6 +2725,7 @@ byId('inspect-section').onclick = event => {
 };
 byId('cut-axis').onchange = updateSection;
 byId('cut-fraction').oninput = updateSection;
+const cutEntry = sectionEntry(byId('cut-fraction'), byId('cut-location'), updateSection);
 withFile(byId('step-file'), importStep);
 withFile(byId('project-file'), readProject);
 

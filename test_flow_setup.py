@@ -74,7 +74,8 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(processes({}, minimum, cores=6), 6)
         self.assertEqual(processes({"compute_backend": "cpu"}, 10 * minimum, cores=1), 1)
         self.assertEqual(processes({"compute_backend": "gpu-pressure"}, 10 * minimum, cores=6), 1)
-        self.assertEqual(processes({"gdl": {"thickness_mm": 0.2}}, 10 * minimum, cores=6), 1)
+        self.assertEqual(processes({"gdl": {"thickness_mm": 0.2}}, 10 * minimum, cores=6), 6)
+        self.assertEqual(processes({"gdl": {"thickness_mm": 0.2}}, minimum - 1, cores=6), 1)
         # A fixed count (validation runs) applies to small meshes too, capped at the cores.
         self.assertEqual(processes({"solver_processes": 2}, 10, cores=6), 2)
         self.assertEqual(processes({"solver_processes": 12}, 10, cores=6), 6)

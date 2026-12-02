@@ -457,10 +457,82 @@ def middle_profile(case, instant, rho, cells):
     return [total/weight if weight else None for total,weight in zip(totals,weights)]
 
 
-def preview(mesh, field, axis=None, fraction=0.5):
+VECTOR_DENSITIES = {"coarse": 600, "medium": 1500, "fine": 3000}
+
+
+def section_vectors(mesh, axis_index, position, density="medium"):
+    """Spatially uniform velocity vector samples on one section plane."""
+    target = VECTOR_DENSITIES[density]
+    layout = section_layout(mesh.geometry, axis_index, position)
+    if not layout.items:
+        return {"origins_mm": [], "velocities_m_s": [], "spacing_mm": 0.0,
+                "p98_speed_m_s": 0.0, "max_speed_m_s": 0.0, "count": 0}
+    u_ax, v_ax = [i for i in range(3) if i != axis_index]
+    centroids = []
+    u_lo = v_lo = math.inf
+    u_hi = v_hi = -math.inf
+    for polygon, cell in layout.items:
+        n = len(polygon)
+        if not n:
+            continue
+        cx = sum(pt[0] for _, pt in polygon) / n
+        cy = sum(pt[1] for _, pt in polygon) / n
+        cz = sum(pt[2] for _, pt in polygon) / n
+        pt = (cx, cy, cz)
+        cu, cv = pt[u_ax], pt[v_ax]
+        if cu < u_lo: u_lo = cu
+        if cu > u_hi: u_hi = cu
+        if cv < v_lo: v_lo = cv
+        if cv > v_hi: v_hi = cv
+        centroids.append((pt, cell))
+    span_u = max(u_hi - u_lo, 1e-6)
+    span_v = max(v_hi - v_lo, 1e-6)
+    step = math.sqrt((span_u * span_v) / max(target, 1))
+    buckets = {}
+    for pt, cell in centroids:
+        cu, cv = pt[u_ax], pt[v_ax]
+        bu = int((cu - u_lo) // step)
+        bv = int((cv - v_lo) // step)
+        key = (bu, bv)
+        du = cu - (u_lo + (bu + 0.5) * step)
+        dv = cv - (v_lo + (bv + 0.5) * step)
+        dist2 = du * du + dv * dv
+        prev = buckets.get(key)
+        if prev is None or dist2 < prev[0]:
+            buckets[key] = (dist2, pt, cell)
+    ux_all = field_data(mesh, "ux")[0]
+    uy_all = field_data(mesh, "uy")[0]
+    uz_all = field_data(mesh, "uz")[0]
+    origins, velocities, speeds = [], [], []
+    for _, pt, cell in buckets.values():
+        vx, vy, vz = ux_all[cell], uy_all[cell], uz_all[cell]
+        spd = math.hypot(vx, vy, vz)
+        if not math.isfinite(spd) or spd < 1e-12:
+            continue
+        origins.append([round(pt[0], 4), round(pt[1], 4), round(pt[2], 4)])
+        velocities.append([vx, vy, vz])
+        speeds.append(spd)
+    if speeds:
+        ordered = sorted(speeds)
+        vmax = ordered[-1]
+        p98 = ordered[min(len(ordered) - 1, int(len(ordered) * 0.98))] if len(ordered) >= 10 else vmax
+    else:
+        vmax = p98 = 0.0
+    return {
+        "origins_mm": origins,
+        "velocities_m_s": velocities,
+        "spacing_mm": round(step, 5),
+        "p98_speed_m_s": p98,
+        "max_speed_m_s": vmax,
+        "count": len(origins),
+    }
+
+
+def preview(mesh, field, axis=None, fraction=0.5, vector_density=None):
     if FIELDS[field] is not None and FIELDS[field].surface_only and axis is not None:
         raise ValueError("벽 전단응력은 전체 표면 보기에서만 볼 수 있습니다.")
     position = None
+    index = None
     if axis is None:
         samples = surface_samples(mesh, field)
     else:
@@ -488,9 +560,12 @@ def preview(mesh, field, axis=None, fraction=0.5):
         clipped = low < high and (low > lowest or high < highest)
         if not clipped:
             low, high = lowest, highest
-    return {
+    result = {
         "bounds_mm": mesh.bounds, "points_mm": points, "polygons": polygons, "values": values,
         "minimum": low, "maximum": high, "unit": UNITS[field],
         "clipped": clipped, "range_minimum": lowest, "range_maximum": highest,
         "position_mm": position, "count": samples.count, "truncated": samples.truncated,
     }
+    if index is not None and vector_density is not None:
+        result["vectors"] = section_vectors(mesh, index, position, vector_density)
+    return result

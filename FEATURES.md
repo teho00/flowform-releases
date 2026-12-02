@@ -16,11 +16,11 @@ FlowForm
 │  └─ 1.5 PEMFC 사행 유로 생성기 ✅  직각·곡률 턴, 병렬 채널, 자동 입·출구
 │     └─ 다른 유로 종류 💡  평행(U·Z형) · 깍지형(GDL 필요) · 핀·격자형 · 물결·방해판·점축소 채널 · 나선형 · 잎맥·프랙탈형
 ├─ 2 해석 준비
-│  ├─ 2.1 입·출구·GDL·외벽/바닥 경계 역할(Wall/Slip/Freestream/Moving Ground) 지정 ✅  단면 보기·내부 면 선택 ✅  (형상 바뀌면 자동 재지정)
+│  ├─ 2.1 입·출구·GDL·외벽/바닥 경계 역할(Wall/Slip/Freestream/Moving Ground) 지정 ✅  단면 보기·내부 면 선택 ✅  단면 위치 mm 입력(CAD·체적·메쉬·컨투어) ✅  (형상 바뀌면 자동 재지정)
 │  ├─ 2.2 유체 물성 ✅  (기체 7종·물, 온도·압력 반영)
 │  ├─ 2.3 경계 조건 ✅  Re 표시·영역 경고 · 면적/체적/유량 자동 단위·km/h ✅
 │  ├─ 2.4 유동 모델  층류 ✅ · k-ω SST 🟡(경계층 해상 부족) · 천이 모델 ✖
-│  ├─ 2.5 GDL 다공층 🟡  층류·CPU·축 정렬 면만
+│  ├─ 2.5 GDL 다공층 🟡  층류·CPU(병렬 ✅)·축 정렬 면만
 │  └─ 2.6 메쉬
 │     ├─ Hex Dominant ✅ (표준)  표면 세분화(0~3단계·곡면/내부 물체/전체) · 미끄럼 외벽 · 후류 세분화 박스 ✅
 │     ├─ Hex Sweep · 사면체 HXT ✅ (검산용)
@@ -33,7 +33,7 @@ FlowForm
 │  ├─ 3.4 GPU 압력 🟡 (CPU보다 느려 기본값 아님) · AmgX ✖
 │  └─ 3.5 실행 예상(Run Estimate) ✅  이 PC 기록으로 학습 · 탭 이동 ETA 유지 · 상단 작업 중 램프 ✅
 ├─ 4 결과
-│  ├─ 4.1 공통  압력차·속력·Cd/Cl(후반 50% 기본·시작 시각 연동·막힘 비율·y⁺·실행 전 막힘 예상) ✅ · 컨투어 9종 ✅ · 색 범위 직접 입력 ✅ · CSV·케이스 다운로드 ✅
+│  ├─ 4.1 공통  압력차·속력·Cd/Cl(후반 50% 기본·시작 시각 연동·막힘 비율·y⁺·실행 전 막힘 예상) ✅ · 컨투어 9종 ✅ · 색 범위 직접 입력 ✅ · 컨투어 입구·출구·GDL 면 표시 각각 켜고 끄기 ✅ · 단면 속도 벡터 화살표·배경 투명도 ✅ · CSV·케이스 다운로드 ✅
 │  ├─ 4.2 정상  메쉬 독립성 GCI ✅ · 설계 비교 표 ✅ · 높이별 속력 프로파일 ✅
 │  └─ 4.3 비정상
 │     ├─ 시간 응답 그래프(유량·ΔP) 🟡 저장 장면 수만큼의 점
@@ -85,7 +85,7 @@ FlowForm
 | 층류 | ✅ | Re < 2,000 기본 | |
 | k-ω SST | 🟡 | 경계층 메쉬가 얇아 대부분 벽함수(y⁺ 30~300). 결과 보고 때 y⁺ 함께 적기 | README "유동 모델 검증" |
 | 천이 영역(Re 2,000~4,000) | ✖ | 믿을 모델이 없어 층류로 계산하고 경고. kOmegaSSTLM·LES 쓰지 않음 | HANDOFF "사용자가 정한 것" |
-| GDL 다공층(Darcy, 이방성 투과도) | 🟡 | 층류·CPU·1프로세스, 축 정렬 접촉 면만. GDL 유무가 섞인 비교 금지 | `cfd_case.write_gdl`, `app.add_gdl` · README "GDL 다공층 검증" |
+| GDL 다공층(Darcy, 이방성 투과도) | 🟡 | 층류·CPU(2만 셀 이상 병렬), 축 정렬 접촉 면만. GDL 유무가 섞인 비교 금지 | `cfd_case.write_gdl`, `app.add_gdl` · README "GDL 다공층 검증" |
 | 💡 openFuelCell2 탭, O₂·수증기 스칼라 수송, 이상유동(VoF) | 💡 | 사용자 보류(연구실 연계) | HANDOFF "사용자가 정한 것" |
 | Hex Dominant(snappyHexMesh), 경계층 0~10층, 내부 점 OCC 폴백 | ✅ | 표준 방식. 3D 사면체화 PLC 오류 시 OCC `isInside` 샘플링으로 폴백. 좁은 90° 모서리에서 층 빠짐 가능 | `cfd_mesh.py` · README "헥스 도미넌트 검증" |
 | 표면 세분화(0~3단계 · 곡면/내부 물체/모든 일반 벽), 미끄럼 외벽(Slip), 부위별 경계층 | ✅ | 내부 물체 벽(`walls_body` + 내부 곡면) 자동 감지. 미끄럼 외벽은 경계층·세분화 제외 | `flow_setup.py`, `cfd_mesh.py`, `cfd_case.py` |
@@ -102,7 +102,7 @@ FlowForm
 | 정상 해석(SIMPLEC), 매 반복 입·출구 압력 기록, 압력차 흔들림 판정 | ✅ | 설정을 바꾸면 `SOLVER_PROFILE` 새 이름 | `cfd_case.py` |
 | 비정상 해석(PISO, 자동 Δt), 컨투어 저장(자동·개수·간격) | ✅ | 저장 최대 200장면 | `flow_setup.py`, `app.py` `live_solve` |
 | 유량 변경 예약, 실행 중 유량 변경, 지금 끝내기, 중지 | ✅ | 실행 중 변경은 다음 저장 시각부터 | README "비정상 유동의 입구 유량 조작" |
-| CPU 병렬(MPI) | ✅ | 2만 셀 이상, 물리 코어 수만큼. GDL·GPU는 1프로세스 | `flow_setup.solver_processes` · README "CPU 병렬 계산" |
+| CPU 병렬(MPI) | ✅ | 2만 셀 이상, 물리 코어 수만큼(GDL 포함). GPU는 1프로세스 | `flow_setup.solver_processes` · README "CPU 병렬 계산" |
 | PC별 병렬 보정(WSL 코어 수 상한, 프로세스당 2,500셀 이상, 성능 코어만) | 🟡 | 혼합 코어 CPU·WSL 제한 PC는 실측 전(시험만) | `flow_setup.solver_cores` · README "CPU 병렬 계산" |
 | GPU 압력 모듈(cuDSS) | 🟡 | 지금 설정에서 CPU 1코어보다 느림 → 기본값 CPU | `gpu_pressure/` · README "GPU와 병렬 비교" |
 | AmgX GPU 반복해법 | ✖ | 24만~160만 셀에서 CPU 6프로세스보다 1.9~9.3배 느림 | `gpu_pressure/amgx/` · README "AmgX 실험" |
@@ -115,6 +115,7 @@ FlowForm
 | 압력차·평균/최대 속력·유량 불균형 지표 | ✅ | | `cfd_case.read_results` |
 | 외부 유동 내부 물체(`body`) 항력·양력·정면 투영 면적·$C_d / C_l$·막힘 비율·$y^+$ 자동 계산 | ✅ | 비정상 시간 평균±표준편차(다중 시간 폴더 병합), 막힘 > 5 % 경고(보정식 미적용), OpenFOAM v14 `yPlus`(SST 30~300 밖 경고), 2축 수직 힘·축 이름, 열린/접지 물체 앞면 투영 판별. 차체 모델 실측 검증 | `cfd_case.py`, `app.py`, `channel_ui/flow.js` |
 | 컨투어: 게이지 압력·전압·속력·속도 X/Y/Z·와도·Q·벽 전단응력, 표면·단면 | ✅ | 벽 전단응력은 최종 시점 표면 | `flow_contours.py`, `channel_ui/contour-view.js` |
+| 단면 속도 벡터 화살표(방향·크기·색·밀도)와 배경 컨투어 투명도(0~100 %) | ✅ | X·Y·Z 단면 전용, 벡터 켤 때 배경 자동 40 %(0 % = 벡터만), 재생·WebM 연동 | `flow_contours.section_vectors`, `channel_ui/contour-view.js` |
 | 색 범위 직접 입력 | ✅ | 물리량별, 페이지를 새로 열면 자동 | |
 | CSV(전체 셀), 케이스 ZIP, 메쉬 파일 다운로드 | ✅ | | |
 | 메쉬 독립성 GCI(3단계 계산) | ✅ | 정상 해석. 형상마다 확인 필요 | `flow_setup.grid_convergence` |

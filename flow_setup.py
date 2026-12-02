@@ -403,11 +403,11 @@ MIN_CELLS_PER_PROCESS = 2_500
 def solver_processes(setup, cells, cores=None):
     """MPI processes for a run: up to the solver cores for large CPU runs, else 1.
 
-    GDL runs (non-conformal couples) and the GPU pressure module stay on one
-    process until they are checked in parallel (HANDOFF P2).
+    GDL runs (non-conformal couples) split by cell count like other CPU runs.
+    The GPU pressure module stays on one process (HANDOFF P2).
     """
     requested = setup.get("solver_processes")
-    if setup.get("gdl") or setup.get("compute_backend", "cpu") != "cpu":
+    if setup.get("compute_backend", "cpu") != "cpu":
         return 1
     cores = cores or physical_cores()
     if requested:

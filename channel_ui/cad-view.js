@@ -34,6 +34,20 @@ const VIEWS = {
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const subtract = (a, b) => a.map((value, index) => value - b[index]);
+const anglesToBasis = (az, el) => ({
+  right: [-Math.sin(az), Math.cos(az), 0],
+  up: [-Math.sin(el) * Math.cos(az), -Math.sin(el) * Math.sin(az), Math.cos(el)],
+  forward: [Math.cos(el) * Math.cos(az), Math.cos(el) * Math.sin(az), Math.sin(el)],
+});
+const rotateVec = (v, axis, angle) => {
+  const c = Math.cos(angle), s = Math.sin(angle), d = dot(axis, v);
+  const k = [axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0]];
+  return [
+    v[0] * c + k[0] * s + axis[0] * d * (1 - c),
+    v[1] * c + k[1] * s + axis[1] * d * (1 - c),
+    v[2] * c + k[2] * s + axis[2] * d * (1 - c),
+  ];
+};
 const unit = (vector) => {
   const length = Math.hypot(...vector);
   return length > 1e-12 ? vector.map((coordinate) => coordinate / length) : null;
@@ -57,6 +71,55 @@ export function formatDisplayNumber(value) {
 }
 
 export const formatCount = value => Number.isFinite(value) ? COUNTS.format(value) : '—';
+
+// Section slider (0..max fraction of the model extent) with a mm entry in place of
+// the read-only position label. A typed value is kept exactly until the slider
+// moves or the axis/extent changes; apply() redraws after an entry is committed.
+// CAD (cad.js), fluid domain and mesh (flow.js) and contour (contour-view.js) use it.
+export function sectionEntry(slider, holder, apply) {
+  holder.replaceChildren();
+  holder.classList.add('section-entry');
+  const name = document.createElement('span');
+  const input = Object.assign(document.createElement('input'), {type: 'number', step: 'any'});
+  input.setAttribute('aria-label', (slider.getAttribute('aria-label') ?? '단면 위치') + ' (mm)');
+  holder.append(name, input, document.createTextNode(' mm'));
+  let typed = null;  // {value, fraction, slider, key}
+  let range = null;  // {axis, low, high}
+  const key = () => range && range.axis + ':' + range.low + ':' + range.high;
+  const valid = () => typed && typed.slider === slider.value && typed.key === key();
+  const fraction = () => valid() ? typed.fraction : slider.valueAsNumber / Number(slider.max);
+  const coordinate = () => valid() ? typed.value : range.low + fraction() * (range.high - range.low);
+  const tidy = value => Math.abs(value) < 1e-9 ? 0 : value;
+  let label = '';
+  function show(axis, low, high) {
+    range = {axis, low, high};
+    const value = tidy(coordinate());
+    label = axis + ' = ' + formatDisplayNumber(value) + ' mm';
+    name.textContent = axis + ' =';
+    input.min = String(Number(low.toPrecision(6)));
+    input.max = String(Number(high.toPrecision(6)));
+    input.title = formatDisplayNumber(tidy(low)) + ' ~ ' + formatDisplayNumber(tidy(high)) + ' mm';
+    if (document.activeElement !== input) input.value = valid() ? typed.text : String(Number(value.toPrecision(4)));
+    slider.setAttribute('aria-valuetext', label);
+    return label;
+  }
+  input.addEventListener('change', () => {
+    const value = input.valueAsNumber;
+    if (!range || !Number.isFinite(value)) { if (range) show(range.axis, range.low, range.high); return; }
+    const clamped = Math.min(range.high, Math.max(range.low, value));
+    const span = range.high - range.low;
+    const exact = span > 0 ? (clamped - range.low) / span : 0.5;
+    slider.value = String(Math.round(exact * Number(slider.max)));
+    typed = {value: clamped, text: String(Number(clamped.toPrecision(6))), fraction: exact, slider: slider.value, key: key()};
+    input.value = typed.text;
+    apply();
+  });
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && range) { input.blur(); show(range.axis, range.low, range.high); }
+    event.stopPropagation();  // keep CAD shortcuts (Esc, H, digits) out of the field
+  });
+  return {fraction, show, label: () => label};
+}
 
 export function formatArea(mm2) {
   if (!Number.isFinite(mm2)) return '—';
@@ -528,8 +591,9 @@ export function createViewport(canvas, {
   gl.clearColor(0, 0, 0, 0);
 
   let name = 'iso';
-  let [azimuth, elevation] = VIEWS.iso;
+  let basis = anglesToBasis(...VIEWS.iso);
   let center = [0, 0, 0];
+  let modelCenter = [0, 0, 0];
   let pan = [0, 0];
   let scale = 40;
   let fittedScale = scale;
@@ -628,6 +692,56 @@ export function createViewport(canvas, {
   if (!inspectMesh) canvas.parentElement?.append(precisionForm);
   const axisLabels = AXES.map(([axis]) => inspectMesh
     ? canvas.parentElement?.querySelector(`[data-view-axis="${axis}"]`) : overlay(`axis-${axis}`));
+  const axisBubble = document.createElement('div');
+  axisBubble.setAttribute('aria-hidden', 'true');
+  axisBubble.style.cssText = `position:absolute;left:${AXIS_INSET - 6}px;bottom:${AXIS_BOTTOM - 6}px;`
+    + `width:${AXIS_SIZE + 12}px;height:${AXIS_SIZE + 12}px;border-radius:50%;pointer-events:none;`
+    + 'opacity:0;transform:scale(.92);transition:opacity .14s ease,transform .14s ease,background .14s ease,border-color .14s ease,box-shadow .14s ease;';
+  canvas.parentElement?.append(axisBubble);
+  const pivotDot = document.createElement('div');
+  pivotDot.setAttribute('aria-hidden', 'true');
+  pivotDot.style.cssText = 'position:absolute;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;'
+    + 'pointer-events:none;border:1.5px solid rgba(155,215,255,.72);background:rgba(112,185,255,.18);'
+    + 'opacity:0;transition:opacity .22s ease;';
+  canvas.parentElement?.append(pivotDot);
+  let pivotDotTimer = null;
+
+  function showPivotDot(visible) {
+    clearTimeout(pivotDotTimer);
+    if (!visible) {
+      pivotDot.style.opacity = '0';
+      return;
+    }
+    const [px, py] = project(camera(), center);
+    pivotDot.style.left = `${px}px`;
+    pivotDot.style.top = `${py}px`;
+    pivotDot.style.opacity = '1';
+    pivotDotTimer = setTimeout(() => { pivotDot.style.opacity = '0'; }, 280);
+  }
+
+  function setAxisBubble(state) {
+    if (axisBubble.dataset.state === state) return;
+    axisBubble.dataset.state = state;
+    if (state === 'active') {
+      axisBubble.style.opacity = '1';
+      axisBubble.style.transform = 'scale(1.06)';
+      axisBubble.style.background = 'radial-gradient(circle at 32% 28%, rgba(180,224,255,.32), rgba(112,185,255,.14) 72%)';
+      axisBubble.style.border = '1px solid rgba(155,212,255,.78)';
+      axisBubble.style.boxShadow = '0 0 14px rgba(112,185,255,.28), inset 0 1px 8px rgba(255,255,255,.22)';
+    } else if (state === 'hover') {
+      axisBubble.style.opacity = '1';
+      axisBubble.style.transform = 'scale(1)';
+      axisBubble.style.background = 'radial-gradient(circle at 32% 28%, rgba(180,224,255,.20), rgba(112,185,255,.07) 72%)';
+      axisBubble.style.border = '1px solid rgba(145,205,255,.42)';
+      axisBubble.style.boxShadow = 'inset 0 1px 6px rgba(255,255,255,.14)';
+    } else {
+      axisBubble.style.opacity = '0';
+      axisBubble.style.transform = 'scale(.92)';
+      axisBubble.style.background = 'none';
+      axisBubble.style.border = '1px solid transparent';
+      axisBubble.style.boxShadow = 'none';
+    }
+  }
   const planePicker = overlay('reference-plane-picker');
   const referenceFacets = [];
   for (const [key, first, second] of REFERENCE_FACETS) {
@@ -652,14 +766,14 @@ export function createViewport(canvas, {
     const width = canvas.clientWidth || 1;
     const height = canvas.clientHeight || 1;
     const aspect = width / height;
-    const right = alignedPlane?.x ?? [-Math.sin(azimuth), Math.cos(azimuth), 0];
-    const up = alignedPlane?.y ?? [-Math.sin(elevation) * Math.cos(azimuth), -Math.sin(elevation) * Math.sin(azimuth), Math.cos(elevation)];
-    const forward = alignedPlane ? sketchNormal(alignedPlane)
-      : [Math.cos(elevation) * Math.cos(azimuth), Math.cos(elevation) * Math.sin(azimuth), Math.sin(elevation)];
+    const right = alignedPlane?.x ?? basis.right;
+    const up = alignedPlane?.y ?? basis.up;
+    const forward = alignedPlane ? sketchNormal(alignedPlane) : basis.forward;
     const visibleY = scale / Math.min(aspect, 1);
     const profileDepth = depthTool ? Math.abs(center[2] - depthTool.z) + depthTool.height : 0;
     const workspaceDepth = Math.abs(drag?.value ?? 0);
-    const depth = Math.max(radius * 2, scale * 2, profileDepth + radius,
+    const centerDrift = Math.hypot(center[0] - modelCenter[0], center[1] - modelCenter[1], center[2] - modelCenter[2]);
+    const depth = Math.max(radius * 2 + centerDrift, scale * 2, profileDepth + radius,
       Math.abs(center[2] - (sketch?.planeZ ?? 0)) + radius * 1.5, workspaceDepth + radius * 2);
     return {width, height, right, up, forward, span: [visibleY * aspect, visibleY, depth]};
   }
@@ -769,8 +883,10 @@ export function createViewport(canvas, {
     if (!shape) return;
     if (inspectMesh) {
       for (const face of shape.mesh.faces) {
-        paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, face.color);
+        gl.depthMask(face.color[3] >= 0.99);
+        paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, face.color, face.bias ?? 0);
       }
+      gl.depthMask(true);
       const picked = shape.ranges.get(selection);
       if (picked) paint(shape.faces, ...picked, gl.TRIANGLES, [1, 0.74, 0.39, 0.9], -0.00012);
       paint(shape.edges, 0, shape.edgeCount, gl.LINES, [0.05, 0.12, 0.19, 0.92], -0.00028);
@@ -1610,6 +1726,7 @@ export function createViewport(canvas, {
   function fit() {
     const bounds = visibleBounds() ?? sketchBounds();
     center = bounds ? bounds.slice(0, 3).map((value, axis) => (value + bounds[axis + 3]) / 2) : [0, 0, 0];
+    modelCenter = [...center];
     radius = bounds ? Math.hypot(...bounds.slice(0, 3).map((value, axis) => (bounds[axis + 3] - value) / 2)) : 25;
     let fitRadius = radius;
     if (inspectMesh && bounds) {
@@ -1652,7 +1769,7 @@ export function createViewport(canvas, {
   function setView(next) {
     if (activeSketch() || !Object.hasOwn(VIEWS, next)) return;
     name = next;
-    [azimuth, elevation] = VIEWS[next];
+    basis = anglesToBasis(...VIEWS[next]);
     alignedPlane = null;
     hovered = null;
     change();
@@ -1764,8 +1881,9 @@ export function createViewport(canvas, {
     return target.point;
   }
 
-  function triangleHit(points, view, worldX, worldY, clipSection = false) {
+  function triangleDepthRange(points, view, worldX, worldY, clipSection = false) {
     let nearest = -Infinity;
+    let farthest = Infinity;
     for (let i = 0; i < points.length; i += 9) {
       const a = points.slice(i, i + 3), b = points.slice(i + 3, i + 6), c = points.slice(i + 6, i + 9);
       const ax = dot(a, view.right) - worldX, bx = dot(b, view.right) - worldX, cx = dot(c, view.right) - worldX;
@@ -1782,9 +1900,15 @@ export function createViewport(canvas, {
         const coord = u * a[sectionAxis] + v * b[sectionAxis] + w * c[sectionAxis];
         if (coord > sectionAt + 1e-6) continue;
       }
-      nearest = Math.max(nearest, u * dot(a, view.forward) + v * dot(b, view.forward) + w * dot(c, view.forward));
+      const d = u * dot(a, view.forward) + v * dot(b, view.forward) + w * dot(c, view.forward);
+      if (d > nearest) nearest = d;
+      if (d < farthest) farthest = d;
     }
-    return nearest;
+    return [nearest, farthest];
+  }
+
+  function triangleHit(points, view, worldX, worldY, clipSection = false) {
+    return triangleDepthRange(points, view, worldX, worldY, clipSection)[0];
   }
 
   function pickDomainComponent(event) {
@@ -2081,8 +2205,7 @@ export function createViewport(canvas, {
     const distance = dot(subtract(plane.origin, visibleCenter), normalDirection);
     center = visibleCenter.map((value, axis) => value + distance * normalDirection[axis]);
     pan = [0, 0];
-    azimuth = Math.atan2(normalDirection[1], normalDirection[0]);
-    elevation = Math.asin(clamp(normalDirection[2], -1, 1));
+    basis = {right: [...plane.x], up: [...plane.y], forward: [...normalDirection]};
     name = viewName ?? (Math.abs(normalDirection[2] - 1) < 1e-7 ? 'top' : 'free');
     change();
   }
@@ -2113,9 +2236,7 @@ export function createViewport(canvas, {
     const next = project(viewed, anchor);
     pan[0] += 2 * viewed.span[0] * (next[0] - previous[0]) / viewed.width;
     pan[1] -= 2 * viewed.span[1] * (next[1] - previous[1]) / viewed.height;
-    const forward = viewed.forward;
-    azimuth = Math.atan2(forward[1], forward[0]);
-    elevation = Math.asin(clamp(forward[2], -1, 1));
+    basis = {right: [...viewed.right], up: [...viewed.up], forward: [...viewed.forward]};
     name = 'free';
     change();
   }
@@ -2538,6 +2659,89 @@ export function createViewport(canvas, {
     });
   }
 
+  function onAxisTriad(event) {
+    const view = camera();
+    const [px, py] = viewPoint(event);
+    const ax = AXIS_INSET + AXIS_SIZE / 2;
+    const ay = view.height - AXIS_BOTTOM - AXIS_SIZE / 2;
+    return Math.hypot(px - ax, py - ay) <= AXIS_SIZE * 0.62;
+  }
+
+  function snapAxisFromTriad(event) {
+    const view = camera();
+    const [px, py] = viewPoint(event);
+    const cx = AXIS_INSET + AXIS_SIZE / 2;
+    const cy = view.height - AXIS_BOTTOM - AXIS_SIZE / 2;
+    const pixels = AXIS_SIZE / (2 * AXIS_SPAN);
+    let bestAxis = null;
+    let bestDist = 26;
+    for (const [axisName, vec] of AXES) {
+      const tip = vec.map((c) => c * AXIS_LENGTH);
+      const dx = pixels * dot(tip, view.right);
+      const dy = -pixels * dot(tip, view.up);
+      const len = Math.hypot(dx, dy);
+      const lx = len < 5 ? -11 : dx + (dx * 8) / len;
+      const ly = len < 5 ? 11 : dy + (dy * 8) / len;
+      const dist = Math.min(Math.hypot(px - (cx + dx), py - (cy + dy)), Math.hypot(px - (cx + lx), py - (cy + ly)));
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestAxis = {axisName, vec};
+      }
+    }
+    if (!bestAxis) return false;
+    const flip = dot(basis.forward, bestAxis.vec) > 0.98;
+    const s = flip ? -1 : 1;
+    const f = bestAxis.vec.map((c) => c * s);
+    // Pick a clean up vector (Z-up for X/Y views, Y-up for Z views).
+    const refUp = bestAxis.axisName === 'z' ? [0, s > 0 ? 1 : -1, 0] : [0, 0, 1];
+    const r = unit(cross(refUp, f)) ?? [1, 0, 0];
+    const u = unit(cross(f, r)) ?? refUp;
+    alignedPlane = null;
+    basis = {right: r, up: u, forward: f};
+    name = bestAxis.axisName === 'z' && !flip ? 'top'
+      : bestAxis.axisName === 'x' ? (flip ? 'left' : 'right')
+        : bestAxis.axisName === 'y' && flip ? 'front' : 'free';
+    center = [...modelCenter];
+    pan = [0, 0];
+    change();
+    return true;
+  }
+
+  // Pick the nearest visible 3D surface point under the cursor for orbit pivoting;
+  // dragging the bottom-left XYZ triad pivots around the whole model center,
+  // and empty space falls back to the current screen center so zoomed regions rotate in place.
+  function rebaseOrbitPivot(event, useModelCenter = false) {
+    const view = camera();
+    let pivot;
+    if (useModelCenter) {
+      pivot = [...modelCenter];
+    } else {
+      const [x, y] = pointOnView(event, view);
+      const worldX = x + dot(center, view.right), worldY = y + dot(center, view.up);
+      let nearestDepth = -Infinity;
+      let farthestDepth = Infinity;
+      for (const [layer, shape] of Object.entries(shapes)) {
+        if (!shape) continue;
+        for (const face of shape.mesh.faces) {
+          if (hiddenFaces.has(layer + ':' + face.id)) continue;
+          if (String(face.id).startsWith('vec-')) continue;
+          const [near, far] = triangleDepthRange(face.positions, view, worldX, worldY, true);
+          if (near > nearestDepth) nearestDepth = near;
+          if (far < farthestDepth) farthestDepth = far;
+        }
+      }
+      const midDepth = Number.isFinite(nearestDepth)
+        ? (Number.isFinite(farthestDepth) ? (nearestDepth + farthestDepth) / 2 : nearestDepth)
+        : NaN;
+      pivot = Number.isFinite(midDepth)
+        ? view.right.map((value, axis) => worldX * value + worldY * view.up[axis] + midDepth * view.forward[axis])
+        : center.map((value, axis) => value + pan[0] * view.right[axis] + pan[1] * view.up[axis]);
+    }
+    const shift = subtract(pivot, center);
+    center = pivot;
+    pan = [pan[0] - dot(shift, view.right), pan[1] - dot(shift, view.up)];
+  }
+
   canvas.addEventListener('pointerdown', (event) => {
     if (portCaps.length && event.button === 0) {
       const point = viewPoint(event), view = camera();
@@ -2561,17 +2765,49 @@ export function createViewport(canvas, {
     if (event.button !== 0 || inspectMesh) event.preventDefault();
     if (precision) closePrecision();
     const point = sketch && event.button === 0 ? sketchPoint(event) : null;
-    // Middle drag rotates (Shift: pans); right drag pans (Shift: rotates).
-    // A 2D sketch only pans. Mesh and contour views also rotate with the left button.
+    // ANSYS-style controls:
+    // Middle drag: orbit (outer rim: roll), Ctrl+Middle: pan, Shift+Middle: zoom.
+    // Right drag: pan (Shift+Right: orbit). Mesh/contour left drag: orbit (Ctrl/Shift+Left: pan).
+    // Axis triad drag: orbit around model center; triad click: snap to X/Y/Z axis.
     const flat = sketch || activeSketch();
-    const kind = event.button === 2 ? (event.shiftKey && !flat ? 'orbit' : 'pan')
-      : inspectMesh ? (event.shiftKey ? 'pan' : 'orbit') : event.button === 1
-        ? (event.shiftKey || flat ? 'pan' : 'orbit') : point ? 'sketch' : 'pick';
-    const workspaceGesture = !inspectMesh && sectionAxis < 0 && event.button === 0 && !sketch ? beginWorkspaceGesture(event) : null;
-    drag = {kind, id: event.pointerId, x: event.clientX, y: event.clientY, distance: 0, start: point, end: point,
+    const triad = !flat && onAxisTriad(event);
+    const kind = triad && (event.button === 0 || event.button === 1 || (event.button === 2 && event.shiftKey))
+      ? 'orbit'
+      : event.button === 1
+        ? (event.ctrlKey || flat ? 'pan' : event.shiftKey ? 'zoom' : 'orbit')
+        : event.button === 2 ? (event.shiftKey && !flat ? 'orbit' : 'pan')
+          : inspectMesh ? ((event.ctrlKey || event.shiftKey) ? 'pan' : 'orbit')
+            : point ? 'sketch' : 'pick';
+    if (triad && kind === 'orbit') {
+      event.preventDefault();
+      setAxisBubble('active');
+    }
+    const workspaceGesture = !triad && !inspectMesh && sectionAxis < 0 && event.button === 0 && !sketch ? beginWorkspaceGesture(event) : null;
+    let roll = false;
+    let zoomAnchor = null;
+    if (kind === 'orbit') {
+      if (alignedPlane) {
+        basis = {right: [...alignedPlane.x], up: [...alignedPlane.y], forward: sketchNormal(alignedPlane)};
+        alignedPlane = null;
+      }
+      if (!triad) {
+        const view = camera();
+        const [px, py] = viewPoint(event);
+        const nx = (px - view.width / 2) / (view.width / 2 || 1);
+        const ny = (py - view.height / 2) / (view.height / 2 || 1);
+        roll = Math.hypot(nx, ny) > 0.80;
+      }
+      rebaseOrbitPivot(event, triad);
+      showPivotDot(!triad && !roll);
+    } else if (kind === 'zoom') {
+      zoomAnchor = pointOnView(event, camera());
+    }
+    drag = {kind, triad, roll, zoomAnchor, button: event.button, id: event.pointerId,
+      x: event.clientX, y: event.clientY, distance: 0, start: point, end: point,
       downX: event.clientX, downY: event.clientY, ...workspaceGesture};
     canvas.setPointerCapture(event.pointerId);
     if (kind === 'pan' || kind === 'orbit') canvas.style.cursor = 'grabbing';
+    else if (kind === 'zoom') canvas.style.cursor = 'ns-resize';
   });
 
   canvas.addEventListener('pointermove', (event) => {
@@ -2586,11 +2822,39 @@ export function createViewport(canvas, {
         pan[1] += 2 * view.span[1] * dy / view.height;
         if (sketch) setSnapTarget(null);
         schedule();
+      } else if (drag.kind === 'zoom') {
+        const previous = scale;
+        scale = clamp(scale * Math.exp(clamp(dy, -120, 120) * 0.008), fittedScale / 200, fittedScale * 200);
+        if (drag.zoomAnchor) {
+          pan = pan.map((value, axis) => drag.zoomAnchor[axis] - (drag.zoomAnchor[axis] - value) * scale / previous);
+        }
+        change();
       } else if (drag.kind === 'orbit') {
         alignedPlane = null;
         name = 'free';
-        azimuth -= dx * 0.008;
-        elevation = clamp(elevation + dy * 0.008, -Math.PI / 2 + 0.001, Math.PI / 2 - 0.001);
+        if (drag.roll) {
+          const rect = canvas.getBoundingClientRect();
+          const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+          const a0 = Math.atan2((drag.y - dy) - cy, (drag.x - dx) - cx);
+          const a1 = Math.atan2(drag.y - cy, drag.x - cx);
+          let dTheta = a1 - a0;
+          if (dTheta > Math.PI) dTheta -= 2 * Math.PI;
+          if (dTheta < -Math.PI) dTheta += 2 * Math.PI;
+          const r = unit(rotateVec(basis.right, basis.forward, dTheta)) ?? basis.right;
+          const u = unit(cross(basis.forward, r)) ?? basis.up;
+          basis = {right: r, up: u, forward: basis.forward};
+        } else {
+          const yaw = -dx * 0.008;
+          const pitch = -dy * 0.008;
+          let r = rotateVec(basis.right, basis.up, yaw);
+          let f = rotateVec(basis.forward, basis.up, yaw);
+          let u = rotateVec(basis.up, r, pitch);
+          f = rotateVec(f, r, pitch);
+          f = unit(f) ?? basis.forward;
+          r = unit(cross(u, f)) ?? basis.right;
+          u = unit(cross(f, r)) ?? basis.up;
+          basis = {right: r, up: u, forward: f};
+        }
         change();
       } else if (drag.kind === 'sketch') {
         drag.end = sketchPoint(event);
@@ -2606,7 +2870,17 @@ export function createViewport(canvas, {
       }
       return;
     }
-    if (inspectMesh) return;
+    const flat = sketch || activeSketch();
+    const overTriad = !flat && onAxisTriad(event);
+    setAxisBubble(overTriad ? 'hover' : 'idle');
+    if (overTriad) {
+      canvas.style.cursor = 'grab';
+      return;
+    }
+    if (inspectMesh) {
+      canvas.style.cursor = '';
+      return;
+    }
     if (sketch) {
       sketchPoint(event);
       return;
@@ -2668,9 +2942,18 @@ export function createViewport(canvas, {
     const drag0 = drag;
     const {kind, start, distance} = drag;
     drag = null;
+    showPivotDot(false);
+    setAxisBubble(!(sketch || activeSketch()) && onAxisTriad(event) ? 'hover' : 'idle');
     showCursorValues(null);
     canvas.style.cursor = sketch ? 'crosshair' : '';
-    if (inspectMesh && kind === 'orbit' && distance < 4 && event.button === 0) {
+    if (drag0.triad && distance < 4 && (event.button === 0 || event.button === 1)) {
+      snapAxisFromTriad(event);
+    } else if (!drag0.triad && kind === 'orbit' && distance < 4 && event.button === 1 && !(sketch || activeSketch())) {
+      // ANSYS middle-click: lock clicked 3D point as Center of Rotation and center view on it.
+      pan = [0, 0];
+      showPivotDot(true);
+      change();
+    } else if (inspectMesh && kind === 'orbit' && distance < 4 && event.button === 0) {
       // A click (no drag) in a mesh or contour view picks a boundary face.
       onPick?.(pick(event));
     } else if (kind === 'pick' && distance < 4) {
@@ -2698,9 +2981,16 @@ export function createViewport(canvas, {
     schedule();
   });
 
+  canvas.addEventListener('pointerleave', () => {
+    if (!drag) setAxisBubble('idle');
+  });
   for (const eventName of ['pointercancel', 'lostpointercapture']) {
     canvas.addEventListener(eventName, (event) => {
-      if (drag?.id === event.pointerId) cancelCanvasGesture();
+      if (drag?.id === event.pointerId) {
+        showPivotDot(false);
+        setAxisBubble('idle');
+        cancelCanvasGesture();
+      }
     });
   }
   canvas.addEventListener('dblclick', (event) => {

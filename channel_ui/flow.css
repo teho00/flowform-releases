@@ -54,6 +54,8 @@
 .gdl-controls .group-title { margin: 0 0 8px; color: var(--muted); font-size: .84rem; font-weight: 600; }
 .check-field { display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .check-field input { width: 15px; height: 15px; margin: 0 2px 0 0; accent-color: var(--accent); }
+.contour-roles { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: .84rem; }
+.contour-roles .check-field[hidden] { display: none; }
 .gdl-face-field select:disabled { opacity: .55; }
 #gdl-note[data-tone="warning"], .fluid-note[data-tone="warning"], #mesh-method-note[data-tone="warning"],
 #layer-note[data-tone="warning"], #mesh-layer-note[data-tone="warning"], #aero-note[data-tone="warning"], #blockage-preview[data-tone="warning"] { color: var(--warning); }
@@ -107,6 +109,14 @@
 .color-range-tools select { width: auto; }
 .color-range-tools input { width: 7.5em; }
 .color-range-tools :is(select, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.contour-vector-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 2px 0 10px; color: var(--muted); font-size: .81rem; }
+.contour-vector-tools .check-field { color: var(--ink); font-weight: 550; }
+.contour-vector-tools .vector-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.contour-vector-tools .vector-options[hidden] { display: none; }
+.contour-vector-tools label { display: inline-flex; align-items: center; gap: 5px; }
+.contour-vector-tools select { width: auto; min-height: 28px; padding: 3px 6px; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--raised); color: var(--ink); font: inherit; }
+.contour-vector-tools .vector-slider input[type="range"] { width: 82px; margin: 0; accent-color: var(--accent); }
+.contour-vector-tools output { min-width: 4ch; color: var(--ink); font-variant-numeric: tabular-nums; }
 #color-range-note:empty { display: none; }
 #color-range-note[data-tone="warning"] { color: var(--warning); }
 #contour-status { margin-bottom: 0; }

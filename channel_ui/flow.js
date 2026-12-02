@@ -1,4 +1,4 @@
-import {createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep} from '/cad-view.js';
+import {createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep, sectionEntry} from '/cad-view.js';
 import {createContourPanel} from '/contour-view.js';
 import {createTimeHistory} from '/time-history.js';
 import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
@@ -725,7 +725,6 @@ function updateComputeNote(prefix, input) {
     : input.processes > 1 ? cells + coreText(input.processes) + '개로 나눠 동시에 계산합니다.'
       + (input.processes < (environment?.solver_cores ?? 0)
         ? ` (코어 ${environment.solver_cores}개 중, 프로세스당 ${formatCount(environment.min_cells_per_process)}셀 이상)` : '')
-    : input.gdl ? cells + 'GDL 다공층이 있어 CPU 1코어로 계산합니다(병렬 미검증).'
     : cells + formatCount(environment?.parallel_min_cells ?? 20000) + '셀 미만이라 CPU 1코어로 계산합니다(나누는 비용이 더 큼).';
   note.hidden = !note.textContent;
 }
@@ -1211,6 +1210,7 @@ function restorePorts(found) {
 
 let domainBounds = null;
 
+const domainCutEntry = sectionEntry(byId('domain-cut-fraction'), byId('domain-cut-location'), updateDomainSection);
 function updateDomainSection() {
   const button = byId('domain-section');
   const controls = byId('domain-section-controls');
@@ -1226,11 +1226,8 @@ function updateDomainSection() {
   const axis = Number(byId('domain-cut-axis').value);
   const low = domainBounds[axis];
   const high = domainBounds[axis + 3];
-  const coordinate = low + (high - low) * byId('domain-cut-fraction').valueAsNumber / 1000;
-  const label = 'XYZ'[axis] + ' = ' + format(Math.abs(coordinate) < 1e-9 ? 0 : coordinate, 'mm');
-  byId('domain-cut-location').textContent = label;
-  byId('domain-cut-fraction').setAttribute('aria-valuetext', label);
-  viewport?.setSection(axis, coordinate);
+  domainCutEntry.show('XYZ'[axis], low, high);
+  viewport?.setSection(axis, low + (high - low) * domainCutEntry.fraction());
 }
 
 function clearDomain() {
@@ -2141,6 +2138,57 @@ async function wireframeForRun(runId) {
   }
 }
 
+// Wall faces of the GDL contact: on the contact plane and inside the slab's
+// footprint, the faces the solver couples (flow_setup.gdl_block, cfd_case.write_gdl).
+function gdlContact(data, gdl) {
+  const face = gdl?.face;
+  const bounds = face?.plane_bounds_mm ?? face?.bounds_mm;
+  if (!face?.normal || bounds?.length !== 6) return [];
+  const axis = [0, 1, 2].reduce((best, i) => Math.abs(face.normal[i]) > Math.abs(face.normal[best]) ? i : best, 0);
+  const plane = face.center_mm[axis];
+  const tolerance = 1e-6 * Math.max(1, ...bounds.map(Math.abs));
+  const points = data.points_mm;
+  return (data.patches?.walls ?? []).filter(polygon => polygon.every(node => Math.abs(points[node][axis] - plane) <= tolerance)
+    && [0, 1, 2].every(i => i === axis || (() => {
+      const middle = polygon.reduce((sum, node) => sum + points[node][i], 0) / polygon.length;
+      return middle >= bounds[i] - tolerance && middle <= bounds[i + 3] + tolerance;
+    })()));
+}
+
+// Inlet, outlet and GDL contact faces for the contour overlay, as triangle positions
+// pushed a hair outward along each face normal (boundary faces point out of the
+// fluid) so they stay visible over a surface contour drawn on the same faces.
+async function portsForRun(runId, gdl) {
+  try {
+    const {data} = await meshSurface(runId);
+    const points = data.points_mm;
+    const b = data.bounds_mm;
+    const lift = 2e-3 * Math.hypot(b[3] - b[0], b[4] - b[1], b[5] - b[2]);
+    const faces = [];
+    const groups = {inlet: data.patches?.inlet ?? [], outlet: data.patches?.outlet ?? [], gdl: gdlContact(data, gdl)};
+    for (const [role, polygons] of Object.entries(groups)) {
+      const positions = [];
+      for (const polygon of polygons) {
+        const normal = [0, 0, 0];
+        polygon.forEach((node, index) => {  // Newell normal
+          const [x0, y0, z0] = points[node], [x1, y1, z1] = points[polygon[(index + 1) % polygon.length]];
+          normal[0] += (y0 - y1) * (z0 + z1); normal[1] += (z0 - z1) * (x0 + x1); normal[2] += (x0 - x1) * (y0 + y1);
+        });
+        const size = Math.hypot(...normal) || 1;
+        const shift = normal.map(value => lift * value / size);
+        const at = node => points[node].map((value, axis) => value + shift[axis]);
+        for (let index = 1; index + 1 < polygon.length; index++) {
+          positions.push(...at(polygon[0]), ...at(polygon[index]), ...at(polygon[index + 1]));
+        }
+      }
+      if (positions.length) faces.push({id: role, positions, color: portColors[role]});
+    }
+    return faces;
+  } catch {
+    return [];
+  }
+}
+
 // Boundary regions hidden in the mesh view, and the one picked for hiding.
 const meshHidden = new Set();
 let meshSelected = null;
@@ -2216,18 +2264,16 @@ function meshModel(data, axis, surfaceWireframe) {
   return {domain: faces.length ? {bounds, faces, edges} : null, wireframe: axis ? surfaceWireframe : null};
 }
 
-function sliceFraction() {
-  const slider = byId('mesh-position');
-  return slider.valueAsNumber / Number(slider.max);
-}
+const meshEntry = sectionEntry(byId('mesh-position'), byId('mesh-position-value'), () => {
+  clearTimeout(previewTimer);
+  loadMeshPreview(false);
+});
+const sliceFraction = () => meshEntry.fraction();
 
 function showSlicePosition() {
   const axis = byId('mesh-section').value;
   const index = sectionAxes.indexOf(axis);
-  const value = meshBounds?.[index] + (meshBounds?.[index + 3] - meshBounds?.[index]) * sliceFraction();
-  const text = axis.toUpperCase() + ' = ' + format(Math.abs(value) < 1e-9 ? 0 : value, 'mm');
-  byId('mesh-position-value').textContent = text;
-  byId('mesh-position').setAttribute('aria-valuetext', text);
+  if (meshBounds) meshEntry.show(axis.toUpperCase(), meshBounds[index], meshBounds[index + 3]);
 }
 
 async function loadMeshPreview(resetView) {
@@ -2287,7 +2333,7 @@ async function loadMeshPreview(resetView) {
     const counts = data.cell_counts;
     const label = counts?.hexahedra ? ((counts.tetrahedra || counts.prisms) ? '혼합 메쉬' : '육면체 메쉬') : '사면체 메쉬';
     canvas.setAttribute('aria-label', axis
-      ? label + ' 단면, ' + byId('mesh-position-value').textContent : '입구·출구·벽 ' + label + ' 표면');
+      ? label + ' 단면, ' + meshEntry.label() : '입구·출구·벽 ' + label + ' 표면');
     let message = '';
     if (!model.domain) message = '현재 위치를 지나는 메쉬 셀이 없습니다.';
     else if (axis) message = '단면의 메쉬 셀 ' + formatCount(data.section_cells) + '개';
@@ -3664,7 +3710,7 @@ async function loadResiduals(run) {
     if (residualRequest === controller) residualRequest = null;
   }
 }
-const contourPanel = createContourPanel(request, wireframeForRun);
+const contourPanel = createContourPanel(request, wireframeForRun, portsForRun);
 const timeHistory = createTimeHistory(request, {
   onStartChange: (run, startSec) => refreshAerodynamics(run, startSec),
 });

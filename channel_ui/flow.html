@@ -606,11 +606,55 @@
                     <button type="button" id="contour-section-view">단면 정면</button>
                     <button type="button" id="contour-fit">맞춤</button>
                   </div>
+                  <div class="contour-roles" role="group" aria-label="경계 면 표시">
+                    <label class="check-field"><input type="checkbox" id="contour-inlet" checked><i class="port-color inlet" aria-hidden="true"></i>Inlet (입구)</label>
+                    <label class="check-field"><input type="checkbox" id="contour-outlet" checked><i class="port-color outlet" aria-hidden="true"></i>Outlet (출구)</label>
+                    <label class="check-field" id="contour-gdl-toggle" hidden><input type="checkbox" id="contour-gdl" checked><i class="port-color gdl" aria-hidden="true"></i>GDL (GDL 접촉 면)</label>
+                  </div>
                 </div>
                 <div id="contour-slice" class="mesh-slice">
                   <label for="contour-position">단면 위치</label>
                   <input type="range" id="contour-position" min="0" max="1000" value="500">
                   <output id="contour-position-value" for="contour-position"></output>
+                </div>
+                <div id="contour-vector-bar" class="contour-vector-tools">
+                  <label class="check-field"><input type="checkbox" id="contour-vectors">Velocity Vectors (속도 벡터)</label>
+                  <label class="vector-slider">Contour Opacity (배경 투명도)
+                    <input type="range" id="contour-opacity" min="0" max="100" step="5" value="100">
+                    <output id="contour-opacity-value" for="contour-opacity">100 %</output>
+                  </label>
+                  <div id="vector-options" class="vector-options" hidden>
+                    <label>밀도
+                      <select id="vector-density">
+                        <option value="coarse">Coarse (성김)</option>
+                        <option value="medium" selected>Medium (보통)</option>
+                        <option value="fine">Fine (촘촘)</option>
+                      </select>
+                    </label>
+                    <label>방향
+                      <select id="vector-mode">
+                        <option value="3d" selected>3D 방향</option>
+                        <option value="inplane">단면 투영 (2D)</option>
+                      </select>
+                    </label>
+                    <label>길이
+                      <select id="vector-length-mode">
+                        <option value="proportional" selected>속력 비례</option>
+                        <option value="uniform">고정 길이</option>
+                      </select>
+                    </label>
+                    <label class="vector-slider">배율
+                      <input type="range" id="vector-scale" min="0.3" max="3" step="0.1" value="1">
+                      <output id="vector-scale-value" for="vector-scale">1.0×</output>
+                    </label>
+                    <label>색
+                      <select id="vector-color-mode">
+                        <option value="speed" selected>속력 컬러맵</option>
+                        <option value="white">단색 (흰색)</option>
+                        <option value="dark">단색 (어두운색)</option>
+                      </select>
+                    </label>
+                  </div>
                 </div>
                 <div class="review-tools" id="playback" hidden>
                   <div class="playback-actions">

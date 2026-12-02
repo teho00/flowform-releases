@@ -270,6 +270,12 @@ class CfdCaseTests(unittest.TestCase):
         self.assertFalse(surface["clipped"])  # Too few cells for a percentile scale.
         with self.assertRaisesRegex(ValueError, "표면 보기"):
             flow_contours.preview(mesh, "wall_shear", "x")
+        sec = flow_contours.preview(mesh, "speed", "x", 0.5, vector_density="medium")
+        self.assertIn("vectors", sec)
+        self.assertGreater(sec["vectors"]["count"], 0)
+        self.assertEqual(len(sec["vectors"]["origins_mm"]), sec["vectors"]["count"])
+        self.assertEqual(len(sec["vectors"]["velocities_m_s"]), sec["vectors"]["count"])
+        self.assertNotIn("vectors", flow_contours.preview(mesh, "speed", None, 0.5, vector_density="medium"))
 
     def test_transient_history_reads_every_step_across_restarts(self):
         self.assertIsNone(cfd_case.transient_history(self.case, 2))

@@ -107,8 +107,8 @@ const DEFAULT_PARALLEL_SPEEDUP = 1.8;
 
 /** MPI processes for a run, the same rule as flow_setup.solver_processes
  * (perProcess = flow_setup.MIN_CELLS_PER_PROCESS). */
-export function solverProcesses({backend, cells, gdl, cores, minCells, perProcess}) {
-  if (gdl || backend !== 'cpu' || !(cores > 1) || !(minCells > 0)) return 1;
+export function solverProcesses({backend, cells, cores, minCells, perProcess}) {
+  if (backend !== 'cpu' || !(cores > 1) || !(minCells > 0)) return 1;
   if (!(cells >= minCells)) return 1;
   return perProcess > 0 ? Math.max(1, Math.min(cores, Math.floor(cells / perProcess))) : cores;
 }

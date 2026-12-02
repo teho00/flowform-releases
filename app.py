@@ -1846,13 +1846,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "완료된 유동해석 결과를 선택하세요."}, 404)
             return
         try:
-            params = parse_qs(query, keep_blank_values=True, max_num_fields=4)
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=5)
             requested_time = params.get("time", [None])[0]
             field = params.get("field", ["pressure"])[0]
             axis = params.get("axis", [None])[0]
             fraction = float(params.get("fraction", ["0.5"])[0])
+            vectors = params.get("vectors", [None])[0]
             if (field not in flow_contours.FIELDS or axis not in (None, "x", "y", "z") or not 0 <= fraction <= 1
-                    or set(params) - {"field", "axis", "fraction", "time"} or any(len(values) != 1 for values in params.values())):
+                    or vectors not in (None, *flow_contours.VECTOR_DENSITIES)
+                    or set(params) - {"field", "axis", "fraction", "time", "vectors"}
+                    or any(len(values) != 1 for values in params.values())):
                 raise ValueError
         except ValueError:
             self.send_json({"error": "표시 물리량, 단면 축과 위치를 확인하세요."}, 400)
@@ -1876,7 +1879,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("저장된 해석 시점이 없습니다.")
                 instant, rate = requested_time, rates[requested_time]
             mesh = flow_contours.load(case, instant, run["setup"]["rho"], cells, bool(live or requested_time))
-            result = flow_contours.preview(mesh, field, axis, fraction)
+            result = flow_contours.preview(mesh, field, axis, fraction, vector_density=vectors)
             if requested_time is not None and field in timeline["limits"]:
                 # Pressure and speed share a scale across the saved times.
                 result["minimum"], result["maximum"] = timeline["limits"][field]
