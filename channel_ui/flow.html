@@ -17,9 +17,23 @@
     <a class="studio-brand" href="/cad" aria-label="FlowForm CAD"><img class="studio-mark" src="/flowform.svg" width="29" height="29" alt="">FlowForm</a>
     <nav aria-label="작업공간"><a href="/cad">3D CAD</a><a href="/flow" aria-current="page">OpenFOAM CFD</a></nav>
     <details id="environment" class="runtime-pill">
-      <summary class="status-pill" id="environment-badge" role="status" title="클릭해 실행 환경 세부 정보 보기">실행 환경 확인 중</summary>
+      <summary class="status-pill" id="environment-badge" title="클릭해 실행 환경 세부 정보 보기">실행 환경 확인 중</summary>
       <div class="card environment-body">
-        <p class="subtle runtime-popover-head"><span id="environment-caption"></span><a class="download" href="/">평행 평판 예제 검증</a></p>
+        <div class="runtime-popover-head">
+          <span id="environment-caption" class="subtle">실행 환경 확인 중</span>
+          <button id="environment-refresh" class="runtime-refresh" type="button"
+                  aria-label="실행 환경 새로고침" title="실행 환경 새로고침">
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none"
+                 stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 5v5h-5M4 19v-5h5M5.8 9a7 7 0 0 1 11.6-3.4L20 10M4 14l2.6 4.4A7 7 0 0 0 18.2 15"/>
+            </svg>
+          </button>
+        </div>
+        <div id="environment-actions" class="runtime-popover-head" hidden>
+          <button id="environment-setup" class="download" type="button" hidden>설치 도우미 열기</button>
+          <a id="environment-gmsh-install" class="download" href="https://github.com/teho00/flowform-releases/releases/latest" target="_blank" rel="noopener noreferrer" hidden>Gmsh 복구용 설치판 받기</a>
+        </div>
+        <p id="environment-feedback" class="subtle" role="status" hidden></p>
         <dl id="command-list" class="commands"></dl>
         <ul id="environment-problems" class="problems" hidden></ul>
       </div>

@@ -36,6 +36,8 @@ import path_pressure
 
 ROOT = Path(__file__).resolve().parent
 THUMB_LOCK = Lock()
+SOLVER_SETUP_LOCK = Lock()
+
 THUMB_LIMIT = 64 * 1024
 THUMB_TYPES = (("webp", "image/webp"), ("jpg", "image/jpeg"))
 EXAMPLE = ROOT / "OpenFOAM14_channel"
@@ -513,6 +515,31 @@ def plain(value):
     """JSON number or null (NaN is not JSON)."""
     return value if value is not None and math.isfinite(value) else None
 
+
+
+def solver_setup_script():
+    if os.name != "nt" or os.environ.get("FLOWFORM_INSTALLED") != "1":
+        return None
+    for name in ("setup-integrated.ps1", "setup-openfoam.ps1"):
+        script = ROOT / name
+        if script.is_file():
+            return script
+    return None
+
+
+def solver_setup_status(script):
+    profile = os.environ.get("FLOWFORM_PROFILE_DIR")
+    state = {}
+    if profile:
+        try:
+            state = json.loads((Path(profile) / "openfoam-integrated.json").read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            pass
+    restart_needed = isinstance(state, dict) and state.get("distribution") == "FlowForm-OpenFOAM14" and (
+        os.environ.get("FLOWFORM_WSL_DISTRO") != state["distribution"]
+        or (state.get("gpu") is True and os.environ.get("FLOWFORM_WSL_GPU_DISABLED") == "1")
+    )
+    return {"gpu": (script.parent / "install-gpu-online.sh").is_file(), "restart_needed": restart_needed}
 
 def environment(demo):
     version = os.environ.get("WM_PROJECT_VERSION") or None
@@ -1663,7 +1690,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/flow/environment":
                 flow_runs = self.server.flow_runs
-                self.send_json({**flow_setup.environment(flow_runs.demo), "solver_speed": flow_runs.solver_speed()})
+                refresh = parse_qs(url.query).get("refresh") == ["1"]
+                health = flow_setup.environment(flow_runs.demo, refresh=True) if refresh else flow_setup.environment(flow_runs.demo)
+                script = None if flow_runs.demo else solver_setup_script()
+                self.send_json({
+                    **health, "solver_speed": flow_runs.solver_speed(),
+                    "installed": not flow_runs.demo and os.environ.get("FLOWFORM_INSTALLED") == "1",
+                    "solver_setup": solver_setup_status(script) if script else None,
+                })
                 return
             if path == "/api/flow/ui-state":
                 flow_runs = self.server.flow_runs
@@ -2077,7 +2111,48 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok": True})
         Thread(target=self.server.shutdown, daemon=True).start()
 
+    def start_solver_setup(self):
+        # This request opens a local window and may ask for Windows administration privileges.
+        if self.headers.get("Origin") != "http://" + self.headers.get("Host", ""):
+            self.send_json({"error": "FlowForm 화면에서 설치 도우미를 열어 주세요."}, 403)
+            return
+        if (self.headers.get_content_type() != "application/json"
+                or self.headers.get("Content-Length") != "2"
+                or self.rfile.read(2) != b"{}"):
+            self.send_json({"error": "설치 요청 형식이 잘못되었습니다."}, 400)
+            return
+        script = None if self.server.flow_runs.demo else solver_setup_script()
+        if script is None:
+            self.send_json({"error": "설치 도우미가 없습니다. FlowForm 설치판을 다시 받아 설치하세요."}, 404)
+            return
+        with SOLVER_SETUP_LOCK:
+            process = getattr(self.server, "solver_setup_process", None)
+            if process is not None and process.poll() is None:
+                self.send_json({"ok": True})
+                return
+            if any(run["status"] in ("running", "queued") for store in (self.server.runs, self.server.flow_runs)
+                   for run in store.list()):
+                self.send_json({"error": "실행 중이거나 대기 중인 해석을 마친 뒤 설치 도우미를 열어 주세요."}, 409)
+                return
+            powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / (
+                "System32/WindowsPowerShell/v1.0/powershell.exe"
+            )
+            command = [str(powershell), "-NoLogo", "-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", str(script)]
+            if script.name == "setup-integrated.ps1":
+                command.append("-Repair")
+            try:
+                self.server.solver_setup_process = subprocess.Popen(
+                    command, cwd=script.parent, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
+            except OSError:
+                self.send_json({"error": "설치 창을 열지 못했습니다. 시작 메뉴에서 FlowForm - OpenFOAM setup을 실행하세요."}, 500)
+                return
+        self.send_json({"ok": True})
+
     def handle_post(self):
+        if self.path == "/api/flow/environment/setup":
+            self.start_solver_setup()
+            return
         if self.path in ("/api/cad/model", "/api/cad/domain-subtract-preview", "/api/flow/domain", "/api/flow/runs") or self.path in CAD_EXPORTS:
             self.cad_request()
             return
@@ -2149,7 +2224,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/flow/ui-command":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if self.headers.get_content_type() != "application/json" or not 0 < length <= 2048:
+                # 64 KiB leaves room for a CAD document ("cad_document"); other commands are tiny.
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 65536:
                     raise ValueError
                 payload = json.loads(self.rfile.read(length).decode("utf-8"))
                 if not isinstance(payload, dict) or not payload:
@@ -2223,6 +2299,18 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(st, str) or not re.fullmatch(r"[A-Za-z0-9\-]{1,40}", st):
                         raise ValueError
                     cmd["scroll_to"] = st
+                if "page" in payload:
+                    if payload["page"] not in ("cad", "flow"):
+                        raise ValueError
+                    cmd["page"] = payload["page"]
+                if "cad_document" in payload:
+                    # A CAD work document (the same JSON as "저장" part.cad.json) to open in the window's 3D CAD
+                    # tab as an undoable edit; /api/cad/model validates the operations when the window builds it.
+                    doc = payload["cad_document"]
+                    if (not isinstance(doc, dict) or doc.get("version") != 1
+                            or not isinstance(doc.get("operations"), list) or not 0 < len(doc["operations"]) <= 500):
+                        raise ValueError
+                    cmd["cad_document"] = doc
                 if not cmd:
                     raise ValueError
             except (ValueError, UnicodeDecodeError, OSError):

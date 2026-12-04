@@ -2188,8 +2188,10 @@ function serpentineInput() {
   const radius = controls.namedItem('radius').valueAsNumber;
   const port = controls.namedItem('port').value;
   const portDiameter = controls.namedItem('portDiameter').valueAsNumber;
+  // headerLayout: parallel through-hole plates use the staggered headers of the lab CNL plate drawing
+  // (cad_serpentine.header_layout); operations saved before 2026-12-04 lack it and keep the full headers.
   return {type: 'serpentine', ...operation, turn: controls.namedItem('turn').value, radius: Number.isFinite(radius) ? radius : null,
-    port, portDiameter: port === 'hole' && Number.isFinite(portDiameter) ? portDiameter : null};
+    port, portDiameter: port === 'hole' && Number.isFinite(portDiameter) ? portDiameter : null, headerLayout: 'staggered'};
 }
 
 function showSerpentineCount() {
@@ -2201,6 +2203,8 @@ function showSerpentineCount() {
   byId('serpentine-radius-field').hidden = byId('serpentine-radius-note').hidden = !curved;
   const radius = byId('serpentine-form').elements.namedItem('radius');
   radius.placeholder = channel > 0 && rib > 0 ? formatNumber((channel + rib) / 2) : '';
+  // Blank hole diameter = channel width (cad_serpentine.channel_dimensions).
+  byId('serpentine-form').elements.namedItem('portDiameter').placeholder = channel > 0 ? formatNumber(channel) : '';
   // Match cad_serpentine.channel_dimensions, including the odd row count for opposite common headers.
   let rows = 0;
   if (length > 0 && channel > 0 && rib > 0 && Number.isInteger(parallel) && parallel > 0) {
@@ -2914,6 +2918,7 @@ async function initialize() {
       if (saved?.version === 1 && Array.isArray(saved.operations) && saved.operations.length) {
         await changeDocument(removeEmptySketches(saved), 'restore');
       }
+      await openRemoteCadDocument();
     }
   } catch (error) {
     byId('cad-status').textContent = '커널 상태 확인 실패';
@@ -2923,5 +2928,46 @@ async function initialize() {
   enableModelTools();
 }
 
+// Remote window control (POST /api/flow/ui-command, app.py): "cad_document" opens a CAD work document
+// here as an undoable edit, "page": "flow" goes to the CFD page. flow.js hands documents over through
+// localStorage when the command arrives while the CFD page is open.
+const remoteCadKey = 'flowform-remote-cad-document';
+async function openRemoteCadDocument(doc = null) {
+  if (!doc) {
+    try { doc = JSON.parse(localStorage.getItem(remoteCadKey)); } catch { doc = null; }
+    try { localStorage.removeItem(remoteCadKey); } catch { /* Ignore. */ }
+  }
+  if (doc?.version !== 1 || !Array.isArray(doc.operations)) return;
+  if (await changeDocument(doc, 'edit')) {
+    viewport?.fit();
+    showMessage('원격 명령으로 CAD 작업을 열었습니다. 실행 취소(Ctrl+Z)로 이전 작업으로 돌아갈 수 있습니다.');
+  }
+}
+
+let lastRemoteSeq = null;
+async function pollRemoteCommands() {
+  if (!document.hidden || lastRemoteSeq === null) {
+    try {
+      const after = lastRemoteSeq ?? 0;
+      const data = await (await fetch('/api/flow/ui-command?after=' + after)).json();
+      if (lastRemoteSeq === null) {
+        lastRemoteSeq = data.seq ?? 0;
+      } else {
+        if (typeof data.seq === 'number') lastRemoteSeq = data.seq;
+        for (const item of data.commands ?? []) {
+          const cmd = item.command ?? {};
+          if (cmd.cad_document) await openRemoteCadDocument(cmd.cad_document);
+          else if (cmd.page === 'flow' || cmd.step || cmd.run_id) {
+            location.href = '/flow' + (cmd.run_id ? '?run=' + encodeURIComponent(cmd.run_id) : '');
+            return;
+          }
+        }
+      }
+    } catch { /* Ignore transient polling errors. */ }
+  }
+  setTimeout(pollRemoteCommands, 700);
+}
+
 initialize();
+pollRemoteCommands();
 

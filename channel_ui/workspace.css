@@ -193,9 +193,37 @@ html:has(> .flow-workspace) { scrollbar-gutter: auto; }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
   margin: 0 0 10px;
 }
+.studio-head .runtime-popover-head button { background: var(--raised); }
+.studio-head .runtime-popover-head button:hover:enabled { background: var(--accent-tint); }
+.studio-head .runtime-refresh {
+  display: grid;
+  place-items: center;
+  inline-size: 34px;
+  block-size: 34px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: var(--muted);
+}
+.studio-head .runtime-refresh:hover:enabled,
+.studio-head .runtime-refresh:focus-visible {
+  color: var(--accent);
+  border-color: var(--accent-line);
+}
+.studio-head .runtime-refresh:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.studio-head .runtime-refresh[aria-busy="true"] { color: var(--accent); }
+@media (prefers-reduced-motion: no-preference) {
+  .studio-head .runtime-refresh[aria-busy="true"] svg { animation: runtime-refresh-spin 900ms linear infinite; }
+}
+@keyframes runtime-refresh-spin { to { transform: rotate(1turn); } }
+.studio-head .environment-body .commands dt { overflow-wrap: anywhere; }
 .studio-head .work-lamp:hover { background: var(--raised); color: var(--ink); }
 .studio-head .work-lamp::before {
   content: "";

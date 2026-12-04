@@ -46,7 +46,10 @@ def channel_dimensions(operation):
         raise ValueError("입·출구 형식은 옆으로 연장 또는 관통 구멍을 선택하세요.")
     hole = None
     if port == "hole":
-        hole = real_number(operation.get("portDiameter"), "관통 구멍 지름")
+        # Left blank, the hole is as wide as the channel so the header end is a plain round cap
+        # (2026-12-04 user request: a wider hole made a keyhole outline). cad.js shows it as placeholder.
+        diameter = operation.get("portDiameter")
+        hole = channel if diameter is None else real_number(diameter, "관통 구멍 지름")
         # The hole top must not reach the floor of the neighbouring row.
         if hole < MIN_DIMENSION or hole / 2 > pitch - channel / 2 - MIN_DIMENSION:
             raise ValueError("관통 구멍 지름은 옆 줄 채널에 닿지 않도록 (2 × 피치 − 채널 폭)보다 작게 입력하세요.")
@@ -116,8 +119,111 @@ def union_face(faces):
     return face
 
 
+def header_layout(operation, lanes, hole):
+    """Header layout of parallel through-hole plates.
+
+    "staggered" (2026-12-04 user drawing of the lab CNL plate): each lane runs top to bottom, the
+    inlet header only reaches the last lane's first row and the outlet header starts at the first
+    lane's last row, so the two free corner turns use the full plate width; inlet top-right,
+    outlet bottom-left. "full" is the original layout (both headers along the whole height),
+    kept for generator operations saved without this key so earlier projects and runs rebuild
+    the same geometry. The generator form always writes "staggered" (cad.js serpentineInput).
+    """
+    value = operation.get("headerLayout", "full")
+    if value not in ("full", "staggered"):
+        raise ValueError("헤더 배치(headerLayout)는 full 또는 staggered만 지원합니다.")
+    return value if lanes > 1 and hole else "full"
+
+
+def _staggered_plan(width, length, channel, lanes, rows, pitch, margin):
+    """Rows and turns of the staggered layout in the unshifted frame (x from -pitch to width - pitch).
+
+    _plate_x maps this frame to plate coordinates (shift by pitch, then mirror) so the inlet sits
+    top-right as in the drawing.
+    """
+    w = width - 2 * pitch
+    first_y = (length - (rows * lanes - 1) * pitch) / 2
+    last_y = length - first_y
+    in_end = first_y + (rows - 1) * pitch      # inlet header bottom: last lane's first row
+    out_start = last_y - (rows - 1) * pitch    # outlet header top: first lane's last row
+    eps = 1e-9
+    plan = []
+    for lane in range(lanes):
+        top = last_y - lane * rows * pitch
+        ys = [top - row * pitch for row in range(rows)]
+        turns = []
+        for row in range(rows - 1):
+            y = ys[row]
+            side = 1 if row % 2 == 0 else -1
+            # A turn with no header beside it (one rib away at least) reaches the plate edge.
+            free = y - pitch > out_start + eps if side == 1 else y < in_end - eps
+            reach = pitch if free else 0.0
+            cx = (w - margin + reach) if side == 1 else (margin - reach)
+            edge = (w + reach) if side == 1 else -reach
+            turns.append({"y": y, "side": side, "cx": cx, "edge": edge, "free": free})
+        plan.append({"ys": ys, "turns": turns})
+    # Through-holes sit on the header centrelines half a pitch beyond the first and last rows, at the
+    # plate corners as in the drawing; the header ends are rounded to the hole circle (_staggered_channel).
+    return {"w": w, "gap": pitch - channel, "first_y": first_y, "last_y": last_y,
+            "in_end": in_end, "out_start": out_start, "lanes": plan,
+            "in_hole": (-pitch + channel / 2, last_y + pitch / 2),
+            "out_hole": (w + pitch - channel / 2, first_y - pitch / 2)}
+
+
+def _plate_x(width, pitch, x):
+    return width - pitch - x
+
+
+def _staggered_channel(width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole):
+    plan = _staggered_plan(width, length, channel, lanes, rows, pitch, margin)
+    w, gap, half = plan["w"], plan["gap"], channel / 2
+    first_y, last_y = plan["first_y"], plan["last_y"]
+
+    def box(x0, x1, y0, y1):
+        a, b = _plate_x(width, pitch, x0), _plate_x(width, pitch, x1)
+        return rectangle(min(a, b), max(a, b), y0, y1)
+
+    faces = []
+    for lane in plan["lanes"]:
+        ys, turns = lane["ys"], lane["turns"]
+        for row, y in enumerate(ys):
+            start = -gap if row == 0 else turns[row - 1]["cx"]
+            end = w + gap if row == rows - 1 else turns[row]["cx"]
+            faces.append(box(start, end, y - half, y + half))
+        for item in turns:
+            low, cx, side, edge = item["y"] - pitch, item["cx"], item["side"], item["edge"]
+            px, mside = _plate_x(width, pitch, cx), -side
+            if turn == "square":
+                faces.extend([box(cx, edge, low - half, low + half), box(cx, edge, low + pitch - half, low + pitch + half),
+                              box(edge, edge - side * channel, low + half, low + pitch - half)])
+            elif abs(pitch - 2 * radius) < 1e-9:
+                faces.append(annular_turn(px, low + radius, mside, radius, half, -pi / 2, pi / 2))
+            else:
+                faces.extend([annular_turn(px, low + radius, mside, radius, half, -pi / 2, 0),
+                              annular_turn(px, low + pitch - radius, mside, radius, half, 0, pi / 2),
+                              box(cx + side * radius - half, cx + side * radius + half, low + radius, low + pitch - radius)])
+    (ix, iy), (ox, oy) = plan["in_hole"], plan["out_hole"]
+    end = max(half, hole / 2)
+    centers = ((_plate_x(width, pitch, ix), iy), (_plate_x(width, pitch, ox), oy))
+    faces.extend([box(-gap - channel, -gap, plan["in_end"] - half, iy),
+                  box(w + gap, w + gap + channel, oy, plan["out_start"] + half)])
+    solid = BRepPrimAPI_MakePrism(union_face(faces), gp_Vec(0, 0, depth), True).Shape()
+    # Each hole runs up through the channel depth, so the header end is rounded to the hole outline
+    # (2026-12-04 user request); a hole narrower than the channel still gets a channel-wide round end.
+    for x, y in centers:
+        cylinder = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, y, -extension), gp_Dir(0, 0, 1)), end, extension + depth).Shape()
+        fuse = BRepAlgoAPI_Fuse(solid, cylinder)
+        if not fuse.IsDone():
+            raise ValueError("관통 구멍을 유로와 결합하지 못했습니다. 구멍 지름과 연장 길이를 확인하세요.")
+        fuse.SimplifyResult()
+        solid = fuse.Shape()
+    return solid, tuple((x, y, -extension) for x, y in centers)
+
+
 def serpentine_channel(operation):
     width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole = channel_dimensions(operation)
+    if header_layout(operation, lanes, hole) == "staggered":
+        return _staggered_channel(width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole)
     shift = pitch if hole and lanes > 1 else 0
     width -= 2 * shift
     half = channel / 2
@@ -206,9 +312,69 @@ def _arc_points(cx, cy, z, side, radius, start, end, steps=36):
     ]
 
 
+def _staggered_centerline(width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole):
+    plan = _staggered_plan(width, length, channel, lanes, rows, pitch, margin)
+    w, gap, half = plan["w"], plan["gap"], channel / 2
+    first_y, last_y = plan["first_y"], plan["last_y"]
+    z_mid = depth / 2
+    segments = []
+
+    def add(kind, pts, seg_length, s_start, lane=None, role=None, row=None):
+        segments.append({
+            "id": len(segments), "kind": kind, "role": role, "lane": lane, "row": row,
+            "points": [(_plate_x(width, pitch, x), y, z) for x, y, z in pts],
+            "length": float(seg_length), "s_start": float(s_start), "s_end": float(s_start + seg_length),
+        })
+        return segments[-1]["s_end"]
+
+    def turn_down(item):
+        y, cx, side = item["y"], item["cx"], item["side"]
+        if turn == "square":
+            x_turn = item["edge"] - side * half
+            pts = [(cx, y, z_mid), (x_turn, y, z_mid), (x_turn, y - pitch, z_mid), (cx, y - pitch, z_mid)]
+            return pts, 2.0 * abs(x_turn - cx) + pitch
+        if abs(pitch - 2 * radius) < 1e-9:
+            return _arc_points(cx, y - radius, z_mid, side, radius, pi / 2, -pi / 2, steps=48), pi * radius
+        first_arc = _arc_points(cx, y - radius, z_mid, side, radius, pi / 2, 0.0, steps=24)
+        second_arc = _arc_points(cx, y - pitch + radius, z_mid, side, radius, 0.0, -pi / 2, steps=24)
+        return first_arc + second_arc, pi * radius + (pitch - 2 * radius)
+
+    x_in_hdr, x_out_hdr = -gap - half, w + gap + half
+    (_, y_in_hole), (_, y_out_hole) = plan["in_hole"], plan["out_hole"]
+    s0 = add("hole", [(x_in_hdr, y_in_hole, -extension), (x_in_hdr, y_in_hole, z_mid)], extension + z_mid, 0.0, role="inlet")
+    add("header", [(x_in_hdr, y_in_hole, z_mid), (x_in_hdr, plan["in_end"], z_mid)], y_in_hole - plan["in_end"], s0, role="inlet")
+    ends = []
+    for lane, item in enumerate(plan["lanes"]):
+        ys, turns = item["ys"], item["turns"]
+        s = s0 + (y_in_hole - ys[0])
+        for row, y in enumerate(ys):
+            start = x_in_hdr if row == 0 else turns[row - 1]["cx"]
+            end = x_out_hdr if row == rows - 1 else turns[row]["cx"]
+            if abs(end - start) > 1e-12:
+                s = add("straight", [(start, y, z_mid), (end, y, z_mid)], abs(end - start), s, lane=lane, row=row)
+            if row < rows - 1:
+                pts, tlen = turn_down(turns[row])
+                s = add("turn", pts, tlen, s, lane=lane, row=row)
+        ends.append((ys[-1], s))
+    # Common outlet header: the outlet port sits at the longest lane's path distance.
+    s_out_port = max(s + (y_end - y_out_hole) for y_end, s in ends)
+    out_len = plan["out_start"] - y_out_hole
+    add("header", [(x_out_hdr, plan["out_start"], z_mid), (x_out_hdr, y_out_hole, z_mid)], out_len, s_out_port - out_len, role="outlet")
+    total_length = add("hole", [(x_out_hdr, y_out_hole, z_mid), (x_out_hdr, y_out_hole, -extension)],
+                       extension + z_mid, s_out_port, role="outlet")
+    return {
+        "lanes": lanes, "rows": rows, "channel_mm": float(channel), "depth_mm": float(depth),
+        "pitch_mm": float(pitch), "turn": turn, "radius_mm": float(radius) if turn == "curved" else None,
+        "port": "hole", "port_diameter_mm": float(hole), "header_layout": "staggered",
+        "segments": segments, "total_length_mm": float(total_length),
+    }
+
+
 def centerline(operation):
     """Return exact 3D centerline segments (mm) matching serpentine_channel coordinates."""
     width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole = channel_dimensions(operation)
+    if header_layout(operation, lanes, hole) == "staggered":
+        return _staggered_centerline(width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole)
     shift = pitch if hole and lanes > 1 else 0.0
     w = width - 2 * shift
     half = channel / 2

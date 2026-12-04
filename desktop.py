@@ -199,6 +199,32 @@ def remove_webview_dpi_overrides(entries):
             write_log(f"removed WebView2 compatibility override: {name} = {value}")
 
 
+# Marks that the user approved removing the override once. Windows' Program Compatibility
+# Assistant writes the entry back after it is removed (seen 2026-12-05 on the home PC with
+# 0.9.0: deleted, then the 158.0.4370.45 entry reappeared), so a single removal is not enough.
+DPI_FIX_APPROVED = "webview-dpi-fix.json"
+
+
+def clear_dpi_overrides_before_window():
+    """Before every window start, remove the override again if the user approved it once.
+
+    Also forget the remembered browser mode, because the override was the reason the
+    window failed and the window is worth trying again without it.
+    """
+    if not (PROFILE / DPI_FIX_APPROVED).is_file():
+        return False
+    entries = webview_dpi_overrides()
+    if not entries:
+        return False
+    try:
+        remove_webview_dpi_overrides(entries)
+    except OSError as error:
+        write_log(f"could not remove WebView2 compatibility override before the window: {error}")
+        return False
+    (PROFILE / BROWSER_MODE).unlink(missing_ok=True)
+    return True
+
+
 def offer_dpi_fix():
     """Return True when the user approved removing the override and the app was restarted."""
     entries = webview_dpi_overrides()
@@ -222,6 +248,9 @@ def offer_dpi_fix():
         write_log(f"could not remove WebView2 compatibility override: {error}")
         message_box(f"호환성 항목을 지우지 못했습니다.\n{error}\n\n브라우저로 엽니다.", 0x30)
         return False
+    (PROFILE / DPI_FIX_APPROVED).write_text(json.dumps({
+        "approved": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }), encoding="utf-8")
     (PROFILE / BROWSER_MODE).unlink(missing_ok=True)
     subprocess.Popen([sys.executable, *sys.argv], cwd=os.getcwd())
     return True
@@ -279,6 +308,9 @@ def main():
     if not args.browser and focus_open_window(title):
         write_log("window already open for this profile; brought it forward")
         return
+
+    if not args.browser and clear_dpi_overrides_before_window():
+        write_log("removed the WebView2 DPI override again before opening the window")
 
     if args.browser or browser_mode_for(installed_version):
         open_in_browser(url, page)

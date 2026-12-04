@@ -86,6 +86,22 @@ def await_terminal_run(server, run_id):
 
 
 class AppIntegrationTest(unittest.TestCase):
+    def test_runtime_refresh_and_setup_are_safe_in_demo(self):
+        with tempfile.TemporaryDirectory() as temporary, running_server(Path(temporary), demo=True) as server:
+            status, environment = get_json(server, "/api/flow/environment?refresh=1")
+            self.assertEqual(status, 200)
+            self.assertFalse(environment["installed"])
+            self.assertIsNone(environment["solver_setup"])
+            route = "/api/flow/environment/setup"
+            status, _ = get_json(server, route, data=b"{}")
+            self.assertEqual(status, 403)
+            request = Request(server + route, data=b"{}", headers={
+                "Content-Type": "application/json", "Origin": server,
+            })
+            with self.assertRaises(HTTPError) as unavailable:
+                urlopen(request, timeout=5)
+            self.assertEqual(unavailable.exception.code, 404)
+
     def test_run_thumbnail_upload_and_download(self):
         # One small WebP, plus a legacy SVG that must not satisfy the GET.
         image = base64.b64decode("UklGRjgAAABXRUJQVlA4ICwAAADwAQCdASoCAAIAAUAmJaACdLoB+AAETAAA/u+9V/43bjDfgu/33oDeBgAAAA==")
@@ -315,6 +331,30 @@ class DesktopFallbackTest(unittest.TestCase):
             found = desktop.webview_dpi_overrides()
         self.assertEqual(list(found), [values[0][0]])
 
+    def test_dpi_override_is_removed_before_every_window_once_approved(self):
+        # Windows PCA writes the override back after removal, so approval must persist.
+        from unittest import mock
+
+        sys.path.insert(0, str(APP.parent))
+        import desktop
+
+        entries = {r"C:\x\158.0.4370.45\msedgewebview2.exe": "~ HIGHDPIAWARE"}
+        with tempfile.TemporaryDirectory() as folder:
+            original = desktop.PROFILE
+            desktop.PROFILE = Path(folder)
+            try:
+                with mock.patch.object(desktop, "webview_dpi_overrides", return_value=entries), \
+                        mock.patch.object(desktop, "remove_webview_dpi_overrides") as remove:
+                    self.assertFalse(desktop.clear_dpi_overrides_before_window())  # not approved yet
+                    remove.assert_not_called()
+                    (Path(folder) / desktop.DPI_FIX_APPROVED).write_text("{}", encoding="utf-8")
+                    desktop.remember_browser_mode("0.9.0", "0x8007139F")
+                    self.assertTrue(desktop.clear_dpi_overrides_before_window())
+                    remove.assert_called_once_with(entries)
+                    self.assertFalse(desktop.browser_mode_for("0.9.0"))  # the window is tried again
+            finally:
+                desktop.PROFILE = original
+
     def test_mesh_stage_progress_snappy_and_gmsh(self):
         sys.path.insert(0, str(APP.parent))
         import app
@@ -409,6 +449,16 @@ class DesktopFallbackTest(unittest.TestCase):
                 status, caught_up = get_json(server, "/api/flow/ui-command?after=1")
                 self.assertEqual((status, caught_up), (200, {"seq": 1, "commands": []}))
                 bad_status, _ = get_json(server, "/api/flow/ui-command", data=json.dumps({}).encode("utf-8"))
+                self.assertEqual(bad_status, 400)
+                # A CAD work document can be pushed to the window; malformed ones are refused.
+                doc = {"version": 1, "operations": [{"type": "serpentine", "width": 10}]}
+                status, posted = get_json(server, "/api/flow/ui-command", data=json.dumps({
+                    "page": "cad", "cad_document": doc}).encode("utf-8"))
+                self.assertEqual((status, posted["seq"]), (200, 2))
+                status, pending = get_json(server, "/api/flow/ui-command?after=1")
+                self.assertEqual(pending["commands"][0]["command"]["cad_document"], doc)
+                bad_status, _ = get_json(server, "/api/flow/ui-command", data=json.dumps({
+                    "cad_document": {"version": 2, "operations": []}}).encode("utf-8"))
                 self.assertEqual(bad_status, 400)
 
 

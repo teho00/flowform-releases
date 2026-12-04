@@ -121,6 +121,40 @@ class CadIntegrationTest(unittest.TestCase):
         # Total path: 2 holes (2.5) + inlet+outlet header sum (11.0) + lane (26.3) = 39.8 mm.
         self.assertAlmostEqual(cnl["total_length_mm"], 2 * 1.25 + 11.0 + 26.3, places=6)
 
+    def test_serpentine_staggered_headers(self):
+        import cad_serpentine
+
+        # Lab CNL plate drawing (2026-12-04): pitch 1.05 mm, square 0.525 mm channel, staggered headers.
+        plate = {"type": "serpentine", "width": 10, "length": 10, "channel": 0.525, "rib": 0.525,
+                 "depth": 0.525, "extension": 1.0, "parallel": 3, "turn": "square", "port": "hole",
+                 "portDiameter": None, "headerLayout": "staggered"}
+        cl = cad_serpentine.centerline(plate)
+        self.assertEqual((cl["lanes"], cl["rows"], cl["header_layout"]), (3, 3, "staggered"))
+        holes = [s for s in cl["segments"] if s["kind"] == "hole"]
+        # Inlet top-right, outlet bottom-left on the header centrelines, half a pitch beyond the first and
+        # last rows at the plate corners as in the drawing; the headers run to the hole centres.
+        self.assertEqual([[round(v, 6) for v in s["points"][0][:2]] for s in holes], [[9.7375, 9.725], [0.2625, 0.275]])
+        self.assertEqual(cl["port_diameter_mm"], 0.525)
+        headers = [round(s["length"], 6) for s in cl["segments"] if s["kind"] == "header"]
+        self.assertEqual(headers, [6.825, 6.825])
+        # The header ends rounded to the hole outline still make one valid solid.
+        import cad_model
+        shape, _ = cad_serpentine.serpentine_channel(plate)
+        cad_model.require_solid(shape, "invalid")
+        self.assertEqual(len(cad_model.solids_of(shape)), 1)
+        # Only the first lane's first turn and the last lane's second turn reach the plate edge: their two
+        # neighbouring straights are one pitch longer (8.95 and 7.375 mm instead of 7.9 and 6.325 mm).
+        turns = [s for s in cl["segments"] if s["kind"] == "turn"]
+        self.assertEqual([round(s["length"], 6) for s in turns], [2.1] * 6)
+        straights = [round(s["length"], 6) for s in cl["segments"] if s["kind"] == "straight"]
+        self.assertEqual(straights, [8.95, 7.375, 7.9, 7.9, 6.325, 7.9, 7.9, 7.375, 8.95])
+        lanes = [sum(s["length"] for s in cl["segments"] if s["lane"] == lane) for lane in range(3)]
+        for value, expected in zip(lanes, (28.425, 26.325, 28.425)):
+            self.assertAlmostEqual(value, expected, places=6)
+        # Without the key, saved operations keep the original full-height headers (inlet top-left).
+        legacy = cad_serpentine.centerline({**{key: value for key, value in plate.items() if key != "headerLayout"}, "portDiameter": 0.6})
+        self.assertAlmostEqual(legacy["segments"][0]["points"][0][0], 0.3, places=6)
+
     def assert_bounds(self, mesh, expected):
         for value, target in zip(mesh["bounds"], expected, strict=True):
             self.assertAlmostEqual(value, target, delta=1e-5)

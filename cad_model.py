@@ -160,7 +160,7 @@ def revision(document):
 
 _SERPENTINE_KEYS = (
     "type", "width", "length", "channel", "rib", "depth", "extension",
-    "parallel", "turn", "radius", "port", "portDiameter",
+    "parallel", "turn", "radius", "port", "portDiameter", "headerLayout",
 )
 
 

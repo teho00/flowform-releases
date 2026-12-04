@@ -67,7 +67,7 @@ FlowForm
 | 모서리 투영, 면 숨기기 | ✅ | | |
 | STEP 가져오기·내보내기 | ✅ | 4 MiB 이하 닫힌 솔리드 | `cad_model.py` |
 | 유체 체적: 절삭으로 만들기, 내부 공간 추출(개구부 선택), 스케치 돌출 차집합(부품 제외) | ✅ | 하나의 연결된 체적. 여러 공간으로 나뉘면 연결 성분 하나를 명시적으로 선택 (`domainSubtract`) | `cad_model.py`, `channel_ui/cad.js`, `test_cad.py`, `test_imported_cavity.py` |
-| PEMFC 사행 유로 생성기 | ✅ | 기본 10 × 10 mm 단일 사행 5줄. 직각·곡률, 병렬 헤더, 치수 재편집과 자동 입·출구 | `cad_serpentine.py`, README PEMFC 사행 유로 생성과 검증 |
+| PEMFC 사행 유로 생성기 | ✅ | 기본 10 × 10 mm 단일 사행 5줄. 직각·곡률, 병렬 헤더(CNL 판 그림 배치: 필요한 길이의 헤더, 2026-12-04), 치수 재편집과 자동 입·출구 | `cad_serpentine.py`, README PEMFC 사행 유로 생성과 검증 |
 | 평행 유로(Parallel, U·Z형 매니폴드) 생성 | ⏳26 | 2026-12-02 사용자 논의. 압력강하 최소, 채널별 유량 불균일 비교용. 사행 생성기에 매니폴드 + 직선 채널 입력을 더하면 됨 | `cad_serpentine.py` |
 | 💡 깍지형 유로(Interdigitated) | 💡 | 2026-12-02 사용자 논의. 입·출구 채널이 막혀 가스가 리브 밑 GDL로 강제 통과 → GDL 다공층과 함께 풀어야 의미. 지금 GDL은 축 정렬 판 하나만 | `cfd_case.write_gdl` |
 | 💡 핀·격자형(Pin/Grid), 나선형(Spiral) 유로 | 💡 | 2026-12-02 사용자 논의. 핀형은 정체 구역·물 고임 비교용 | |
@@ -147,6 +147,7 @@ FlowForm
 |---|---|---|---|
 | Windows 창(WebView2), 실패 시 브라우저 전환, DPI 항목 처리 | ✅ | | `desktop.py` |
 | 온라인 통합 설치판(WebView2·WSL·Ubuntu·OpenFOAM·GPU) | ✅ | 최신 공개 v0.8.0 | `installer/` · installer/README |
+| 설치판 메쉬·솔버 상태와 누락 항목 설치 | ✅ | 상태 재검사, OpenFOAM·CUDA 설치 도우미, Gmsh 복구 링크 | `app.py`, `channel_ui/flow.js` |
 | 서명된 업데이트 채널 | ✅ | v0.3.3 이하는 설치 파일 직접 실행 | `installer/update_client.py` |
 | 오프라인 통합 설치판 | 🟡 | 0.4.4, 연구실 내부용. WSL 없는 PC 검증 대기(보류 C1) | |
 | Windows 코드 서명(Authenticode) | 💡 | 인증서 없음 | |

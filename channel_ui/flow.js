@@ -377,6 +377,7 @@ function defaultComputeBackend() {
 }
 
 function showEnvironment(value) {
+  const previousBackend = environment && byId('compute-backend').value;
   environment = value;
   for (const prefix of ['', 'saved-']) {
     byId(prefix + 'compute-backend').options[1].disabled = !value.gpu_pressure_ready;
@@ -385,8 +386,10 @@ function showEnvironment(value) {
     byId(prefix + 'save-mode').querySelector('option[value="video"]').disabled = !value.contour_save_count;
     countOption.textContent = value.contour_save_count ? 'By Count (저장 개수)' : '저장 개수 · 서비스 재시작 후 사용';
   }
-  const remembered = restoredBackend === 'cpu' || (restoredBackend === 'gpu-pressure' && value.gpu_pressure_ready);
-  byId('compute-backend').value = gdlEnabled() ? 'cpu' : remembered ? restoredBackend : defaultComputeBackend();
+  const backend = previousBackend || restoredBackend;
+  const usable = backend === 'cpu' || (backend === 'gpu-pressure' && value.gpu_pressure_ready);
+  byId('compute-backend').value = gdlEnabled() ? 'cpu' : usable ? backend : defaultComputeBackend();
+  if (!value.gpu_pressure_ready) byId('saved-compute-backend').value = 'cpu';
   updateGdlNote();
   const {ready, version, commands, mesh_ready: meshReady} = value;
   const solverReady = canRunSolver();
@@ -395,6 +398,12 @@ function showEnvironment(value) {
   badge(byId('environment-badge'), label, solverReady ? 'success' : 'warning');
   byId('environment-caption').textContent = ready ? '메쉬와 솔버 사용 가능'
     : solverReady ? '저장된 메쉬로 해석 가능' : '환경 세부 정보';
+  const setup = byId('environment-setup');
+  setup.hidden = !value.solver_setup || (solverReady && (!value.solver_setup.gpu || value.gpu_pressure_ready));
+  setup.textContent = solverReady ? 'CUDA 압력 가속 설치' : 'OpenFOAM 설치 도우미 열기';
+  const gmshInstall = byId('environment-gmsh-install');
+  gmshInstall.hidden = !value.installed || meshReady;
+  byId('environment-actions').hidden = setup.hidden && gmshInstall.hidden;
   const rows = [
     ['Gmsh', meshReady ? '사용 가능' : '미준비'],
     ['CUDA 압력 가속', value.gpu_pressure_ready ? '사용 가능' : '미준비'],
@@ -412,6 +421,47 @@ function showEnvironment(value) {
   list.hidden = !problems.length;
   for (const prefix of ['', 'saved-']) updateEstimate(prefix);
   refreshButtons();
+}
+
+function environmentFeedback(message) {
+  const feedback = byId('environment-feedback');
+  feedback.textContent = message;
+  feedback.hidden = !message;
+}
+
+async function refreshEnvironment(refresh = false) {
+  const button = byId('environment-refresh');
+  if (button.disabled) return;
+  button.disabled = true;
+  if (refresh) {
+    button.setAttribute('aria-busy', 'true');
+    environmentFeedback('메쉬와 솔버 상태를 다시 확인하는 중입니다.');
+  }
+  try {
+    const value = await request('/api/flow/environment' + (refresh ? '?refresh=1' : ''));
+    showEnvironment(value);
+    environmentFeedback(refresh ? (value.solver_setup?.restart_needed
+      ? '설치 설정이 바뀌었습니다. FlowForm을 완전히 닫았다가 다시 열어 적용하세요.'
+      : '실행 환경을 새로 확인했습니다.') : '');
+  } catch (error) {
+    environmentFeedback('실행 환경을 확인하지 못했습니다. 새로고침으로 다시 시도하세요. ' + error.message);
+  } finally {
+    button.removeAttribute('aria-busy');
+    button.disabled = false;
+  }
+}
+
+async function openSolverSetup() {
+  const button = byId('environment-setup');
+  button.disabled = true;
+  try {
+    await request('/api/flow/environment/setup', {});
+    environmentFeedback('설치 도우미 창의 안내를 따르세요. 설치가 끝나면 새로고침을 누르세요.');
+  } catch (error) {
+    environmentFeedback(error.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function faceLabel(face) {
@@ -4880,12 +4930,22 @@ function applyUiCommand(cmd) {
     }
   }
   if (cmd.scroll_to) byId(cmd.scroll_to)?.scrollIntoView({behavior: 'smooth', block: 'start'});
+  // CAD commands: the 3D CAD page opens a pending document as an undoable edit (cad.js remoteCadDocument).
+  if (cmd.cad_document) {
+    try { localStorage.setItem('flowform-remote-cad-document', JSON.stringify(cmd.cad_document)); } catch { /* Ignore. */ }
+  }
+  if (cmd.cad_document || cmd.page === 'cad') {
+    location.href = '/cad';
+    return;
+  }
   reportUiState();
 }
 
 let lastUiCmdSeq = null;
 async function pollUiCommands() {
-  if (!document.hidden) {
+  // Take the starting seq at load even while minimized; otherwise a command sent before the window
+  // is first shown becomes the baseline and is skipped.
+  if (!document.hidden || lastUiCmdSeq === null) {
     try {
       const after = lastUiCmdSeq === null ? 0 : lastUiCmdSeq;
       const data = await request('/api/flow/ui-command?after=' + after);
@@ -4900,7 +4960,9 @@ async function pollUiCommands() {
   setTimeout(pollUiCommands, 700);
 }
 
-request('/api/flow/environment').then(showEnvironment).catch((error) => notice('request-error', error.message));
+byId('environment-refresh').addEventListener('click', () => refreshEnvironment(true));
+byId('environment-setup').addEventListener('click', openSolverSetup);
+refreshEnvironment();
 refresh();
 reportUiState();
 pollUiCommands();

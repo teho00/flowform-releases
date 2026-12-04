@@ -146,9 +146,11 @@ def wsl_distribution_args():
     return ["--distribution", distribution] if distribution else []
 
 
-def wsl_solver():
-    """Discover the WSL solver once it has responded successfully."""
+def wsl_solver(*, refresh=False):
+    """Reuse a successful probe unless the user asks for a live check."""
     global _wsl_environment
+    if refresh:
+        _wsl_environment = None
     if _wsl_environment is not None:
         return _wsl_environment
     wsl = shutil.which("wsl.exe")
@@ -161,7 +163,7 @@ def wsl_solver():
     profile = Path(installed_profile) if installed_profile else (
         Path(local_app_data) / "FlowForm" if local_app_data else None
     )
-    if profile is not None and os.environ.get("FLOWFORM_WSL_DISTRO") in (None, "Ubuntu-24.04"):
+    if not refresh and profile is not None and os.environ.get("FLOWFORM_WSL_DISTRO") in (None, "Ubuntu-24.04"):
         gpu_ready = (profile / "openfoam14-gpu.ready").is_file()
         cpu_ready = installed_profile and (profile / "openfoam14-cpu.ready").is_file()
         if gpu_ready or cpu_ready:
@@ -192,7 +194,9 @@ def wsl_solver():
     return _wsl_environment
 
 
-def environment(demo):
+def environment(demo, *, refresh=False):
+    if refresh:
+        gmsh_available.cache_clear()
     version = os.environ.get("WM_PROJECT_VERSION") or None
     commands = {name: shutil.which(name) for name in COMMANDS}
     mesh_problems = [] if gmsh_available() else [
@@ -207,7 +211,7 @@ def environment(demo):
     gpu_ready = False
     backend = "native" if not solver_problems else None
     if backend is None and os.name == "nt" and not demo:
-        wsl_environment = wsl_solver()
+        wsl_environment = wsl_solver(refresh=refresh) if refresh else wsl_solver()
         if wsl_environment is not None:
             commands, gpu_ready = wsl_environment
             backend, version = "wsl", "14"
