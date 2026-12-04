@@ -254,8 +254,16 @@ class RuntimeSetupTest(unittest.TestCase):
 
     def test_fluid_presets_are_accepted_and_unknown_ones_rejected(self):
         body = {"mode": "steady", "rho": 1.3, "mu": 2e-5, "inlet_speed_m_s": 1, "outlet_pressure_pa": 0}
-        for fluid in ("oxygen", "nitrogen", "helium", "carbon_dioxide", "custom"):
+        for fluid in ("oxygen", "humidified_hydrogen", "humidified_oxygen", "nitrogen", "helium", "carbon_dioxide", "custom"):
             self.assertEqual(flow_setup.parse_conditions({**body, "fluid": fluid})["fluid"], fluid)
+        humid = flow_setup.parse_conditions({
+            **body, "fluid": "humidified_oxygen", "temperature_c": 80, "reference_pressure_kpa": 101.325,
+            "humidifier_temperature_c": 86, "vapor_mole_fraction": 0.468, "inlet_flow_basis": "dry",
+        })
+        self.assertEqual((humid["humidifier_temperature_c"], humid["inlet_flow_basis"]), (86.0, "dry"))
+        self.assertAlmostEqual(humid["vapor_mole_fraction"], 0.468)
+        with self.assertRaisesRegex(ValueError, "유량 기준"):
+            flow_setup.parse_conditions({**body, "fluid": "humidified_oxygen", "inlet_flow_basis": "invalid"})
         with self.assertRaisesRegex(ValueError, "유체 종류"):
             flow_setup.parse_conditions({**body, "fluid": "argon"})
 
@@ -433,3 +441,61 @@ class RuntimeSetupTest(unittest.TestCase):
             flow_setup.parse({**base, "freestream_refs": ["face-bottom"]})
         with self.assertRaisesRegex(ValueError, "입구·출구와 다른"):
             flow_setup.parse({**base, "moving_ground_refs": ["face-out"]})
+
+    def test_path_pressure_synthetic_decomposition(self):
+        import cad_serpentine
+        import path_pressure
+
+        op = {"type": "serpentine", "width": 10, "length": 10, "channel": 0.5, "rib": 0.6,
+              "depth": 0.5, "extension": 1.0, "parallel": 1, "turn": "curved", "radius": 0.55,
+              "port": "hole", "portDiameter": 0.6}
+        cl = cad_serpentine.centerline(op)
+        g_true = 50.0        # Pa/mm
+        turn_step = 200.0    # Pa excess per 180-deg turn
+        inlet_drop = 300.0   # Pa across inlet hole
+        outlet_drop = 150.0  # Pa across outlet hole
+
+        # Build synthetic cell centers along every segment with exact known p(s).
+        centers = []
+        pressures = []
+        p_cur = 10_000.0
+        p_inlet = p_cur
+        for seg in cl["segments"]:
+            pts = seg["points"]
+            n_sub = max(1, len(pts) - 1)
+            samples_per_sub = max(2, int(round(seg["length"] / (0.05 * n_sub))))
+            cum_frac = 0.0
+            raw_lens = [sum((pts[i + 1][k] - pts[i][k]) ** 2 for k in range(3)) ** 0.5 for i in range(n_sub)]
+            raw_tot = sum(raw_lens) or 1.0
+            seg_drop = (inlet_drop if seg["kind"] == "hole" and seg["role"] == "inlet"
+                        else outlet_drop if seg["kind"] == "hole" and seg["role"] == "outlet"
+                        else g_true * seg["length"] + (turn_step if seg["kind"] == "turn" else 0.0))
+            for i in range(n_sub):
+                a, b = pts[i], pts[i + 1]
+                f_len = raw_lens[i] / raw_tot
+                for j in range(samples_per_sub):
+                    u = (j + 0.5) / samples_per_sub
+                    centers.append([a[k] + u * (b[k] - a[k]) for k in range(3)])
+                    pressures.append(p_cur - seg_drop * (cum_frac + u * f_len))
+                cum_frac += f_len
+            p_cur -= seg_drop
+        p_outlet = p_cur
+
+        res = path_pressure.analyze_field(
+            centers, pressures, op,
+            rho=0.88, mu=1.8e-5, flow_m3_s=6.25e-6, mesh_size_mm=0.05,
+            dp_total_pa=p_inlet - p_outlet, p_inlet_pa=p_inlet, p_outlet_pa=p_outlet,
+        )
+        b = res["breakdown"]
+        self.assertTrue(res["supported"])
+        self.assertAlmostEqual(b["mean_gradient_pa_mm"], g_true, delta=0.5)
+        self.assertAlmostEqual(b["turn_loss_pa"], 8 * turn_step, delta=5.0)
+        self.assertAlmostEqual(b["inlet_loss_pa"], inlet_drop, delta=5.0)
+        self.assertAlmostEqual(b["outlet_loss_pa"], outlet_drop, delta=5.0)
+        expected_k = turn_step / (0.5 * 0.88 * b["channel_velocity_m_s"] ** 2)
+        self.assertAlmostEqual(b["mean_turn_k"], expected_k, delta=0.05)
+        # The contour overlay path covers the whole centerline from s = 0 to the outlet.
+        path = res["path"]
+        self.assertEqual(path[0]["s_start_mm"], 0.0)
+        self.assertAlmostEqual(path[-1]["s_end_mm"], cl["total_length_mm"], places=3)
+        self.assertTrue(all(len(seg["points_mm"]) >= 2 for seg in path))

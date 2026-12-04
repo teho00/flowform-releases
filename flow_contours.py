@@ -11,7 +11,7 @@ import numpy as np
 
 import cfd_case
 from cfd_mesh import MAX_CELLS
-from mesh_preview import PreviewSample, SECTION_LIMIT, cut_polygon
+from mesh_preview import PreviewSample, SECTION_LIMIT, cell_section_index, cut_polygon
 
 
 @dataclass(frozen=True)
@@ -32,15 +32,16 @@ class Field:
 
 
 FIELDS = {
-    "pressure": Field("p", "scalar", "Pa", to_pa=True),
-    "total_pressure": None,  # p + ½ρ|U|², built from pressure and speed.
+    "total_pressure": None,    # p + ½ρ|U|², built from pressure and speed.
     "speed": Field("U", "vector", "m/s", "magnitude"),
+    "dynamic_pressure": None,  # ½ρ|U|², built from speed.
     "ux": Field("U", "vector", "m/s", 0),
     "uy": Field("U", "vector", "m/s", 1),
     "uz": Field("U", "vector", "m/s", 2),
     # Vorticity and Q are also saved by the transient solver at each write time.
     "vorticity": Field("vorticity", "vector", "1/s", "magnitude", percentile_scale=True),
     "q": Field("Q", "scalar", "1/s²", percentile_scale=True),
+    "pressure": Field("p", "scalar", "Pa", to_pa=True),
     "wall_shear": Field("wallShearStress", "vector", "Pa", "magnitude", to_pa=True, surface_only=True),
 }
 UNITS = {name: ("Pa" if spec is None else spec.unit) for name, spec in FIELDS.items()}
@@ -49,7 +50,7 @@ BASE_FIELDS = ("pressure", "speed")
 # The channel–GDL contact patches are mostly an internal coupled interface:
 # their wall-type values (e.g. wall shear 20× the real walls) are not shown.
 INTERFACE_PATCHES = frozenset(("channelCouple", "gdlCouple"))
-SURFACE_LIMIT = 46_000
+SURFACE_LIMIT = 180_000
 
 
 @lru_cache(maxsize=32)
@@ -128,6 +129,7 @@ class MeshGeometry:
     neighbours: list
     patches: dict
     cells: int
+    section_index: object = None
 
 
 @dataclass
@@ -293,6 +295,12 @@ def field_data(mesh, name):
             mesh.loaded[name] = ([a + dynamic * b * b for a, b in zip(p, u)],
                                  {patch: [a + dynamic * b * b for a, b in zip(p_wall[patch], u_wall[patch])]
                                   for patch in p_wall})
+        elif name == "dynamic_pressure":
+            u, u_wall = field_data(mesh, "speed")
+            dynamic = 0.5 * mesh.rho
+            mesh.loaded[name] = ([dynamic * b * b for b in u],
+                                 {patch: [dynamic * b * b for b in values]
+                                  for patch, values in u_wall.items()})
         else:
             mesh.loaded[name] = read_field(mesh.time, FIELDS[name], mesh.cells, mesh.rho, mesh.patches, mesh.owners)
     return mesh.loaded[name]
@@ -301,8 +309,11 @@ def field_data(mesh, name):
 def available_fields(time):
     """Contour quantities a solved time folder can show."""
     present = {spec.file for spec in FIELDS.values() if spec and field_path(time, spec.file).is_file()}
-    return [name for name, spec in FIELDS.items() if (spec.file if spec else "p") in present
-            and (spec is not None or "U" in present)]
+    return [
+        name for name, spec in FIELDS.items()
+        if (spec.file in present if spec is not None
+            else ("U" in present and (name != "total_pressure" or "p" in present)))
+    ]
 
 
 MESH_FILES = ("points", "faces", "owner", "neighbour", "boundary")
@@ -401,19 +412,24 @@ def section_samples(mesh, field, axis, position):
     return Samples([(polygon, values[cell]) for polygon, cell in layout.items], layout.count, layout.truncated)
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def section_layout(mesh, axis, position):
+    if mesh.section_index is None:
+        mesh.section_index = cell_section_index(mesh.points, mesh.faces, mesh.owners, mesh.neighbours, mesh.cells)
+    by_cell, cell_min, cell_max = mesh.section_index
     samples = PreviewSample(SECTION_LIMIT)
     delta = mesh.bounds[axis + 3] - mesh.bounds[axis]
     epsilon = max(delta * 1e-12, math.ulp(position) * 8)
-    offsets = [point[axis] - position for point in mesh.points]
-    offsets = [offset if abs(offset) > epsilon else 0 for offset in offsets]
+    candidates = np.flatnonzero((cell_min[:, axis] <= position + epsilon) & (cell_max[:, axis] >= position - epsilon))
+    offsets = {}
     coplanar = set()
-    for value, faces in enumerate(cell_faces(mesh, mesh.cells)):
-        nodes = {node for face in faces for node in face}
-        if not nodes or min(offsets[node] for node in nodes) > 0 or max(offsets[node] for node in nodes) < 0:
-            continue
+    for value in candidates.tolist():
+        faces = by_cell[value]
         nodes, edges = cell_edges(faces)
+        for node in nodes:
+            if node not in offsets:
+                off = mesh.points[node][axis] - position
+                offsets[node] = off if abs(off) > epsilon else 0.0
         polygon = cut_polygon(nodes, edges, mesh.points, offsets, axis, position, epsilon)
         if polygon is None:
             continue

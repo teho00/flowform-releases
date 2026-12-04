@@ -80,6 +80,47 @@ class CadIntegrationTest(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertIn("곡률 반경", response["error"])
 
+    def test_serpentine_centerline_lengths(self):
+        import cad_serpentine
+
+        base = {"type": "serpentine", "width": 10, "length": 10, "channel": 0.5, "rib": 0.6,
+                "depth": 0.5, "extension": 1.0, "parallel": 1, "port": "hole", "portDiameter": 0.6}
+        # Single serpentine: 9 rows, pitch 1.1, margin 0.8, hole inset 0.3, hole len 1.25.
+        sq = cad_serpentine.centerline({**base, "turn": "square"})
+        self.assertEqual((sq["lanes"], sq["rows"]), (1, 9))
+        sq_turns = [s for s in sq["segments"] if s["kind"] == "turn"]
+        self.assertEqual(len(sq_turns), 8)
+        for seg in sq_turns:
+            self.assertAlmostEqual(seg["length"], 2.2, places=6)
+        sq_straights = [s for s in sq["segments"] if s["kind"] == "straight"]
+        self.assertEqual(len(sq_straights), 9)
+        # First & last straight: 10 - 0.8 - 0.3 = 8.9 mm; 7 interior straights: 10 - 1.6 = 8.4 mm.
+        self.assertAlmostEqual(sum(s["length"] for s in sq_straights), 2 * 8.9 + 7 * 8.4, places=6)
+        self.assertAlmostEqual(sq["total_length_mm"], 2 * 1.25 + 2 * 8.9 + 7 * 8.4 + 8 * 2.2, places=6)
+
+        cv = cad_serpentine.centerline({**base, "turn": "curved", "radius": 0.55})
+        cv_turns = [s for s in cv["segments"] if s["kind"] == "turn"]
+        self.assertEqual(len(cv_turns), 8)
+        for seg in cv_turns:
+            self.assertAlmostEqual(seg["length"], math.pi * 0.55, places=6)
+        self.assertAlmostEqual(cv["total_length_mm"], 2 * 1.25 + 2 * 8.9 + 7 * 8.4 + 8 * math.pi * 0.55, places=6)
+
+        # CNL 3-lane through-hole: shift = 1.1, headers at x = 0.25 and 9.75, holes at (0.3, 9.4) and (9.7, 0.6).
+        cnl = cad_serpentine.centerline({**base, "turn": "square", "parallel": 3})
+        self.assertEqual((cnl["lanes"], cnl["rows"]), (3, 3))
+        holes = [s for s in cnl["segments"] if s["kind"] == "hole"]
+        self.assertEqual(len(holes), 2)
+        self.assertAlmostEqual(holes[0]["points"][0][0], 0.3, places=6)
+        self.assertAlmostEqual(holes[0]["points"][0][1], 9.4, places=6)
+        self.assertAlmostEqual(holes[1]["points"][0][0], 9.7, places=6)
+        self.assertAlmostEqual(holes[1]["points"][0][1], 0.6, places=6)
+        # Every lane has 3 straights (7.85 + 6.2 + 7.85 = 21.9 mm) + 2 square turns (4.4 mm) = 26.3 mm.
+        for lane in range(3):
+            lane_segs = [s for s in cnl["segments"] if s["lane"] == lane]
+            self.assertAlmostEqual(sum(s["length"] for s in lane_segs), 2 * (7.0 + 0.85) + 6.2 + 2 * 2.2, places=6)
+        # Total path: 2 holes (2.5) + inlet+outlet header sum (11.0) + lane (26.3) = 39.8 mm.
+        self.assertAlmostEqual(cnl["total_length_mm"], 2 * 1.25 + 11.0 + 26.3, places=6)
+
     def assert_bounds(self, mesh, expected):
         for value, target in zip(mesh["bounds"], expected, strict=True):
             self.assertAlmostEqual(value, target, delta=1e-5)

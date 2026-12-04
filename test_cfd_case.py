@@ -254,8 +254,10 @@ class CfdCaseTests(unittest.TestCase):
         self.fixture("5")
         time = self.case / "5"
         self.assertEqual(flow_contours.available_fields(time),
-                         ["pressure", "total_pressure", "speed", "ux", "uy", "uz"])
+                         ["total_pressure", "speed", "dynamic_pressure", "ux", "uy", "uz", "pressure"])
         mesh = flow_contours.load(self.case, "5", 2.0, 2)
+        # Dynamic pressure ½ρ|U|²: (25) and (144) with ρ = 2.
+        self.assertEqual(flow_contours.field_data(mesh, "dynamic_pressure")[0], [25.0, 144.0])
         # Total pressure p·ρ + ½ρ|U|²: (4·2 + 25) and (10·2 + 144) with ρ = 2.
         self.assertEqual(flow_contours.field_data(mesh, "total_pressure")[0], [33.0, 164.0])
         self.assertEqual(flow_contours.field_data(mesh, "uz")[0], [0.0, -12.0])

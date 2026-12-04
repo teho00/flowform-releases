@@ -2886,6 +2886,8 @@ window.addEventListener('keydown', (event) => {
 async function initialize() {
   try {
     viewport = createViewport(byId('cad-canvas'), {
+      captureName: 'CAD', captureEmpty: true,
+      captureDetails: () => ({title: '3D CAD', lines: [documentState.projectName?.trim() || 'CAD 프로젝트']}),
       onPick, onSketch, onDepthChange, onDepthCancel, onDepthCommit,
       onSketchCreate, onSketchEdit, previewSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany,
       onSketchToolPick, onDomainComponentPick: selectDomainSubtractComponent, onFillet,

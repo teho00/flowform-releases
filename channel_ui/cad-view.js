@@ -70,12 +70,30 @@ export function formatDisplayNumber(value) {
   return `${Number(mantissa)}e${power < 0 ? '-' : '+'}${String(Math.abs(power)).padStart(2, '0')}`;
 }
 
+export function captureLength(value) {
+  const magnitude = Math.abs(value);
+  const [factor, unit] = magnitude >= 1000 ? [1000, 'm']
+    : magnitude >= 10 ? [10, 'cm']
+      : magnitude >= 1 || magnitude === 0 ? [1, 'mm']
+        : magnitude >= 0.001 ? [0.001, 'µm'] : [0.000001, 'nm'];
+  return formatDisplayNumber(value / factor) + ' ' + unit;
+}
+
 export const formatCount = value => Number.isFinite(value) ? COUNTS.format(value) : '—';
 
 // Section slider (0..max fraction of the model extent) with a mm entry in place of
 // the read-only position label. A typed value is kept exactly until the slider
 // moves or the axis/extent changes; apply() redraws after an entry is committed.
 // CAD (cad.js), fluid domain and mesh (flow.js) and contour (contour-view.js) use it.
+function niceSectionStep(span) {
+  if (!Number.isFinite(span) || span <= 0) return 0.01;
+  const raw = span / 50;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const norm = raw / mag;
+  const nice = norm < 1.5 ? 1 : norm < 3.5 ? 2 : norm < 7.5 ? 5 : 10;
+  return Number((nice * mag).toPrecision(2));
+}
+
 export function sectionEntry(slider, holder, apply) {
   holder.replaceChildren();
   holder.classList.add('section-entry');
@@ -91,31 +109,39 @@ export function sectionEntry(slider, holder, apply) {
   const coordinate = () => valid() ? typed.value : range.low + fraction() * (range.high - range.low);
   const tidy = value => Math.abs(value) < 1e-9 ? 0 : value;
   let label = '';
-  function show(axis, low, high) {
-    range = {axis, low, high};
-    const value = tidy(coordinate());
-    label = axis + ' = ' + formatDisplayNumber(value) + ' mm';
-    name.textContent = axis + ' =';
-    input.min = String(Number(low.toPrecision(6)));
-    input.max = String(Number(high.toPrecision(6)));
-    input.title = formatDisplayNumber(tidy(low)) + ' ~ ' + formatDisplayNumber(tidy(high)) + ' mm';
-    if (document.activeElement !== input) input.value = valid() ? typed.text : String(Number(value.toPrecision(4)));
-    slider.setAttribute('aria-valuetext', label);
-    return label;
-  }
-  input.addEventListener('change', () => {
-    const value = input.valueAsNumber;
+  let stepSize = 0.01;
+  function commitValue(value) {
     if (!range || !Number.isFinite(value)) { if (range) show(range.axis, range.low, range.high); return; }
-    const clamped = Math.min(range.high, Math.max(range.low, value));
+    const clamped = Math.min(range.high, Math.max(range.low, tidy(value)));
     const span = range.high - range.low;
     const exact = span > 0 ? (clamped - range.low) / span : 0.5;
     slider.value = String(Math.round(exact * Number(slider.max)));
     typed = {value: clamped, text: String(Number(clamped.toPrecision(6))), fraction: exact, slider: slider.value, key: key()};
     input.value = typed.text;
     apply();
-  });
+  }
+  function show(axis, low, high) {
+    range = {axis, low, high};
+    stepSize = niceSectionStep(high - low);
+    const value = tidy(coordinate());
+    label = axis + ' = ' + formatDisplayNumber(value) + ' mm';
+    name.textContent = axis + ' =';
+    input.min = String(Number(low.toPrecision(6)));
+    input.max = String(Number(high.toPrecision(6)));
+    input.step = String(stepSize);
+    input.title = formatDisplayNumber(tidy(low)) + ' ~ ' + formatDisplayNumber(tidy(high)) + ' mm (증감 ' + formatDisplayNumber(stepSize) + ' mm)';
+    if (document.activeElement !== input) input.value = valid() ? typed.text : String(Number(value.toPrecision(4)));
+    slider.setAttribute('aria-valuetext', label);
+    return label;
+  }
+  input.addEventListener('change', () => commitValue(input.valueAsNumber));
   input.addEventListener('keydown', event => {
     if (event.key === 'Escape' && range) { input.blur(); show(range.axis, range.low, range.high); }
+    else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && range) {
+      event.preventDefault();
+      const current = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : coordinate();
+      commitValue(current + (event.key === 'ArrowUp' ? stepSize : -stepSize));
+    }
     event.stopPropagation();  // keep CAD shortcuts (Esc, H, digits) out of the field
   });
   return {fraction, show, label: () => label};
@@ -419,10 +445,12 @@ function translatedSketch(entity, [dx, dy]) {
 const VERTEX = `
 attribute vec3 aPosition;
 attribute vec3 aNormal;
+attribute vec3 aColor;
 uniform vec3 uRight, uUp, uForward, uCenter, uSpan;
 uniform vec2 uPan;
 uniform float uBias;
 varying vec3 vNormal;
+varying vec3 vColor;
 varying highp vec3 vWorld;
 void main() {
   vWorld = aPosition;
@@ -430,6 +458,7 @@ void main() {
   vec3 view = vec3(dot(p, uRight), dot(p, uUp), -dot(p, uForward));
   gl_Position = vec4((view.xy - uPan) / uSpan.xy, view.z / uSpan.z + uBias, 1.0);
   vNormal = aNormal;
+  vColor = aColor;
 }`;
 
 const FRAGMENT = `
@@ -437,9 +466,11 @@ precision highp float;
 uniform vec4 uColor;
 uniform vec3 uRight, uUp, uForward;
 uniform bool uLit;
+uniform bool uVertexColor;
 uniform vec4 uSection;
 varying highp vec3 vWorld;
 varying vec3 vNormal;
+varying vec3 vColor;
 void main() {
   if (dot(vWorld, uSection.xyz) > uSection.w) discard;
   float strength = 1.0;
@@ -449,7 +480,8 @@ void main() {
     vec3 key = normalize(uForward * 0.60 + uUp * 0.75 - uRight * 0.36);
     strength = 0.49 + 0.51 * max(0.0, dot(normal, key));
   }
-  gl_FragColor = vec4(uColor.rgb * strength, uColor.a);
+  vec3 base = uVertexColor ? vColor : uColor.rgb;
+  gl_FragColor = vec4(base * strength, uColor.a);
 }`;
 
 function linkProgram(gl) {
@@ -476,25 +508,34 @@ function linkProgram(gl) {
 
 function uploadMesh(gl, mesh) {
   if (!mesh?.faces.length) return null;
-  const vertices = new Float32Array(mesh.faces.reduce((count, face) => count + face.positions.length * 2, 0));
+  const totalFloats = mesh.faces.reduce((count, face) => count + face.positions.length * 2, 0);
+  const vertices = new Float32Array(totalFloats);
+  const hasVertexColors = mesh.faces.some((face) => face.colors);
+  const colors = hasVertexColors ? new Float32Array(totalFloats / 2) : null;
   const ranges = new Map();
   let offset = 0;
   for (const face of mesh.faces) {
     const coordinates = face.positions;
-    ranges.set(face.id, [offset / 6, coordinates.length / 3]);
+    const firstVertex = offset / 6;
+    ranges.set(face.id, [firstVertex, coordinates.length / 3]);
+    if (colors && face.colors) colors.set(face.colors, firstVertex * 3);
     for (let i = 0; i < coordinates.length; i += 9) {
-      const ab = coordinates.slice(i + 3, i + 6).map((value, axis) => value - coordinates[i + axis]);
-      const ac = coordinates.slice(i + 6, i + 9).map((value, axis) => value - coordinates[i + axis]);
+      const ab = [coordinates[i + 3] - coordinates[i], coordinates[i + 4] - coordinates[i + 1], coordinates[i + 5] - coordinates[i + 2]];
+      const ac = [coordinates[i + 6] - coordinates[i], coordinates[i + 7] - coordinates[i + 1], coordinates[i + 8] - coordinates[i + 2]];
       const normal = [
         ab[1] * ac[2] - ab[2] * ac[1],
         ab[2] * ac[0] - ab[0] * ac[2],
         ab[0] * ac[1] - ab[1] * ac[0],
       ];
-      const length = Math.hypot(...normal) || 1;
-      const unit = normal.map((value) => value / length);
+      const length = Math.hypot(normal[0], normal[1], normal[2]) || 1;
+      const nx = normal[0] / length, ny = normal[1] / length, nz = normal[2] / length;
       for (let j = i; j < i + 9; j += 3) {
-        vertices.set(coordinates.slice(j, j + 3), offset);
-        vertices.set(unit, offset + 3);
+        vertices[offset] = coordinates[j];
+        vertices[offset + 1] = coordinates[j + 1];
+        vertices[offset + 2] = coordinates[j + 2];
+        vertices[offset + 3] = nx;
+        vertices[offset + 4] = ny;
+        vertices[offset + 5] = nz;
         offset += 6;
       }
     }
@@ -509,6 +550,7 @@ function uploadMesh(gl, mesh) {
   return {
     mesh, ranges,
     faces: buffer(vertices), faceCount: vertices.length / 6,
+    colors: colors ? buffer(colors) : null,
     edges: buffer(new Float32Array(edges)), edgeCount: edges.length / 3,
   };
 }
@@ -568,7 +610,7 @@ export const DOMAIN_COMPONENT_PALETTE = [
 export function createViewport(canvas, {
   onPick, onSketch, onChange, onDepthChange, onDepthCommit, onDepthCancel, onSnapChange,
   onSketchCreate, onSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany, onFillet, onDirectPreview, onDirectCommit, onDimensionPick,
-  onSketchToolPick, onDomainComponentPick, previewSketchEdit, inspectMesh = false, captureFrames = false, allowSectionPick = false,
+  onSketchToolPick, onDomainComponentPick, previewSketchEdit, inspectMesh = false, captureFrames = false, allowSectionPick = false, captureName, captureEmpty = false, captureDetails,
 } = {}) {
   const gl = canvas.getContext('webgl', {alpha: true, antialias: true, preserveDrawingBuffer: captureFrames});
   if (!gl) throw new Error('이 브라우저에서 WebGL 3D 뷰포트를 열 수 없습니다.');
@@ -576,8 +618,9 @@ export function createViewport(canvas, {
   gl.useProgram(program);
   const position = gl.getAttribLocation(program, 'aPosition');
   const normal = gl.getAttribLocation(program, 'aNormal');
+  const vcolor = gl.getAttribLocation(program, 'aColor');
   const uniforms = Object.fromEntries(
-    ['Right', 'Up', 'Forward', 'Center', 'Span', 'Pan', 'Bias', 'Color', 'Lit', 'Section']
+    ['Right', 'Up', 'Forward', 'Center', 'Span', 'Pan', 'Bias', 'Color', 'Lit', 'VertexColor', 'Section']
       .map((name) => [name, gl.getUniformLocation(program, `u${name}`)]),
   );
   const scratch = gl.createBuffer();
@@ -673,7 +716,11 @@ export function createViewport(canvas, {
     schedule();
   }
   let wireframe = null;
+  let wireframePositions = null;
   let wireframeCount = 0;
+  let wireframeOpacity = 0.4;
+  let pathOverlay = null;
+  const pathDots = [];
   const overlay = (id) => canvas.parentElement?.querySelector(`#${id}`);
   const depthHandle = overlay('depth-handle');
   const depthDimension = overlay('depth-dimension');
@@ -817,7 +864,7 @@ export function createViewport(canvas, {
     gl.uniform2fv(uniforms.Pan, shift);
   }
 
-  function paint(buffer, first, count, mode, color, bias = 0) {
+  function paint(buffer, first, count, mode, color, bias = 0, colorBuffer = null) {
     const lit = mode === gl.TRIANGLES;
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.vertexAttribPointer(position, 3, gl.FLOAT, false, lit ? 24 : 0, 0);
@@ -826,6 +873,15 @@ export function createViewport(canvas, {
       gl.vertexAttribPointer(normal, 3, gl.FLOAT, false, 24, 12);
     } else {
       gl.disableVertexAttribArray(normal);
+    }
+    if (colorBuffer && vcolor >= 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, colorBuffer);
+      gl.enableVertexAttribArray(vcolor);
+      gl.vertexAttribPointer(vcolor, 3, gl.FLOAT, false, 0, 0);
+      gl.uniform1i(uniforms.VertexColor, 1);
+    } else {
+      if (vcolor >= 0) gl.disableVertexAttribArray(vcolor);
+      gl.uniform1i(uniforms.VertexColor, 0);
     }
     gl.uniform1i(uniforms.Lit, lit);
     gl.uniform4fv(uniforms.Color, color);
@@ -884,7 +940,7 @@ export function createViewport(canvas, {
     if (inspectMesh) {
       for (const face of shape.mesh.faces) {
         gl.depthMask(face.color[3] >= 0.99);
-        paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, face.color, face.bias ?? 0);
+        paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, face.color, face.bias ?? 0, face.colors ? shape.colors : null);
       }
       gl.depthMask(true);
       const picked = shape.ranges.get(selection);
@@ -1648,6 +1704,44 @@ export function createViewport(canvas, {
     schedule();
   }
 
+  // Path overlay (flow.js Path Pressure): centerline polylines drawn on top of the model
+  // (no depth test, so the path inside the channel stays visible) and DOM dots for the
+  // graph's hover position. lines: [{coords: [x, y, z, ...] mm, color: [r, g, b, a]}],
+  // markers: [{point: [x, y, z] mm, color: CSS color}].
+  function drawPathOverlay(view) {
+    if (!pathOverlay) {
+      for (const dot of pathDots) dot.hidden = true;
+      return;
+    }
+    gl.uniform4f(uniforms.Section, 0, 0, 0, 0);
+    gl.disable(gl.DEPTH_TEST);
+    // WebGL draws 1 px lines only: repeat each line shifted by whole pixels on the screen
+    // plane, a dark 5 px halo first and the 3 px colored line on top.
+    const pixel = 2 * view.span[1] / view.height;
+    const shifted = (coords, dx, dy) => coords.map((value, index) =>
+      value + (dx * view.right[index % 3] + dy * view.up[index % 3]) * pixel);
+    const halo = [[-2, 0], [2, 0], [0, -2], [0, 2], [-1, -1], [1, 1], [-1, 1], [1, -1]];
+    const core = [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]];
+    for (const line of pathOverlay.lines) for (const [dx, dy] of halo) lines(shifted(line.coords, dx, dy), [0.03, 0.06, 0.1, 0.85], 0, gl.LINE_STRIP);
+    for (const line of pathOverlay.lines) for (const [dx, dy] of core) lines(shifted(line.coords, dx, dy), line.color, 0, gl.LINE_STRIP);
+    gl.enable(gl.DEPTH_TEST);
+    if (sectionAxis >= 0) gl.uniform4f(uniforms.Section, +(sectionAxis === 0), +(sectionAxis === 1), +(sectionAxis === 2), sectionAt);
+    const markers = pathOverlay.markers || [];
+    while (pathDots.length < markers.length && canvas.parentElement) {
+      const dot = document.createElement('span');
+      dot.className = 'path-marker';
+      dot.setAttribute('aria-hidden', 'true');
+      canvas.parentElement.append(dot);
+      pathDots.push(dot);
+    }
+    pathDots.forEach((dot, index) => {
+      const marker = markers[index];
+      const point = marker ? project(view, marker.point) : null;
+      positionOverlay(dot, point && visible(view, point) ? point : null);
+      if (marker) dot.style.setProperty('--marker', marker.color);
+    });
+  }
+
   function draw() {
     frame = null;
     if (!canvas.clientWidth || !canvas.clientHeight) return;
@@ -1661,7 +1755,7 @@ export function createViewport(canvas, {
     applyCamera(view);
     gl.depthMask(false);
     if (!inspectMesh) drawGrid(view);
-    if (wireframeCount) paint(wireframeBuffer, 0, wireframeCount, gl.LINES, [0.54, 0.68, 0.83, 0.38]);
+    if (wireframeCount && wireframeOpacity > 0.001) paint(wireframeBuffer, 0, wireframeCount, gl.LINES, [0.54, 0.68, 0.83, wireframeOpacity]);
     gl.depthMask(true);
     if (sectionAxis >= 0) gl.uniform4f(uniforms.Section, +(sectionAxis === 0), +(sectionAxis === 1), +(sectionAxis === 2), sectionAt);
     if (!domainPreview && focus !== 'part') drawShape('domain');
@@ -1683,6 +1777,7 @@ export function createViewport(canvas, {
       lines(edges, [0.38, 0.92, 0.98, 0.95], -0.0008);
       if (sectionAxis >= 0) gl.uniform4f(uniforms.Section, +(sectionAxis === 0), +(sectionAxis === 1), +(sectionAxis === 2), sectionAt);
     }
+    drawPathOverlay(view);
     if (sectionAxis >= 0) {
       gl.uniform4f(uniforms.Section, 0, 0, 0, 0);
       if (focus !== 'domain') lines(outlines.part || [], [0.99, 0.79, 0.45, 1], -0.0005);
@@ -2707,9 +2802,114 @@ export function createViewport(canvas, {
     return true;
   }
 
-  // Pick the nearest visible 3D surface point under the cursor for orbit pivoting;
-  // dragging the bottom-left XYZ triad pivots around the whole model center,
-  // and empty space falls back to the current screen center so zoomed regions rotate in place.
+  function visibleShapeEntries() {
+    const entries = [];
+    if (inspectMesh) {
+      if (shapes.domain) entries.push(['domain', shapes.domain]);
+      if (shapes.part) entries.push(['part', shapes.part]);
+    } else {
+      if (focus !== 'domain' && shapes.part) entries.push(['part', shapes.part]);
+      if (focus !== 'part' && shapes.domain) entries.push(['domain', shapes.domain]);
+    }
+    return entries;
+  }
+
+  function surfaceHitPoint(view, viewX, viewY, includeVectors = false) {
+    const worldX = viewX + dot(center, view.right);
+    const worldY = viewY + dot(center, view.up);
+    let nearestDepth = -Infinity;
+    for (const [layer, shape] of visibleShapeEntries()) {
+      for (const face of shape.mesh.faces) {
+        if (hiddenFaces.has(layer + ':' + face.id)) continue;
+        const isVec = String(face.id).startsWith('vec-');
+        if (isVec !== includeVectors) continue;
+        const depth = triangleHit(face.positions, view, worldX, worldY, true);
+        if (depth > nearestDepth) nearestDepth = depth;
+      }
+    }
+    if (!Number.isFinite(nearestDepth)) return null;
+    return view.right.map((value, axis) => worldX * value + worldY * view.up[axis] + nearestDepth * view.forward[axis]);
+  }
+
+  // If the cursor landed in a narrow gap (e.g., between serpentine ribs), snap to the nearest visible vertex within ~24 px.
+  function nearestSurfaceVertex(view, viewX, viewY, maxPx = 24) {
+    const worldX = viewX + dot(center, view.right);
+    const worldY = viewY + dot(center, view.up);
+    const pxToWorldX = (2 * view.span[0]) / view.width;
+    const pxToWorldY = (2 * view.span[1]) / view.height;
+    const maxDist2 = maxPx * maxPx;
+    let bestPoint = null;
+    let bestScore = Infinity;
+    for (const [layer, shape] of visibleShapeEntries()) {
+      for (const face of shape.mesh.faces) {
+        if (hiddenFaces.has(layer + ':' + face.id)) continue;
+        const pts = face.positions;
+        for (let i = 0; i < pts.length; i += 3) {
+          const x = pts[i], y = pts[i + 1], z = pts[i + 2];
+          if (sectionAxis >= 0 && (sectionAxis === 0 ? x : sectionAxis === 1 ? y : z) > sectionAt + 1e-6) continue;
+          const dx = (x * view.right[0] + y * view.right[1] + z * view.right[2] - worldX) / pxToWorldX;
+          const dy = (x * view.up[0] + y * view.up[1] + z * view.up[2] - worldY) / pxToWorldY;
+          const d2 = dx * dx + dy * dy;
+          if (d2 <= maxDist2 && d2 < bestScore) {
+            bestScore = d2;
+            bestPoint = [x, y, z];
+          }
+        }
+      }
+    }
+    return bestPoint;
+  }
+
+  // In mesh/contour section views, the outer shell is drawn as wireframe edges rather than filled faces.
+  // Treat those wireframe edges as pickable model geometry so orbiting on the skeleton pivots on it.
+  function nearestWireframePoint(view, viewX, viewY, maxPx = 36) {
+    if (!wireframePositions || !wireframePositions.length || wireframeOpacity <= 0.001) return null;
+    const worldX = viewX + dot(center, view.right);
+    const worldY = viewY + dot(center, view.up);
+    const invPxX = view.width / (2 * view.span[0] || 1);
+    const invPxY = view.height / (2 * view.span[1] || 1);
+    const rx = view.right[0], ry = view.right[1], rz = view.right[2];
+    const ux = view.up[0], uy = view.up[1], uz = view.up[2];
+    const fx = view.forward[0], fy = view.forward[1], fz = view.forward[2];
+    const maxDist2 = maxPx * maxPx;
+    const directDist2 = 36; // within 6 px: prefer frontmost edge along view forward
+    let bestDirect = null;
+    let bestDirectDepth = -Infinity;
+    let bestNear = null;
+    let bestNearD2 = Infinity;
+    const pts = wireframePositions;
+    for (let i = 0; i < pts.length; i += 6) {
+      const ax = pts[i], ay = pts[i + 1], az = pts[i + 2];
+      const bx = pts[i + 3], by = pts[i + 4], bz = pts[i + 5];
+      const p0x = (ax * rx + ay * ry + az * rz - worldX) * invPxX;
+      const p1x = (bx * rx + by * ry + bz * rz - worldX) * invPxX;
+      if ((p0x > maxPx && p1x > maxPx) || (p0x < -maxPx && p1x < -maxPx)) continue;
+      const p0y = (ax * ux + ay * uy + az * uz - worldY) * invPxY;
+      const p1y = (bx * ux + by * uy + bz * uz - worldY) * invPxY;
+      if ((p0y > maxPx && p1y > maxPx) || (p0y < -maxPx && p1y < -maxPx)) continue;
+      const dx = p1x - p0x, dy = p1y - p0y;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 1e-9 ? clamp(-(p0x * dx + p0y * dy) / len2, 0, 1) : 0;
+      const cx = p0x + t * dx, cy = p0y + t * dy;
+      const d2 = cx * cx + cy * cy;
+      if (d2 > maxDist2) continue;
+      const px = ax + t * (bx - ax), py = ay + t * (by - ay), pz = az + t * (bz - az);
+      if (d2 <= directDist2) {
+        const depth = px * fx + py * fy + pz * fz;
+        if (depth > bestDirectDepth) {
+          bestDirectDepth = depth;
+          bestDirect = [px, py, pz];
+        }
+      } else if (!bestDirect && d2 < bestNearD2) {
+        bestNearD2 = d2;
+        bestNear = [px, py, pz];
+      }
+    }
+    return bestDirect ?? bestNear;
+  }
+
+  // SpaceClaim-style pivot: cursor front-surface hit -> nearby surface/wireframe snap -> screen-center gaze hit -> model depth.
+  // Dragging the bottom-left XYZ triad pivots around the whole model center.
   function rebaseOrbitPivot(event, useModelCenter = false) {
     const view = camera();
     let pivot;
@@ -2717,25 +2917,18 @@ export function createViewport(canvas, {
       pivot = [...modelCenter];
     } else {
       const [x, y] = pointOnView(event, view);
-      const worldX = x + dot(center, view.right), worldY = y + dot(center, view.up);
-      let nearestDepth = -Infinity;
-      let farthestDepth = Infinity;
-      for (const [layer, shape] of Object.entries(shapes)) {
-        if (!shape) continue;
-        for (const face of shape.mesh.faces) {
-          if (hiddenFaces.has(layer + ':' + face.id)) continue;
-          if (String(face.id).startsWith('vec-')) continue;
-          const [near, far] = triangleDepthRange(face.positions, view, worldX, worldY, true);
-          if (near > nearestDepth) nearestDepth = near;
-          if (far < farthestDepth) farthestDepth = far;
-        }
+      pivot = surfaceHitPoint(view, x, y, false)
+        ?? surfaceHitPoint(view, x, y, true)
+        ?? nearestSurfaceVertex(view, x, y, 24)
+        ?? nearestWireframePoint(view, x, y, 36)
+        ?? surfaceHitPoint(view, pan[0], pan[1], false)
+        ?? surfaceHitPoint(view, pan[0], pan[1], true)
+        ?? nearestWireframePoint(view, pan[0], pan[1], 36);
+      if (!pivot) {
+        const screenCenter = center.map((value, axis) => value + pan[0] * view.right[axis] + pan[1] * view.up[axis]);
+        const depthShift = dot(subtract(modelCenter, screenCenter), view.forward);
+        pivot = screenCenter.map((value, axis) => value + depthShift * view.forward[axis]);
       }
-      const midDepth = Number.isFinite(nearestDepth)
-        ? (Number.isFinite(farthestDepth) ? (nearestDepth + farthestDepth) / 2 : nearestDepth)
-        : NaN;
-      pivot = Number.isFinite(midDepth)
-        ? view.right.map((value, axis) => worldX * value + worldY * view.up[axis] + midDepth * view.forward[axis])
-        : center.map((value, axis) => value + pan[0] * view.right[axis] + pan[1] * view.up[axis]);
     }
     const shift = subtract(pivot, center);
     center = pivot;
@@ -2844,8 +3037,9 @@ export function createViewport(canvas, {
           const u = unit(cross(basis.forward, r)) ?? basis.up;
           basis = {right: r, up: u, forward: basis.forward};
         } else {
-          const yaw = -dx * 0.008;
-          const pitch = -dy * 0.008;
+          const radPerPx = (Math.PI * 0.65) / Math.max(520, Math.min(canvas.clientWidth || 1, canvas.clientHeight || 1));
+          const yaw = -dx * radPerPx;
+          const pitch = -dy * radPerPx;
           let r = rotateVec(basis.right, basis.up, yaw);
           let f = rotateVec(basis.forward, basis.up, yaw);
           let u = rotateVec(basis.up, r, pitch);
@@ -3083,15 +3277,194 @@ export function createViewport(canvas, {
     return false;
   }
 
+  function captureTo(context, x, y, width, height) {
+    if (!canvas.clientWidth || !canvas.clientHeight || gl.isContextLost()) return false;
+    if (frame !== null) cancelAnimationFrame(frame);
+    // The default WebGL buffer is cleared after compositing. Copy within this draw.
+    draw();
+    context.drawImage(canvas, x, y, width, height);
+    return true;
+  }
+
+  function paintCaptureLabels(context, width, bottom, details, lines) {
+    const margin = 14;
+    const contentWidth = width - 2 * margin;
+    context.textAlign = 'left';
+    context.textBaseline = 'middle';
+    context.fillStyle = '#eef5fc';
+    context.font = '600 16px system-ui, sans-serif';
+    const view = camera();
+    const direction = details.inletDirection;
+    const dx = direction ? dot(direction, view.right) : 0;
+    const dy = direction ? -dot(direction, view.up) : 0;
+    const projected = Math.hypot(dx, dy);
+    const showInlet = direction && projected > 0 && projected >= 0.25 * Math.hypot(...direction);
+    const titleWidth = contentWidth - (showInlet ? 103 : 0);
+    context.fillText(details.title || captureName, margin, 20, titleWidth);
+    context.font = '13px system-ui, sans-serif';
+    context.fillStyle = '#bfd1df';
+    lines.forEach((line, index) => context.fillText(line, margin, 42 + 19 * index, titleWidth));
+    if (showInlet) paintCaptureInlet(context, width - 61, 25, Math.atan2(dy, dx));
+    const legends = details.legends ?? [];
+    legends.forEach((legend, index) => {
+      const top = bottom + 57 * index;
+      context.textAlign = 'left';
+      context.fillStyle = '#bfd1df';
+      context.fillText(legend.title, margin, top + 10, contentWidth);
+      const gradient = context.createLinearGradient(margin, 0, width - margin, 0);
+      legend.colors.forEach((color, stop) => gradient.addColorStop(stop / (legend.colors.length - 1), color));
+      context.fillStyle = legend.flat || gradient;
+      context.fillRect(margin, top + 21, contentWidth, 10);
+      context.fillStyle = '#eef5fc';
+      context.fillText(legend.min, margin, top + 44, contentWidth / 2);
+      context.textAlign = 'right';
+      context.fillText(legend.max, width - margin, top + 44, contentWidth / 2);
+      const span = legend.high - legend.low;
+      if (!Number.isFinite(span) || span <= 0) return;
+      const step = niceStep(span / (contentWidth < 400 ? 3 : 5));
+      if (!Number.isFinite(step) || step <= 0) return;
+      const first = Math.ceil(legend.low / step) * step;
+      const leftGap = context.measureText(legend.min).width + 6;
+      const rightLimit = contentWidth - context.measureText(legend.max).width - 6;
+      context.textAlign = 'center';
+      context.strokeStyle = '#d8e7f4';
+      context.lineWidth = 1;
+      for (let i = 0; i <= 5; i++) {
+        const value = first + i * step;
+        if (value >= legend.high) break;
+        const label = formatDisplayNumber(value);
+        const offset = (value - legend.low) / span * contentWidth;
+        const half = context.measureText(label).width / 2;
+        if (offset - half < leftGap || offset + half > rightLimit) continue;
+        const x = margin + offset;
+        context.beginPath();
+        context.moveTo(x, top + 31);
+        context.lineTo(x, top + 36);
+        context.stroke();
+        context.fillText(label, x, top + 44);
+      }
+    });
+
+    const mmPerPixel = 2 * view.span[0] / view.width;
+    const distance = niceStep(mmPerPixel * Math.min(96, contentWidth / 5));
+    // Orthographic scale is measured in the plane of the screen.
+    const length = distance / mmPerPixel;
+    const y = bottom + 57 * legends.length + 16;
+    context.strokeStyle = '#d8e7f4';
+    context.lineWidth = 1.5;
+    context.beginPath();
+    context.moveTo(margin, y - 4);
+    context.lineTo(margin, y);
+    context.lineTo(margin + length, y);
+    context.lineTo(margin + length, y - 4);
+    context.stroke();
+    context.fillStyle = '#eef5fc';
+    context.textAlign = 'left';
+    context.fillText(captureLength(distance), margin + length + 8, y, Math.max(18, contentWidth - length - 8));
+  }
+
+  function paintCaptureInlet(context, x, y, angle) {
+    context.save();
+    context.translate(x, y);
+    context.rotate(angle);
+    context.strokeStyle = '#eef5fc';
+    context.lineWidth = 2;
+    context.beginPath();
+    context.moveTo(-17, 0);
+    context.lineTo(17, 0);
+    context.moveTo(8, -6);
+    context.lineTo(17, 0);
+    context.lineTo(8, 6);
+    context.stroke();
+    context.restore();
+    context.font = '12px system-ui, sans-serif';
+    context.textAlign = 'center';
+    context.fillStyle = '#eef5fc';
+    context.fillText('입구 유동 방향', x, y + 23);
+  }
+
+  let syncCaptureButton;
+  if (captureName) {
+    const controls = document.createElement('div');
+    controls.className = 'viewport-capture';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'PNG 캡처';
+    button.title = '현재 뷰포트를 PNG로 저장';
+    const status = document.createElement('span');
+    status.setAttribute('role', 'status');
+    controls.append(button, status);
+    canvas.after(controls);
+    let statusTimer, saving = false;
+    syncCaptureButton = () => {
+      button.disabled = saving || !(captureEmpty || shapes.part || shapes.domain || wireframeCount);
+    };
+    syncCaptureButton();
+    button.onclick = async () => {
+      clearTimeout(statusTimer);
+      saving = true;
+      syncCaptureButton();
+      status.textContent = '';
+      try {
+        const viewport = canvas.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        if (!viewport.width || !viewport.height) throw new Error('뷰포트가 표시된 상태에서 캡처해 주세요.');
+        const details = captureDetails?.() ?? {};
+        const lines = (details.lines ?? []).filter(Boolean);
+        if (sectionAxis >= 0) lines.push('단면 ' + 'XYZ'[sectionAxis] + ' = ' + captureLength(sectionAt));
+        const header = 38 + lines.length * 19;
+        const footer = 40 + 57 * (details.legends?.length ?? 0);
+        const output = document.createElement('canvas');
+        output.width = Math.round(viewport.width * dpr);
+        output.height = Math.round((header + viewport.height + footer) * dpr);
+        const context = output.getContext('2d', {alpha: false});
+        if (!context) throw new Error('PNG 파일을 만들 수 없습니다.');
+        context.scale(dpr, dpr);
+        context.fillStyle = '#101923';
+        context.fillRect(0, 0, viewport.width, output.height / dpr);
+        if (!captureTo(context, 0, header, viewport.width, viewport.height)) throw new Error('뷰포트를 캡처할 수 없습니다.');
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        for (const label of axisLabels) {
+          if (!label || label.hidden) continue;
+          const rect = label.getBoundingClientRect();
+          if (!rect.width || !rect.height) continue;
+          const style = getComputedStyle(label);
+          context.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+          context.fillStyle = style.color;
+          context.fillText(label.textContent, rect.x + rect.width / 2 - viewport.x, header + rect.y + rect.height / 2 - viewport.y);
+        }
+        paintCaptureLabels(context, viewport.width, header + viewport.height, details, lines);
+        const blob = await new Promise(resolve => output.toBlob(resolve, 'image/png'));
+        if (!blob) throw new Error('PNG 파일을 만들 수 없습니다.');
+        const link = document.createElement('a');
+        const url = URL.createObjectURL(blob);
+        link.href = url;
+        link.download = 'FlowForm-' + captureName + '-' + new Date().toISOString().slice(0, 23).replaceAll(':', '-') + '.png';
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        status.textContent = 'PNG 다운로드를 시작했습니다.';
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        saving = false;
+        syncCaptureButton();
+        statusTimer = setTimeout(() => { status.textContent = ''; }, 3500);
+      }
+    };
+  }
+
   return {
-    fit, goToOrigin, setView, setPreview, setDomainSubtractPreview, viewSketchPlane, setSection, cancelInteraction,
-    captureTo(context, x, y, width, height) {
-      if (!canvas.clientWidth || !canvas.clientHeight || gl.isContextLost()) return false;
-      if (frame !== null) cancelAnimationFrame(frame);
-      // The default WebGL buffer is cleared after compositing. Copy within this draw.
-      draw();
-      context.drawImage(canvas, x, y, width, height);
-      return true;
+    fit, goToOrigin, setView, setPreview, setDomainSubtractPreview, viewSketchPlane, setSection, cancelInteraction, captureTo,
+    setWireframeOpacity(alpha) {
+      wireframeOpacity = clamp(Number(alpha), 0, 1);
+      schedule();
+    },
+    setPathOverlay(overlay) {
+      pathOverlay = overlay?.lines?.length || overlay?.markers?.length ? overlay : null;
+      schedule();
     },
     setPortPicker(caps, marked, pick) {portCaps = caps; markedPorts = marked; onPortPick = pick; schedule();},
     setModel(model) {
@@ -3099,19 +3472,22 @@ export function createViewport(canvas, {
       const nextWireframe = inspectMesh ? model?.wireframe ?? null : null;
       if (nextWireframe !== wireframe) {
         wireframe = nextWireframe;
-        wireframeCount = wireframe ? wireframe.edges.length * 2 : 0;
+        wireframePositions = wireframe ? new Float32Array(wireframe.edges.flat()) : null;
+        wireframeCount = wireframePositions ? wireframePositions.length / 3 : 0;
         if (wireframeCount) {
           gl.bindBuffer(gl.ARRAY_BUFFER, wireframeBuffer);
-          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(wireframe.edges.flat()), gl.STATIC_DRAW);
+          gl.bufferData(gl.ARRAY_BUFFER, wireframePositions, gl.STATIC_DRAW);
         }
       }
       for (const layer of ['part', 'domain']) {
         if (shapes[layer]) {
           gl.deleteBuffer(shapes[layer].faces);
+          if (shapes[layer].colors) gl.deleteBuffer(shapes[layer].colors);
           gl.deleteBuffer(shapes[layer].edges);
         }
         shapes[layer] = uploadMesh(gl, model?.[layer]);
       }
+      syncCaptureButton?.();
       if (!shapes[focus] && focus !== 'both') focus = shapes.part ? 'part' : shapes.domain ? 'domain' : 'part';
       if (!hasFitModel && visibleBounds()) {
         hasFitModel = true;

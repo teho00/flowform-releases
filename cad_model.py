@@ -158,6 +158,35 @@ def revision(document):
     return sha256(json.dumps(inputs,sort_keys=True,separators=(",",":")).encode()).hexdigest()[:12]
 
 
+_SERPENTINE_KEYS = (
+    "type", "width", "length", "channel", "rib", "depth", "extension",
+    "parallel", "turn", "radius", "port", "portDiameter",
+)
+
+
+def serpentine_setup(document):
+    """Return a clean copy of the active serpentine generator operation, or None."""
+    if not isinstance(document, dict):
+        return None
+    operations = document.get("operations")
+    if not isinstance(operations, list):
+        return None
+    target = document.get("domainSerpentine")
+    chosen = None
+    if isinstance(target, str):
+        for index, op in enumerate(operations):
+            if isinstance(op, dict) and op.get("type") == "serpentine" and f"body-{index + 1}-1" == target:
+                chosen = op
+                break
+    elif document.get("domainCut") is None and not document.get("domainPorts") and document.get("domainSubtract") is None:
+        serps = [op for op in operations if isinstance(op, dict) and op.get("type") == "serpentine"]
+        if len(serps) == 1:
+            chosen = serps[0]
+    if chosen is None:
+        return None
+    return {key: chosen[key] for key in _SERPENTINE_KEYS if key in chosen and chosen[key] is not None}
+
+
 def preview_domain_subtract(document):
     """Preview the outer pull prism and subtracted fluid regions without modifying parts."""
     require_kernel()

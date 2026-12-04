@@ -59,7 +59,7 @@ $packages = Join-Path $runtime 'Lib\site-packages'
 $recipe = Join-Path $buildRoot 'source\installer'
 New-Item -ItemType Directory -Force -Path $app,$runtime,$packages,$recipe | Out-Null
 $modules = @('app.py','cad_model.py','cad_serpentine.py','cad_sketch_topology.py','cad_sketch.py','cfd_case.py','cfd_mesh.py',
-             'cfd_sweep.py','flow_contours.py','flow_setup.py','mesh_preview.py','mesh_quality.py','desktop.py','demo_fields.py')
+             'cfd_sweep.py','flow_contours.py','flow_setup.py','mesh_preview.py','mesh_quality.py','path_pressure.py','desktop.py','demo_fields.py')
 foreach ($file in $modules) { Copy-Item -LiteralPath (Join-Path $project $file) -Destination $app }
 foreach ($folder in 'channel_ui','OpenFOAM14_channel','gpu_pressure') {
     Copy-Item -LiteralPath (Join-Path $project $folder) -Destination $app -Recurse

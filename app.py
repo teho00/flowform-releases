@@ -1,6 +1,8 @@
 """Loopback CAD, OpenFOAM flow workspace, and plane-channel benchmark."""
 
 import argparse
+import base64
+import binascii
 import hashlib
 import csv
 import json
@@ -29,9 +31,13 @@ import cfd_mesh  # Limits only; meshing runs cfd_mesh.py in its own process.
 import flow_contours
 import flow_setup
 import mesh_preview
+import path_pressure
 
 
 ROOT = Path(__file__).resolve().parent
+THUMB_LOCK = Lock()
+THUMB_LIMIT = 64 * 1024
+THUMB_TYPES = (("webp", "image/webp"), ("jpg", "image/jpeg"))
 EXAMPLE = ROOT / "OpenFOAM14_channel"
 GRIDS = (20, 40, 80)
 COMMANDS = ("blockMesh", "checkMesh", "foamRun", "foamPostProcess", "python3", "sh")
@@ -549,6 +555,10 @@ class Runs:
         self.directory.mkdir(parents=True, exist_ok=True)
         self.demo = demo
         self.lock = Lock()
+        self.ui_state_lock = Lock()
+        self.ui_state = {}
+        self.ui_command_seq = 0
+        self.ui_commands = []
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openfoam")
         for run in self.list():
             if run["status"] in ("queued", "running"):
@@ -665,6 +675,24 @@ class RunStopped(Exception):
 
 
 class FlowRuns(Runs):
+    def thumbnail(self, run):
+        folder = self.directory / run["id"]
+        # If a replacement was interrupted before old-format cleanup, use the
+        # newest complete file. Old SVG caches aren't consulted.
+        thumbs = []
+        if run["status"] == "complete":
+            for extension, mime in THUMB_TYPES:
+                path = folder / ("thumbnail." + extension)
+                try:
+                    thumbs.append((path.stat().st_mtime_ns, path, mime))
+                except FileNotFoundError:
+                    continue
+        return max(thumbs, default=None)
+
+    def thumbnail_version(self, run):
+        thumbnail = self.thumbnail(run)
+        return str(thumbnail[0]) if thumbnail else None
+
     def list(self, archived=False):
         return [run for run in super().list() if bool(run.get("archived")) == archived]
 
@@ -1231,6 +1259,8 @@ class FlowRuns(Runs):
                 and self.saved_mesh_method(run) in flow_setup.MESH_METHODS)
 
     def start_from_mesh(self, source, setup):
+        if source.get("setup", {}).get("serpentine") and not setup.get("serpentine"):
+            setup = {**setup, "serpentine": dict(source["setup"]["serpentine"])}
         run_id = uuid.uuid4().hex[:12]
         (self.directory / run_id).mkdir()
         return self.queue_run(run_id, setup, source_mesh_id=source["id"])
@@ -1635,6 +1665,34 @@ class Handler(BaseHTTPRequestHandler):
                 flow_runs = self.server.flow_runs
                 self.send_json({**flow_setup.environment(flow_runs.demo), "solver_speed": flow_runs.solver_speed()})
                 return
+            if path == "/api/flow/ui-state":
+                flow_runs = self.server.flow_runs
+                with flow_runs.ui_state_lock:
+                    state = dict(flow_runs.ui_state)
+                run_id = state.get("run_id")
+                run = flow_runs.get(run_id) if isinstance(run_id, str) and run_id else None
+                if run is not None:
+                    state["run"] = {
+                        "id": run["id"],
+                        "label": run.get("label") or "",
+                        "project_name": run.get("setup", {}).get("project_name") or "",
+                        "status": run.get("status"),
+                        "mesh_only": bool(run.get("mesh_only")),
+                    }
+                self.send_json(state)
+                return
+            if path == "/api/flow/ui-command":
+                try:
+                    after = int((parse_qs(url.query).get("after") or ["0"])[0])
+                except ValueError:
+                    self.send_json({"error": "after 값이 올바르지 않습니다."}, 400)
+                    return
+                flow_runs = self.server.flow_runs
+                with flow_runs.ui_state_lock:
+                    seq = flow_runs.ui_command_seq
+                    cmds = [dict(c) for c in flow_runs.ui_commands if c["seq"] > after]
+                self.send_json({"seq": seq, "commands": cmds})
+                return
             if path == "/api/flow/compare":
                 ids = (parse_qs(url.query).get("ids") or [""])[0].split(",")
                 if not 1 <= len(ids) <= COMPARE_LIMIT or len(set(ids)) != len(ids) or not all(
@@ -1684,14 +1742,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/flow/runs":
             runs = store.list(archived=parse_qs(query).get("archived") == ["1"])
             brief = getattr(store, "brief", None)
-            self.send_json({"runs": [dict(run, brief=brief(run)) for run in runs] if brief else runs})
+            self.send_json({"runs": [dict(run, brief=brief(run), thumbnail=store.thumbnail_version(run)) for run in runs] if brief else runs})
             return
         match = re.fullmatch(r"/api/flow/runs/([^/]+)(?:/(.+))?", path)
         run = store.get(match[1]) if match else None
         if run is not None:
             action = match[2]
             if action is None:
-                self.send_json(store.detail(run))
+                self.send_json({**store.detail(run), "thumbnail": store.thumbnail_version(run)})
                 return
             if action == "mid-profile" and run["status"]=="complete" and run["setup"]["mode"]=="steady" and not run["mesh_only"]:
                 try:
@@ -1725,11 +1783,17 @@ class Handler(BaseHTTPRequestHandler):
             if action == "contour":
                 self.send_flow_contour(store, run, query)
                 return
+            if action == "thumbnail":
+                self.send_run_thumbnail(store, run)
+                return
             if action == "history" and run["setup"].get("mode") == "transient" and not run["mesh_only"]:
                 self.send_time_history(store, run, query)
                 return
             if action == "aero" and not run["mesh_only"]:
                 self.send_aerodynamics(store, run, query)
+                return
+            if action == "path-pressure":
+                self.send_path_pressure(store, run)
                 return
             if action in ("timeline", "comparison") and run["status"] == "complete" and not run["mesh_only"]:
                 case = store.directory / run["id"] / "case"
@@ -1891,6 +1955,92 @@ class Handler(BaseHTTPRequestHandler):
         result["source"] = run.get("result_source", "openfoam")
         self.send_json(result)
 
+    def send_path_pressure(self, store, run):
+        try:
+            result = path_pressure.compute_for_run(store.directory / run["id"], run)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            self.send_json({"error": f"경로 압력 분포를 계산하지 못했습니다. {error}"}, 422)
+            return
+        self.send_json(result)
+
+    def send_run_thumbnail(self, store, run):
+        with THUMB_LOCK:
+            thumb = store.thumbnail(run)
+            if thumb:
+                _, path, mime = thumb
+                data = path.read_bytes()
+        if not thumb:
+            self.send_json({"error": "저장된 썸네일이 없습니다. 결과나 메쉬 화면을 한 번 열어 주세요."}, 404)
+            return
+        self.send_data(data, mime)
+
+    def save_run_thumbnail(self, run_id):
+        store = self.server.flow_runs
+        run = store.get(run_id)
+        if run is None:
+            self.send_json({"error": "실행을 찾을 수 없습니다."}, 404)
+            return
+        if run["status"] != "complete" or run.get("archived"):
+            self.send_json({"error": "완료된 실행의 결과나 메쉬 화면을 열어 주세요."}, 409)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if self.headers.get_content_type() != "application/json" or size <= 0:
+            self.send_json({"error": "썸네일을 JSON으로 보내 주세요."}, 400)
+            return
+        if size > 4 * ((THUMB_LIMIT + 2) // 3) + 256:
+            self.send_json({"error": "썸네일이 64 KB를 넘습니다. 다시 캡처해 주세요."}, 413)
+            return
+        try:
+            payload = json.loads(self.rfile.read(size))
+            data_url = payload.get("data_url") if isinstance(payload, dict) else None
+            overwrite = payload.get("overwrite", False) if isinstance(payload, dict) else None
+            if not isinstance(data_url, str) or type(overwrite) is not bool:
+                raise ValueError
+            prefix, separator, encoded = data_url.partition(",")
+            mime = prefix.removeprefix("data:").removesuffix(";base64")
+            extension = dict((mime, ext) for ext, mime in THUMB_TYPES).get(mime)
+            if not separator or not extension or prefix != f"data:{mime};base64":
+                raise ValueError
+            data = base64.b64decode(encoded, validate=True)
+            if len(data) > THUMB_LIMIT:
+                self.send_json({"error": "썸네일이 64 KB를 넘습니다. 다시 캡처해 주세요."}, 413)
+                return
+            if extension == "webp":
+                valid = (len(data) >= 20 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+                         and int.from_bytes(data[4:8], "little") == len(data) - 8
+                         and data[12:16] in (b"VP8 ", b"VP8L", b"VP8X"))
+            else:
+                valid = len(data) >= 4 and data.startswith(bytes((255, 216, 255))) and data.endswith(bytes((255, 217)))
+            if not valid:
+                raise ValueError
+        except (ValueError, binascii.Error, RecursionError):
+            self.send_json({"error": "유효한 WebP 또는 JPEG 이미지로 다시 캡처해 주세요."}, 400)
+            return
+        folder = store.directory / run_id
+        try:
+            with THUMB_LOCK:
+                existing = store.thumbnail(run)
+                if existing and not overwrite:
+                    self.send_json({"thumbnail": str(existing[0])})
+                    return
+                path = folder / ("thumbnail." + extension)
+                temp = folder / ("thumbnail-" + uuid.uuid4().hex + ".tmp")
+                try:
+                    temp.write_bytes(data)
+                    temp.replace(path)
+                finally:
+                    temp.unlink(missing_ok=True)
+                for old_ext, _ in THUMB_TYPES:
+                    if old_ext != extension:
+                        (folder / ("thumbnail." + old_ext)).unlink(missing_ok=True)
+                version = store.thumbnail_version(run)
+            self.send_json({"thumbnail": version})
+        except OSError:
+            self.send_json({"error": "썸네일을 저장할 수 없습니다. 실행 기록을 다시 열어 주세요."}, 500)
+
     def send_log(self, log):
         with log.open("rb") as source:
             size = source.seek(0, os.SEEK_END)
@@ -1931,6 +2081,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/api/cad/model", "/api/cad/domain-subtract-preview", "/api/flow/domain", "/api/flow/runs") or self.path in CAD_EXPORTS:
             self.cad_request()
             return
+        thumbnail = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/thumbnail", self.path)
+        if thumbnail:
+            self.save_run_thumbnail(thumbnail[1])
+            return
         solve = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/solve", self.path)
         inlet = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/inlet", self.path)
         control = re.fullmatch(r"/api/flow/runs/([0-9a-f]{12})/(label|stop|finish|archive|restore|purge)", self.path)
@@ -1944,6 +2098,148 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"freed_bytes": freed, **store.storage()})
             except (ValueError, OSError):
                 self.send_json({"error": "기록을 정리하지 못했습니다. 실행 중인 해석이 끝난 뒤 다시 시도하세요."}, 400)
+            return
+        if self.path == "/api/flow/ui-state":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 2048:
+                    raise ValueError
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError
+                step = payload.get("step")
+                if step not in ("setup", "mesh", "run", "results", "history"):
+                    raise ValueError
+                run_id = payload.get("run_id")
+                if run_id is not None and (not isinstance(run_id, str) or len(run_id) > 40):
+                    raise ValueError
+                contour_field = payload.get("contour_field")
+                if contour_field is not None and (not isinstance(contour_field, str) or len(contour_field) > 40):
+                    raise ValueError
+                contour_axis = payload.get("contour_axis", "")
+                if contour_axis not in ("", "x", "y", "z"):
+                    raise ValueError
+                frac = payload.get("contour_fraction")
+                if frac is not None:
+                    if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0 <= float(frac) <= 1:
+                        raise ValueError
+                    frac = round(float(frac), 6)
+                mesh_section = payload.get("mesh_section", "")
+                if not isinstance(mesh_section, str) or len(mesh_section) > 20:
+                    raise ValueError
+                state = {
+                    "step": step,
+                    "run_id": run_id or None,
+                    "contour_field": contour_field,
+                    "contour_axis": contour_axis,
+                    "contour_fraction": frac,
+                    "contour_vectors": bool(payload.get("contour_vectors")),
+                    "contour_smooth": bool(payload.get("contour_smooth")),
+                    "mesh_section": mesh_section,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                }
+            except (ValueError, UnicodeDecodeError, OSError):
+                self.send_json({"error": "화면 상태 형식이 올바르지 않습니다."}, 400)
+                return
+            flow_runs = self.server.flow_runs
+            with flow_runs.ui_state_lock:
+                flow_runs.ui_state = state
+            self.send_json({"ok": True})
+            return
+        if self.path == "/api/flow/ui-command":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_content_type() != "application/json" or not 0 < length <= 2048:
+                    raise ValueError
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                if not isinstance(payload, dict) or not payload:
+                    raise ValueError
+                cmd = {}
+                if "step" in payload:
+                    if payload["step"] not in ("setup", "mesh", "run", "results", "history"):
+                        raise ValueError
+                    cmd["step"] = payload["step"]
+                if "run_id" in payload:
+                    rid = payload["run_id"]
+                    if not isinstance(rid, str) or not rid or len(rid) > 40:
+                        raise ValueError
+                    cmd["run_id"] = rid
+                if "contour_field" in payload:
+                    cf = payload["contour_field"]
+                    if not isinstance(cf, str) or not cf or len(cf) > 40:
+                        raise ValueError
+                    cmd["contour_field"] = cf
+                if "contour_axis" in payload:
+                    if payload["contour_axis"] not in ("", "x", "y", "z"):
+                        raise ValueError
+                    cmd["contour_axis"] = payload["contour_axis"]
+                if "contour_fraction" in payload:
+                    frac = payload["contour_fraction"]
+                    if isinstance(frac, bool) or not isinstance(frac, (int, float)) or not 0 <= float(frac) <= 1:
+                        raise ValueError
+                    cmd["contour_fraction"] = round(float(frac), 6)
+                if "contour_vectors" in payload:
+                    if not isinstance(payload["contour_vectors"], bool):
+                        raise ValueError
+                    cmd["contour_vectors"] = payload["contour_vectors"]
+                if "contour_vector_mode" in payload:
+                    if payload["contour_vector_mode"] not in ("3d", "inplane"):
+                        raise ValueError
+                    cmd["contour_vector_mode"] = payload["contour_vector_mode"]
+                if "contour_smooth" in payload:
+                    if not isinstance(payload["contour_smooth"], bool):
+                        raise ValueError
+                    cmd["contour_smooth"] = payload["contour_smooth"]
+                if "contour_opacity" in payload:
+                    op = payload["contour_opacity"]
+                    if isinstance(op, bool) or not isinstance(op, (int, float)) or not 0 <= float(op) <= 100:
+                        raise ValueError
+                    cmd["contour_opacity"] = float(op)
+                if "color_range_mode" in payload:
+                    if payload["color_range_mode"] not in ("auto", "manual"):
+                        raise ValueError
+                    cmd["color_range_mode"] = payload["color_range_mode"]
+                for key in ("color_range_min", "color_range_max"):
+                    if key in payload:
+                        val = payload[key]
+                        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                            raise ValueError
+                        cmd[key] = float(val)
+                if "contour_view" in payload:
+                    if payload["contour_view"] not in ("iso", "section", "fit"):
+                        raise ValueError
+                    cmd["contour_view"] = payload["contour_view"]
+                if "mesh_section" in payload:
+                    if payload["mesh_section"] not in ("", "quality", "x", "y", "z"):
+                        raise ValueError
+                    cmd["mesh_section"] = payload["mesh_section"]
+                if "mesh_fraction" in payload:
+                    mf = payload["mesh_fraction"]
+                    if isinstance(mf, bool) or not isinstance(mf, (int, float)) or not 0 <= float(mf) <= 1:
+                        raise ValueError
+                    cmd["mesh_fraction"] = round(float(mf), 6)
+                if "scroll_to" in payload:
+                    st = payload["scroll_to"]
+                    if not isinstance(st, str) or not re.fullmatch(r"[A-Za-z0-9\-]{1,40}", st):
+                        raise ValueError
+                    cmd["scroll_to"] = st
+                if not cmd:
+                    raise ValueError
+            except (ValueError, UnicodeDecodeError, OSError):
+                self.send_json({"error": "화면 제어 명령 형식이 올바르지 않습니다."}, 400)
+                return
+            flow_runs = self.server.flow_runs
+            with flow_runs.ui_state_lock:
+                flow_runs.ui_command_seq += 1
+                seq = flow_runs.ui_command_seq
+                flow_runs.ui_commands.append({
+                    "seq": seq,
+                    "command": cmd,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                })
+                if len(flow_runs.ui_commands) > 20:
+                    del flow_runs.ui_commands[:-20]
+            self.send_json({"ok": True, "seq": seq})
             return
         if control:
             store = self.server.flow_runs
@@ -2157,6 +2453,9 @@ class Handler(BaseHTTPRequestHandler):
                 if mg_n:
                     setup["moving_ground_faces"] = list(faces[offset:offset + mg_n])
                 setup["cad_revision"] = cad_model.revision(document["document"])
+                serpentine = cad_model.serpentine_setup(document["document"])
+                if serpentine is not None:
+                    setup["serpentine"] = serpentine
                 setup["project_name"] = str(document["document"].get("projectName") or "CAD 프로젝트")[:80]
                 result = store.start(setup, step)
             else:

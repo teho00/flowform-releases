@@ -1,8 +1,8 @@
-import {createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep, sectionEntry} from '/cad-view.js';
-import {createContourPanel} from '/contour-view.js';
+import {captureLength, createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep, sectionEntry} from '/cad-view.js';
+import {contourModel, createContourPanel} from '/contour-view.js';
 import {createTimeHistory} from '/time-history.js';
 import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
-import {CUSTOM_FLUID, FLUIDS as fluidModels, fluidProperties} from '/fluid-properties.js';
+import {CUSTOM_FLUID, FLUIDS as fluidModels, actualFlowRate, fluidProperties, isHumidifiedFluid} from '/fluid-properties.js';
 
 const byId = (id) => document.getElementById(id);
 const stages = [...document.querySelectorAll('#flow-stages li')];
@@ -48,12 +48,37 @@ let chosen = new URL(location.href).searchParams.get('run');
 let shownRun;
 let pollId;
 let pendingMeshPreview;
+let uiStateTimer = null;
+
+function reportUiState() {
+  clearTimeout(uiStateTimer);
+  uiStateTimer = setTimeout(() => {
+    const pos = byId('contour-position');
+    const maxVal = Number(pos?.max || 1000);
+    const body = {
+      step: document.body.dataset.step || 'setup',
+      run_id: chosen || null,
+      contour_field: byId('contour-field')?.value || null,
+      contour_axis: byId('contour-axis')?.value ?? '',
+      contour_fraction: pos && maxVal > 0 ? Math.min(1, Math.max(0, Number(pos.value) / maxVal)) : null,
+      contour_vectors: Boolean(byId('contour-vectors')?.checked),
+      contour_smooth: Boolean(byId('contour-smooth')?.checked),
+      mesh_section: byId('mesh-section')?.value ?? '',
+    };
+    fetch('/api/flow/ui-state', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    }).catch(() => {});
+  }, 150);
+}
 let pendingFinishPreview;
 let requestingFinish;
 const inletUnits = {
   speed: {'m/s': 1, 'km/h': 1 / 3.6, 'cm/s': 0.01, 'mm/s': 0.001},
   flow: {'mL/min': 1, 'L/min': 1000, 'mL/s': 60, 'm³/s': 6e7},
 };
+const inletUnitLabel = (unit) => unit === 'mL/min' ? 'mL/min (ccm)' : unit;
 let refreshVersion = 0;
 let domainVersion = 0;
 let submitting = false;
@@ -500,20 +525,48 @@ function inletArea() {
   return planarFaces.get(ports.inlet.value)?.area_mm2;
 }
 
-function updateInletEquivalent() {
-  const speed = inletSpeed('', inletArea());
-  const area = inletArea();
-  const help = byId('inlet-equivalent');
+function currentVaporFraction(prefix) {
+  const key = byId(prefix + 'fluid')?.value;
+  if (!isHumidifiedFluid(key)) return 0;
+  const props = fluidProperties(key,
+    byId(prefix + 'temperature').valueAsNumber,
+    byId(prefix + 'reference-pressure').valueAsNumber,
+    byId(prefix + 'humidifier-temperature').valueAsNumber);
+  return Number.isFinite(props?.vaporFraction) ? props.vaporFraction : 0;
+}
+
+function showHumidifiedControls(prefix) {
+  const humid = isHumidifiedFluid(byId(prefix + 'fluid')?.value);
+  const humField = byId(prefix + 'humidifier-field');
+  const humInput = byId(prefix + 'humidifier-temperature');
+  if (humField) humField.hidden = !humid;
+  if (humInput) humInput.disabled = !humid;
+  const basisField = byId(prefix + 'inlet-flow-basis-field');
+  if (basisField) basisField.hidden = !humid || byId(prefix + 'inlet-condition')?.value !== 'flow';
+}
+
+function updateInletEquivalent(prefix = '') {
+  const area = prefix ? sourceInletArea(solveSource) : inletArea();
+  const speed = inletSpeed(prefix, area);
+  const help = byId(prefix + 'inlet-equivalent');
+  if (!help) return;
   help.hidden = !(area > 0 && speed >= 0);
   if (help.hidden) {
     help.textContent = '';
     return;
   }
-  if (byId('inlet-condition').value === 'flow') {
-    help.textContent = '입구 평균속도 ' + format(speed, 'm/s') + ' · ' + format(speed * 3.6, 'km/h');
+  if (byId(prefix + 'inlet-condition').value === 'flow') {
+    const humid = isHumidifiedFluid(byId(prefix + 'fluid')?.value);
+    const basis = byId(prefix + 'inlet-flow-basis')?.value ?? 'dry';
+    const x = currentVaporFraction(prefix);
+    const actualMlMin = speed * 60 * area;
+    const flowPrefix = humid && basis === 'dry' && x > 0
+      ? `실제 유량 ${formatFlowRate(actualMlMin)} (건조 ÷ (1 − ${format(x * 100, '%')})) · `
+      : humid ? `실제 유량 ${formatFlowRate(actualMlMin)} (입력 그대로) · ` : '';
+    help.textContent = flowPrefix + '입구 평균속도 ' + format(speed, 'm/s') + ' · ' + format(speed * 3.6, 'km/h');
     return;
   }
-  const altSpeed = byId('inlet-unit').value === 'km/h' ? format(speed, 'm/s') : format(speed * 3.6, 'km/h');
+  const altSpeed = byId(prefix + 'inlet-unit').value === 'km/h' ? format(speed, 'm/s') : format(speed * 3.6, 'km/h');
   help.textContent = '입구 체적 유량 ' + formatFlowRate(speed * 60 * area) + ' · ' + altSpeed;
 }
 
@@ -1114,7 +1167,8 @@ function previousPorts(source) {
 // the fluid, inlet flow, solver and mesh settings of the last attempt.
 const conditionsKey = 'flowform-flow-conditions-v1';
 const conditionProjects = 20;
-const conditionFields = ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'inlet-condition', 'inlet-unit',
+const conditionFields = ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature',
+  'inlet-condition', 'inlet-unit', 'inlet-flow-basis',
   'inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'compute-backend', 'end-time',
   'time-step-mode', 'time-step', 'save-mode', 'save-start', 'save-count', 'save-interval', 'mesh-size', 'mesh-method',
   'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'surface-refinement-target',
@@ -1160,7 +1214,7 @@ function restoreConditions(source) {
     if (element.tagName === 'SELECT' && ![...element.options].some(option => option.value === values[id])) return;
     element.value = values[id];
   };
-  for (const id of ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'inlet-condition']) set(id);
+  for (const id of ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature', 'inlet-condition', 'inlet-flow-basis']) set(id);
   showInletUnits('', values['inlet-unit']);
   for (const id of ['inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'end-time', 'time-step-mode',
     'time-step', 'save-mode', 'save-start', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness',
@@ -1340,8 +1394,8 @@ function chooseRun(id, method) {
   chosen = id;
   logKey = '';
   logVersion++;
-  byId('log-panel').open = false;
   showRun(null);
+  reportUiState();
 }
 
 // History cards: what was solved (shape), how (conditions) and what came out (results).
@@ -1449,7 +1503,7 @@ function startRename(run, title) {
   };
   input.onblur = () => finish(true);
   input.onclick = event => event.stopPropagation();
-  title.replaceWith(input);
+  (title.closest("button") ?? title).replaceWith(input);
   input.focus();
   input.select();
 }
@@ -1516,82 +1570,500 @@ function updateHistoryBulk(shown) {
   };
 }
 
+let historyTab = 'solve';
+const historyViews = ['list', 'details', 'medium', 'large'];
+const historyViewKey = 'flowform-history-view-v1';
+const historyView = byId('history-view');
+const historyList = byId('history-list');
+
+function setHistoryView(value) {
+  historyView.value = value;
+  historyList.dataset.view = value;
+  showHistory(historyRuns);
+}
+
+let savedHistoryView;
+try { savedHistoryView = localStorage.getItem(historyViewKey); } catch { /* Use the default. */ }
+historyView.value = historyViews.includes(savedHistoryView) ? savedHistoryView : 'details';
+historyList.dataset.view = historyView.value;
+historyView.onchange = () => {
+  try { localStorage.setItem(historyViewKey, historyView.value); } catch { /* Use it for this session. */ }
+  setHistoryView(historyView.value);
+};
+
+let lastHistoryWheel = -Infinity;
+historyList.addEventListener('wheel', event => {
+  if (!event.ctrlKey || !event.deltaY) return;
+  event.preventDefault();
+  if (event.timeStamp - lastHistoryWheel < 160) return;
+  lastHistoryWheel = event.timeStamp;
+  const index = historyViews.indexOf(historyView.value);
+  const next = Math.min(historyViews.length - 1, Math.max(0, index - Math.sign(event.deltaY)));
+  if (next !== index) {
+    historyView.value = historyViews[next];
+    historyView.onchange();
+  }
+}, {passive: false});
+
+function thumbnailImage(viewport, canvas) {
+  const width = canvas.clientWidth, height = canvas.clientHeight;
+  if (!width || !height) return null;
+  const output = document.createElement('canvas');
+  const scale = Math.min(1, 256 / Math.max(width, height));
+  output.width = Math.max(1, Math.round(width * scale));
+  output.height = Math.max(1, Math.round(height * scale));
+  const context = output.getContext('2d', {alpha: false});
+  if (!context) return null;
+  context.fillStyle = '#132136';
+  context.fillRect(0, 0, output.width, output.height);
+  if (!viewport.captureTo(context, 0, 0, output.width, output.height)) return null;
+  return encodeThumbnail(output);
+}
+
+function encodeThumbnail(output) {
+  const preferred = output.toDataURL('image/webp', 0.6);
+  const type = preferred.startsWith('data:image/webp;') ? 'image/webp' : 'image/jpeg';
+  let data = type === 'image/webp' ? preferred : output.toDataURL(type, 0.6);
+  for (const quality of [0.45, 0.3, 0.2]) {
+    if (data.length <= 20 * 1024) break;
+    data = output.toDataURL(type, quality);
+  }
+  if (data.length > 20 * 1024) {
+    const smaller = document.createElement('canvas');
+    const scale = Math.sqrt((20 * 1024) / data.length) * 0.85;
+    smaller.width = Math.max(1, Math.floor(output.width * scale));
+    smaller.height = Math.max(1, Math.floor(output.height * scale));
+    smaller.getContext('2d').drawImage(output, 0, 0, smaller.width, smaller.height);
+    data = smaller.toDataURL(type, 0.3);
+  }
+  if (!data.startsWith('data:' + type + ';base64,')) throw new Error('이 브라우저에서 썸네일을 만들 수 없습니다.');
+  if (data.length > 20 * 1024) throw new Error('썸네일을 15 KB 이하로 줄일 수 없습니다.');
+  return data;
+}
+
+async function storeThumbnail(run, data, overwrite, signal) {
+  const saved = await request(runPath + '/' + run.id + '/thumbnail', {data_url: data, overwrite}, signal);
+  run.thumbnail = saved.thumbnail;
+}
+
+async function saveThumbnail(run, viewport, canvas, status) {
+  if (run?.status !== 'complete' || run.archived || !viewport) return;
+  try {
+    const data = thumbnailImage(viewport, canvas);
+    if (!data) return;
+    status.textContent = '썸네일 저장 중…';
+    await storeThumbnail(run, data, true);
+    status.textContent = '썸네일을 저장했습니다.';
+    await refresh();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+const historyColumns = [
+  {label: '미리보기', width: '56px'},
+  {label: '이름', key: 'name'},
+  {label: '상태', key: 'status', width: '9%'},
+  {label: '모드', key: 'mode', width: '9%'},
+  {label: '셀 수', key: 'cells', width: '10%'},
+  {label: 'ΔP (Pa)', key: 'pressure', width: '9%'},
+  {label: '최대 속도 (m/s)', key: 'speed', width: '12%'},
+  {label: '날짜', key: 'date', width: '11%'},
+  {label: '동작', width: '130px'},
+];
+let historySort = {key: 'date', ascending: false};
+
+function historyValue(run, key) {
+  const brief = run.brief;
+  return ({
+    name: runTitle(run), status: states[run.status]?.[0] ?? run.status,
+    mode: isMeshRun(run) ? '메쉬' : run.setup?.mode === 'transient' ? '비정상' : '정상',
+    cells: brief?.cells, pressure: brief?.pressure_drop_pa, speed: brief?.max_speed_m_s,
+    date: Date.parse(run.created_at),
+  })[key];
+}
+
+function historyOrder(a, b) {
+  const {key, ascending} = historySort;
+  const left = historyValue(a, key), right = historyValue(b, key);
+  const missing = value => value == null || (typeof value === 'number' && !Number.isFinite(value));
+  if (missing(left) || missing(right)) return Number(missing(left)) - Number(missing(right));
+  const order = typeof left === 'number' ? left - right : left.localeCompare(right, 'ko', {numeric: true});
+  return (ascending ? 1 : -1) * order;
+}
+
+function node(tag, className, text) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+function historyThumbnail(run) {
+  const thumb = node('span', 'run-thumb-wrap');
+  thumb.dataset.thumbnailRun = run.id;
+  const fallback = () => {
+    thumb.textContent = isMeshRun(run) ? 'MESH' : 'CFD';
+    thumb.title = run.status === 'complete'
+      ? '표시할 썸네일이 없습니다. 완료 기록의 미리보기는 순차 생성됩니다.'
+      : '완료된 실행에서 썸네일을 만들 수 있습니다.';
+  };
+  const version = run.thumbnail ?? historyCaptured.get(run.id);
+  if (version) {
+    const image = node('img', 'run-thumb');
+    image.alt = '';
+    image.loading = 'lazy';
+    image.onerror = fallback;
+    image.src = runPath + '/' + run.id + '/thumbnail?v=' + encodeURIComponent(version);
+    thumb.append(image);
+  } else {
+    fallback();
+  }
+  return thumb;
+}
+
+const historyCaptured = new Map();
+const historyThumbnailFailed = new Map();
+const historyThumbnailProgress = byId('history-thumbnail-progress');
+const historyThumbnailRebuild = byId('history-thumbnail-rebuild');
+let historyThumbnailRuns = [];
+let historyRebuildIds = new Set();
+let historyCapture;
+let historyCaptureCount = 0;
+let historyCaptureCanvas;
+let historyCaptureViewport;
+
+function canRebuildThumbnail(run) {
+  return run.status === 'complete' && isMeshRun(run) === (historyTab === 'mesh');
+}
+
+historyThumbnailRebuild.onclick = () => {
+  historyThumbnailFailed.clear();
+  historyCaptureCount = 0;
+  historyRebuildIds = new Set(historyThumbnailRuns.filter(canRebuildThumbnail).map(run => run.id));
+  syncHistoryCapture();
+};
+
+function canCaptureHistory() {
+  return document.body.dataset.step === 'history' && !document.hidden
+    && byId('work-lamp')?.dataset.state !== 'active'
+    && !historyThumbnailRuns.some(run => ACTIVE_STATES.includes(run.status));
+}
+
+function syncHistoryCapture() {
+  if (!canCaptureHistory()) historyCapture?.abort();
+  else pumpHistoryThumbnails();
+}
+
+document.addEventListener('visibilitychange', syncHistoryCapture);
+new MutationObserver(syncHistoryCapture).observe(document.body, {attributes: true, attributeFilter: ['data-step']});
+document.addEventListener('DOMContentLoaded', () => setTimeout(() => {
+  const lamp = byId('work-lamp');
+  if (lamp) new MutationObserver(syncHistoryCapture).observe(lamp, {attributes: true, attributeFilter: ['data-state']});
+}));
+
+const thumbnailViews = {x: 'right', y: 'front', z: 'top'};
+
+function sectionFraction(run, axis) {
+  const index = 'xyz'.indexOf(axis);
+  const {inlet, outlet} = run.setup ?? {};
+  const sign = inlet?.normal?.[index];
+  if (Math.abs(sign) > 0.95 && Math.abs((outlet?.normal?.[index] ?? 0) - sign) < 0.05) {
+    // Ports on the same side can extend below the working plane of a flat channel.
+    return sign < 0 ? 0.83 : 0.17;
+  }
+  return 0.5;
+}
+
+async function thumbnailSection(run, signal) {
+  const mesh = isMeshRun(run);
+  const url = runPath + '/' + run.id + (mesh ? '/mesh-preview?' : '/contour?field=speed&');
+  const read = (axis, fraction = sectionFraction(run, axis)) =>
+    request(url + new URLSearchParams({axis, fraction}), undefined, signal);
+  const initial = await read('z');
+  const bounds = initial.bounds_mm;
+  const axes = [...'zyx'].sort((a, b) => {
+    const span = axis => {
+      const i = 'xyz'.indexOf(axis);
+      return bounds[i + 3] - bounds[i];
+    };
+    return span(a) - span(b);
+  });
+  for (const axis of axes) {
+    const cut = axis === 'z' ? initial : await read(axis);
+    if ((mesh ? cut.section_edges : cut.polygons).length) return {cut, axis};
+  }
+  const axis = axes[0];
+  return {cut: await read(axis, sectionFraction(run, axis) === 0.5 ? 0.42 : 0.5), axis};
+}
+
+function meshSectionThumbnail(cut, axis) {
+  if (!cut.section_edges.length) throw new Error('표시할 메쉬 단면이 없습니다.');
+  // Match the contour viewport's right, front and top views.
+  const [u, v] = {x: [1, 2], y: [0, 2], z: [0, 1]}[axis];
+  const output = node('canvas');
+  output.width = 256;
+  output.height = 154;
+  const context = output.getContext('2d', {alpha: false});
+  context.fillStyle = '#132136';
+  context.fillRect(0, 0, output.width, output.height);
+  const bounds = cut.bounds_mm;
+  const scale = Math.min((output.width - 18) / (bounds[u + 3] - bounds[u]), (output.height - 18) / (bounds[v + 3] - bounds[v]));
+  const x = point => output.width / 2 + (point[u] - (bounds[u] + bounds[u + 3]) / 2) * scale;
+  const y = point => output.height / 2 - (point[v] - (bounds[v] + bounds[v + 3]) / 2) * scale;
+  context.beginPath();
+  for (const [start, end] of cut.section_edges) {
+    const a = cut.points_mm[start], b = cut.points_mm[end];
+    context.moveTo(x(a), y(a));
+    context.lineTo(x(b), y(b));
+  }
+  context.lineWidth = 0.7;
+  context.strokeStyle = '#89c8c6';
+  context.stroke();
+  return encodeThumbnail(output);
+}
+
+async function makeHistoryThumbnail(run, overwrite, signal) {
+  const {cut, axis} = await thumbnailSection(run, signal);
+  signal.throwIfAborted();
+  if (!canCaptureHistory()) throw new DOMException('Paused', 'AbortError');
+  if (isMeshRun(run)) {
+    await storeThumbnail(run, meshSectionThumbnail(cut, axis), overwrite, signal);
+    return;
+  }
+  const values = cut.values.filter(Number.isFinite).sort((a, b) => a - b);
+  const high = values[Math.floor((values.length - 1) * 0.98)] || values.at(-1) || cut.maximum;
+  const model = contourModel(cut, axis, null, 0, high);
+  if (!model.domain) throw new Error('표시할 썸네일 형상이 없습니다.');
+  if (!historyCaptureViewport) {
+    const canvas = node('canvas', 'history-thumbnail-canvas');
+    canvas.setAttribute('aria-hidden', 'true');
+    document.body.append(canvas);
+    try {
+      historyCaptureViewport = createViewport(canvas, {inspectMesh: true});
+    } catch (error) {
+      canvas.remove();
+      throw error;
+    }
+    historyCaptureCanvas = canvas;
+  }
+  historyCaptureViewport.setModel(model);
+  historyCaptureViewport.setFocus('domain');
+  historyCaptureViewport.setView(thumbnailViews[axis]);
+  historyCaptureViewport.fit();
+  const image = thumbnailImage(historyCaptureViewport, historyCaptureCanvas);
+  if (!image) throw new Error('썸네일 캡처를 시작할 수 없습니다.');
+  await storeThumbnail(run, image, overwrite, signal);
+}
+
+async function pumpHistoryThumbnails() {
+  if (historyCapture || !canCaptureHistory()) return;
+  const pending = historyThumbnailRuns.filter(run => run.status === 'complete' && !historyThumbnailFailed.has(run.id)
+    && (historyRebuildIds.has(run.id) || !(run.thumbnail || historyCaptured.has(run.id))));
+  historyThumbnailRebuild.disabled = Boolean(historyRebuildIds.size) || !historyThumbnailRuns.some(canRebuildThumbnail);
+  if (!pending.length) {
+    const failed = historyThumbnailFailed.size;
+    historyThumbnailProgress.hidden = !failed && !historyCaptureCount;
+    historyThumbnailProgress.textContent = '썸네일 ' + historyCaptureCount + '건 저장' + (failed ? ' · 미리보기 없음 ' + failed + '건' : '');
+    historyThumbnailProgress.title = [...historyThumbnailFailed].map(([id, error]) => id + ' · ' + error).join('\n');
+    return;
+  }
+  const run = pending[0];
+  const controller = new AbortController();
+  historyCapture = controller;
+  historyThumbnailProgress.hidden = false;
+  historyThumbnailProgress.textContent = '썸네일 만드는 중 ' + (historyCaptureCount + historyThumbnailFailed.size + 1) + '/' + (historyCaptureCount + historyThumbnailFailed.size + pending.length);
+  try {
+    await makeHistoryThumbnail(run, historyRebuildIds.has(run.id), controller.signal);
+    historyRebuildIds.delete(run.id);
+    historyCaptured.set(run.id, run.thumbnail);
+    const displayed = historyList.querySelector('[data-thumbnail-run="' + run.id + '"]');
+    if (displayed) displayed.replaceWith(historyThumbnail(run));
+    historyCaptureCount++;
+  } catch (error) {
+    if (error.name !== 'AbortError') {
+      historyThumbnailFailed.set(run.id, error.message);
+      historyRebuildIds.delete(run.id);
+    }
+  } finally {
+    historyCaptureViewport?.setModel(null);
+    historyCapture = null;
+    setTimeout(syncHistoryCapture, 160);
+  }
+}
+
+function historyGroups(runs) {
+  const groups = new Map();
+  for (const run of runs) {
+    const key = Number.isNaN(Date.parse(run.created_at)) ? '' : new Date(run.created_at).toLocaleDateString('en-CA');
+    if (!groups.has(key)) groups.set(key, {label: runDay(run), runs: []});
+    groups.get(key).runs.push(run);
+  }
+  const entries = [...groups.values()];
+  return historyView.value === 'details' && historySort.key === 'date' && historySort.ascending ? entries.reverse() : entries;
+}
+
+function historyDetails(groups) {
+  const table = node('table', 'history-detail');
+  table.setAttribute('aria-label', '실행 기록 자세히');
+  const widths = node('colgroup');
+  const head = table.createTHead().insertRow();
+  for (const column of historyColumns) {
+    const col = node('col');
+    if (column.width) col.style.width = column.width;
+    widths.append(col);
+    const cell = node('th');
+    cell.scope = 'col';
+    if (!column.key) cell.textContent = column.label;
+    else {
+      const sorted = historySort.key === column.key;
+      if (sorted) cell.setAttribute('aria-sort', historySort.ascending ? 'ascending' : 'descending');
+      const button = node('button', 'quiet', column.label + (sorted ? (historySort.ascending ? ' ↑' : ' ↓') : ''));
+      button.type = 'button';
+      button.onclick = () => {
+        historySort = {key: column.key, ascending: sorted ? !historySort.ascending : column.key !== 'date'};
+        showHistory(historyRuns);
+        historyList.querySelector('th[aria-sort] button')?.focus({preventScroll: true});
+      };
+      cell.append(button);
+    }
+    head.append(cell);
+  }
+  table.prepend(widths);
+  for (const group of groups) {
+    const body = table.createTBody();
+    const banner = node('th', 'history-day', group.label);
+    banner.scope = 'rowgroup';
+    banner.colSpan = historyColumns.length;
+    body.insertRow().append(banner);
+    for (const run of [...group.runs].sort(historyOrder)) {
+      const row = body.insertRow();
+      row.insertCell().append(historyThumbnail(run));
+      const title = node('span', 'run-title', runTitle(run));
+      title.title = runTitle(run);
+      row.insertCell().append(historyOpen(run, title));
+      row.insertCell().append(historyBadge(run));
+      const values = [historyValue(run, 'mode'), formatCount(run.brief?.cells),
+        format(run.brief?.pressure_drop_pa), format(run.brief?.max_speed_m_s)];
+      for (const value of values) {
+        const cell = row.insertCell();
+        cell.textContent = value;
+        cell.title = value;
+      }
+      row.insertCell().append(historyTime(run));
+      row.insertCell().append(historyActions(run, title));
+    }
+  }
+  return table;
+}
+
 function showHistory(runs) {
   if (renamingRun) return;
   historyRuns = runs;
+  const solveRuns = runs.filter((run) => !run.mesh_only);
+  const meshRuns = runs.filter((run) => run.mesh_only);
+  const solveCountEl = byId('history-solve-count');
+  const meshCountEl = byId('history-mesh-count');
+  if (solveCountEl) solveCountEl.textContent = formatCount(solveRuns.length);
+  if (meshCountEl) meshCountEl.textContent = formatCount(meshRuns.length);
+  const kindEl = byId('history-kind');
+  if (kindEl) kindEl.hidden = historyTab === 'mesh';
+  historyThumbnailRebuild.textContent = (historyTab === 'mesh' ? '메쉬' : '속력') + ' 단면 썸네일 갱신';
+  const pool = historyTab === 'mesh' ? meshRuns : solveRuns;
   const filters = historyFilters();
-  const key = JSON.stringify([byId('archived-runs').checked, chosen, compareIds, filters,
-    runs.map((run) => [run.id, run.status, run.stage, run.label, run.stop_requested, Boolean(run.brief)])]);
+  const key = JSON.stringify([historyTab, historyView.value, historySort, byId('archived-runs').checked, chosen, compareIds, filters,
+    runs.map((run) => [run.id, run.status, run.stage, run.label, run.stop_requested, Boolean(run.brief), run.thumbnail])]);
   if (key === historyKey) return;
   historyKey = key;
-  const shown = runs.filter((run) => historyMatches(run, filters));
-  const filtered = filters.words.length || filters.kind || filters.state;
+  const shown = pool.filter((run) => historyMatches(run, historyTab === 'mesh' ? {...filters, kind: ''} : filters));
+  const filtered = filters.words.length || (historyTab !== 'mesh' && filters.kind) || filters.state;
   const empty = byId('history-empty');
   empty.hidden = shown.length > 0;
-  empty.textContent = runs.length ? '조건에 맞는 실행이 없습니다. 검색어나 필터를 바꿔 보세요.'
-    : byId('archived-runs').checked ? '삭제된 기록이 없습니다.' : '저장된 실행이 없습니다.';
-  byId('history-count').textContent = filtered ? formatCount(runs.length) + '건 중 ' + formatCount(shown.length) + '건'
-    : formatCount(runs.length) + '건';
+  empty.textContent = pool.length ? '조건에 맞는 기록이 없습니다. 검색어나 필터를 바꿔 보세요.'
+    : byId('archived-runs').checked ? '삭제된 기록이 없습니다.'
+      : historyTab === 'mesh' ? '저장된 메쉬 생성 기록이 없습니다.' : '저장된 유동해석 기록이 없습니다.';
+  byId('history-count').textContent = filtered ? formatCount(pool.length) + '건 중 ' + formatCount(shown.length) + '건'
+    : formatCount(pool.length) + '건';
   updateHistoryBulk(shown);
   const list = byId('history-list');
   const focused = list.contains(document.activeElement) && document.activeElement.dataset.run;
   const scroll = list.scrollTop;
-  let day = null;
-  list.replaceChildren(...shown.flatMap((run) => {
-    const items = [];
-    if (runDay(run) !== day) {
-      day = runDay(run);
-      const heading = document.createElement('li');
-      heading.className = 'history-day';
-      heading.textContent = day;
-      items.push(heading);
-    }
-    return [...items, runCard(run)];
-  }));
+  const groups = historyGroups(shown);
+  list.replaceChildren(...(historyView.value === 'details' && groups.length ? [historyDetails(groups)] : groups.map(group => {
+    const section = node('section', 'history-group');
+    section.append(node('h3', 'history-day', group.label));
+    const rows = node('ul', historyView.value === 'list' ? 'history-rows' : 'history-grid');
+    rows.append(...group.runs.map(runCard));
+    section.append(rows);
+    return section;
+  })));
+  syncHistoryCapture();
   list.scrollTop = scroll;
   if (focused) [...list.querySelectorAll('button')].find((button) => button.dataset.run === focused)?.focus({preventScroll: true});
+}
+
+for (const tab of document.querySelectorAll('[data-history-tab]')) {
+  tab.onclick = () => {
+    historyTab = tab.dataset.historyTab;
+    for (const btn of document.querySelectorAll('[data-history-tab]')) {
+      btn.setAttribute('aria-selected', String(btn === tab));
+    }
+    showHistory(historyRuns);
+  };
 }
 
 for (const id of ['history-search', 'history-kind', 'history-state']) {
   byId(id).addEventListener(id === 'history-search' ? 'input' : 'change', () => showHistory(historyRuns));
 }
 
-function runCard(run) {
-  const item = document.createElement('li');
-  item.className = 'run-card';
-  item.dataset.status = run.status;
-  const button = document.createElement('button');
+function historyOpen(run, ...children) {
+  const button = node('button', 'run-open');
   button.type = 'button';
-  button.className = 'run-open';
   button.dataset.run = run.id;
   button.setAttribute('aria-current', String(run.id === chosen));
-  const head = document.createElement('div');
-  head.className = 'run-head';
-  const title = document.createElement('span');
-  title.className = 'run-title';
-  title.textContent = runTitle(run);
-  const status = document.createElement('span');
-  status.className = 'badge';
+  button.setAttribute('aria-label', runTitle(run) + ' 열기');
+  button.disabled = Boolean(run.archived);
+  button.append(...children);
+  button.onclick = () => {
+    chooseRun(run.id, 'pushState');
+    navigateStep(run.status === 'complete' ? (isMeshRun(run) ? 'mesh' : 'results') : 'run');
+    refresh();
+  };
+  return button;
+}
+
+function historyBadge(run) {
+  const status = node('span', 'badge');
   badge(status, ...(states[run.status] ?? states.queued));
-  const when = document.createElement('time');
-  when.textContent = runWhen(run);
+  return status;
+}
+
+function historyTime(run) {
+  const when = node('time', '', runWhen(run));
   when.dateTime = run.created_at ?? '';
-  when.title = run.id;
-  head.append(title, status, when);
-  const facts = document.createElement('dl');
-  facts.className = 'run-facts';
+  when.title = runWhen(run) + ' · ' + run.id;
+  return when;
+}
+
+function runCard(run) {
+  const item = node('li', 'run-card');
+  item.dataset.status = run.status;
+  const title = node('span', 'run-title', runTitle(run));
+  title.title = runTitle(run);
   const [result, tone] = resultFacts(run);
-  facts.append(historyFact('형상', shapeFacts(run)), historyFact('조건', conditionFacts(run)),
-    historyFact('결과', result, tone));
-  button.append(head, facts);
-  if (!run.archived) {
-    button.onclick = () => {
-      chooseRun(run.id, 'pushState');
-      navigateStep(run.status === 'complete' ? (run.mesh_only ? 'mesh' : 'results') : 'run');
-      refresh();
-    };
-    button.setAttribute('aria-label', runTitle(run) + ' 열기');
-  } else button.disabled = true;
+  const formatted = run.brief?.pressure_drop_pa;
+  const res = node('span', 'run-inline-result', Number.isFinite(formatted) ? 'ΔP ' + format(formatted, 'Pa') : result);
+  if (tone) res.dataset.tone = tone;
+  res.title = result;
+  const list = historyView.value === 'list';
+  const contents = [title, historyBadge(run), res];
+  if (list) contents.push(historyTime(run));
+  else contents.unshift(historyThumbnail(run));
+  item.append(historyOpen(run, ...contents), historyActions(run, title));
+  return item;
+}
+
+function historyActions(run, title) {
   const actions = document.createElement('div');
   actions.className = 'history-actions';
   if (!run.archived) {
@@ -1634,8 +2106,7 @@ function runCard(run) {
     };
     actions.append(purge);
   }
-  item.append(button, actions);
-  return item;
+  return actions;
 }
 
 // Design comparison: chosen finished runs side by side (app.design_comparison).
@@ -1899,6 +2370,8 @@ function saveRunTiming() {
 }
 
 let runTiming = {samples: []};
+// Latest solver progress for the solver stage card ({id, pct, text}), set by loadResiduals.
+let solverStage = null;
 
 function formatDuration(seconds) {
   let time = Math.max(0, Math.floor(seconds));
@@ -1979,7 +2452,11 @@ function showRunTiming(run, update) {
     return;
   }
   const transient = run.setup.mode === 'transient';
-  const target = transient ? run.setup.end_time_s : steadyIterationLimit;
+  if (!transient && update?.residuals) {
+    runTiming.steadyTarget = steadyConvergenceIteration(update.residuals, run.setup.flow_model === 'kOmegaSST');
+  }
+  const predicted = !transient && Number.isFinite(runTiming.steadyTarget);
+  const target = transient ? run.setup.end_time_s : predicted ? runTiming.steadyTarget : steadyIterationLimit;
   const baseRemainingMs = (target - last.progress) * windowMs / (last.progress - first.progress);
   const estimatedFinish = last.at + baseRemainingMs;
   const remainingMs = estimatedFinish - now;
@@ -1992,7 +2469,37 @@ function showRunTiming(run, update) {
   byId('run-finish').textContent = runTimeFormat.format(estimatedFinish);
   notice('run-timing-note', transient
     ? '최근 해석 진행 속도로 추정한 솔버 완료 시각입니다. Δt와 계산 속도에 따라 달라집니다.'
-    : '최대 2,000회 반복 기준입니다. 수렴 기준에 도달하면 더 일찍 끝납니다.');
+    : predicted
+      ? '최근 잔차 감소 추세로 예측한 수렴 시각입니다(약 ' + formatCount(target) + '회에서 잔차 기준 도달). 감소가 느려지면 늦어집니다.'
+      : '잔차가 줄지 않고 있어 최대 2,000회 반복 기준으로 계산했습니다. 수렴하면 더 일찍 끝납니다.');
+}
+
+// Steady runs stop once every initial residual is below cfd_case's residualControl (p, U 1e-7;
+// k, omega 1e-6 for k-ω SST). Fit log10 of the worst residual/tolerance ratio over the recent
+// iterations; a falling line gives the iteration where it reaches 1. Returns null while the
+// residuals are not falling (the timing then assumes the 2,000-iteration limit).
+function steadyConvergenceIteration(rows, turbulent) {
+  const tolerance = (name) => /^(k|omega)$/.test(name) ? (turbulent ? 1e-6 : null) : /^(p|U[xyz]?)$/.test(name) ? 1e-7 : null;
+  const points = [];
+  for (const row of rows) {
+    let worst = -Infinity;
+    for (const [name, value] of Object.entries(row)) {
+      const limit = tolerance(name);
+      if (limit && value > 0) worst = Math.max(worst, Math.log10(value / limit));
+    }
+    if (Number.isFinite(row.time) && Number.isFinite(worst)) points.push([row.time, worst]);
+  }
+  const recent = points.slice(-Math.max(20, Math.round(points.length * 0.3)));
+  if (recent.length < 10) return null;
+  const n = recent.length;
+  const mx = recent.reduce((s, [x]) => s + x, 0) / n, my = recent.reduce((s, [, y]) => s + y, 0) / n;
+  const sxx = recent.reduce((s, [x]) => s + (x - mx) ** 2, 0);
+  const slope = recent.reduce((s, [x, y]) => s + (x - mx) * (y - my), 0) / sxx;
+  if (!(slope < 0)) return null;
+  const last = recent.at(-1)[0];
+  const now = my + slope * (last - mx);
+  const end = now <= 0 ? last : last + now / -slope;
+  return Math.min(steadyIterationLimit, Math.ceil(end));
 }
 
 function showProgress(run) {
@@ -2034,21 +2541,46 @@ function showProgress(run) {
     else if (run && index === current && run.status === 'running') [label, state] = ['진행 중', 'active'];
     else if (run && index === current && run.status === 'failed') [label, state] = ['실패', 'error'];
     step.dataset.state = state;
-    if (step.dataset.stage === 'mesh' && state === 'active' && Number.isFinite(run?.mesh_progress)) {
-      const pct = Math.max(0, Math.min(100, Math.round(run.mesh_progress)));
-      label = `진행 중 · ${pct}%`;
-      step.dataset.progress = String(pct);
-      step.style.setProperty('--mesh-progress', `${pct}%`);
-    } else if (step.dataset.stage === 'mesh') {
-      delete step.dataset.progress;
-      step.style.removeProperty('--mesh-progress');
-    }
+    if (state === 'active') {
+      // Mesh: % from the server's log reading (app.mesh_stage_progress). Solver: % of the end time
+      // (transient) or the iteration count (steady, which stops early on convergence) from
+      // loadResiduals. Other stages report no %, so they show a sliding bar.
+      const stage = step.dataset.stage;
+      const solver = stage === 'foamRun' && solverStage?.id === run.id ? solverStage : null;
+      if (stage === 'mesh' && Number.isFinite(run.mesh_progress)) {
+        label = setStageBar(step, run.mesh_progress);
+      } else if (solver && Number.isFinite(solver.pct)) {
+        label = setStageBar(step, solver.pct);
+      } else {
+        setStageBar(step, null);
+        if (solver?.text) label += ' · ' + solver.text;
+      }
+    } else setStageBar(step);
     if (state === 'active') step.setAttribute('aria-current', 'step');
     else step.removeAttribute('aria-current');
     step.querySelector('small').textContent = label;
   });
   showRunTiming(run);
   showRunFailure(run);
+}
+
+// Bottom bar of a run stage card (flow.css #flow-stages li::after). pct: 0..100 fills the bar and
+// returns the card label; null shows a sliding bar for stages without a %; undefined hides it.
+function setStageBar(step, pct) {
+  if (pct === undefined) {
+    delete step.dataset.progress;
+    step.style.removeProperty('--stage-progress');
+    return '';
+  }
+  if (pct === null) {
+    step.dataset.progress = 'busy';
+    step.style.removeProperty('--stage-progress');
+    return '진행 중';
+  }
+  const value = Math.max(0, Math.min(100, pct));
+  step.dataset.progress = String(Math.round(value));
+  step.style.setProperty('--stage-progress', `${value}%`);
+  return `진행 중 · ${value < 10 ? Number(value.toFixed(1)) : Math.round(value)}%`;
 }
 
 function updateLogs(run) {
@@ -2089,6 +2621,7 @@ async function showLog() {
 
 function download(id, run, key, filename) {
   const link = byId(id);
+  if (!link) return;
   link.hidden = !run?.files?.[key];
   if (link.hidden) link.removeAttribute('href');
   else link.href = runPath + '/' + run.id + '/' + filename;
@@ -2226,7 +2759,7 @@ function showMeshFaces() {
   loadMeshPreview(false);
 }
 
-function meshModel(data, axis, surfaceWireframe) {
+function meshModel(data, axis, surfaceWireframe, hidden = meshHidden) {
   const points = data.points_mm;
   const faces = [];
   const triangles = (polygons) => {
@@ -2246,7 +2779,7 @@ function meshModel(data, axis, surfaceWireframe) {
     const byRegion = new Map();
     for (const [order, polygon] of polygons.entries()) {
       const key = regionKey(patch, regions[order] ?? 0);
-      if (meshHidden.has(key)) continue;
+      if (hidden.has(key)) continue;
       if (!byRegion.has(key)) byRegion.set(key, []);
       byRegion.get(key).push(polygon);
     }
@@ -2254,8 +2787,8 @@ function meshModel(data, axis, surfaceWireframe) {
   }
   if (axis && data.section?.length) faces.push({id: 'section', positions: triangles(data.section), color: gridColors.section});
   const sectionEdges = axis ? data.section_edges.map(([start, end]) => [...points[start], ...points[end]]) : [];
-  const edges = axis ? [...sectionEdges, ...surfaceEdges(data, meshHidden)]
-    : meshHidden.size ? surfaceEdges(data, meshHidden) : surfaceWireframe.edges;
+  const edges = axis ? [...sectionEdges, ...surfaceEdges(data, hidden)]
+    : hidden.size ? surfaceEdges(data, hidden) : surfaceWireframe.edges;
   const bounds = [...data.bounds_mm];
   if (axis) {
     const coordinate = sectionAxes.indexOf(axis);
@@ -2276,6 +2809,14 @@ function showSlicePosition() {
   if (meshBounds) meshEntry.show(axis.toUpperCase(), meshBounds[index], meshBounds[index + 3]);
 }
 
+let meshThumbnailRun;
+let meshCaptureLines = [];
+let meshThumbnailReady = false;
+byId('mesh-thumbnail').onclick = () => {
+  if (!meshThumbnailReady || document.body.dataset.step !== 'mesh') return;
+  saveThumbnail(meshThumbnailRun, meshViewport, byId('mesh-canvas'), byId('mesh-thumbnail-status'));
+};
+
 async function loadMeshPreview(resetView) {
   if (!meshRunId || !meshViewport) return;
   previewAbort?.abort();
@@ -2284,6 +2825,8 @@ async function loadMeshPreview(resetView) {
   const axis = byId('mesh-section').value;
   const fraction = sliceFraction();
   const clip = axis && axis !== 'quality' && byId('mesh-clip').checked;
+  meshThumbnailReady = false;
+  byId('mesh-thumbnail').disabled = true;
   const parameters = axis ? '?' + new URLSearchParams({axis, fraction, ...(clip ? {clip: 1} : {})}) : '';
   notice('mesh-preview-status', axis ? '단면 계산 중' : '메쉬 불러오는 중');
   try {
@@ -2305,7 +2848,10 @@ async function loadMeshPreview(resetView) {
       const over=anglesOver(q.non_orthogonality,limit);
       notice('mesh-preview-status', '비직교각 ' + format(limit, '°') + ' 초과 ' + formatCount(over) + '셀'
         + (over > shown.length ? ' (가장 나쁜 ' + formatCount(shown.length) + '개 표시)' : '') + ' · 최대 ' + format(q.max_non_orthogonality_deg, '°'));
+      meshThumbnailReady = Boolean(domain || surface.wireframe);
+      byId('mesh-thumbnail').disabled = !meshThumbnailReady;
       byId('mesh-canvas').setAttribute('aria-label','비직교각 ' + limit + '도 초과 셀 위치');
+      meshCaptureLines = ['실행 ' + meshRunId, '비직교각 ' + format(limit, '°') + ' 초과 · ' + formatCount(over) + '셀'];
       return;
     }
     let data, wireframe;
@@ -2329,9 +2875,14 @@ async function loadMeshPreview(resetView) {
         meshViewport.fit();
       }
     }
+    meshThumbnailReady = Boolean(model.domain || model.wireframe);
+    byId('mesh-thumbnail').disabled = !meshThumbnailReady;
     const canvas = byId('mesh-canvas');
     const counts = data.cell_counts;
     const label = counts?.hexahedra ? ((counts.tetrahedra || counts.prisms) ? '혼합 메쉬' : '육면체 메쉬') : '사면체 메쉬';
+    const cellCount = Object.values(counts ?? {}).reduce((sum, count) => sum + count, 0);
+    const placement = axis ? '단면 ' + axis.toUpperCase() + ' = ' + captureLength(data.section_position_mm) : '전체 표면';
+    meshCaptureLines = ['실행 ' + meshRunId, [label, placement, cellCount ? '전체 ' + formatCount(cellCount) + '셀' : ''].filter(Boolean).join(' · ')];
     canvas.setAttribute('aria-label', axis
       ? label + ' 단면, ' + meshEntry.label() : '입구·출구·벽 ' + label + ' 표면');
     let message = '';
@@ -2349,8 +2900,13 @@ async function loadMeshPreview(resetView) {
 
 function showMeshPreview(run) {
   const next = run?.files?.mesh ? run.id : null;
+  meshThumbnailRun = next && run.mesh_only && run.status === 'complete' ? run : null;
+  byId('mesh-thumbnail').hidden = !meshThumbnailRun;
   if (next === meshRunId) return;
   meshRunId = next;
+  meshThumbnailReady = false;
+  byId('mesh-thumbnail').disabled = true;
+  byId('mesh-thumbnail-status').textContent = '';
   meshBounds = null;
   meshHidden.clear();
   meshSelected = null;
@@ -2363,7 +2919,12 @@ function showMeshPreview(run) {
   if (!meshRunId) return;
   if (!meshViewport) {
     try {
-      meshViewport = createViewport(byId('mesh-canvas'), {inspectMesh: true, onPick: selectMeshFace});
+      meshViewport = createViewport(byId('mesh-canvas'), {
+        inspectMesh: true, onPick: selectMeshFace, captureName: 'Mesh',
+        captureDetails: () => ({title: 'Mesh (메쉬)', lines: meshCaptureLines}),
+      });
+      const wireSlider = byId('mesh-wireframe-opacity');
+      if (wireSlider) meshViewport.setWireframeOpacity(Number(wireSlider.value) / 100);
     } catch {
       byId('mesh-preview').hidden = true;
       notice('mesh-preview-status', '이 브라우저에서 3D 메쉬 보기를 열 수 없습니다.');
@@ -2392,7 +2953,7 @@ function showMesh(run) {
   if (wasHidden && location.hash === '#mesh-results') card.scrollIntoView();
   download('mesh-link', run, 'msh', 'domain.msh');
   download('quality-link', run, 'quality', 'orthogonal-quality.csv');
-  download('case-link', run, 'case', 'case.zip');
+  download('mesh-case-link', run?.mesh_only && run.status === 'complete' ? run : null, 'case', 'case.zip');
   const faces = mesh?.patch_faces;
   const quality = mesh?.orthogonal_quality;
   const isHex = mesh?.method === 'hex-sweep';
@@ -2524,6 +3085,7 @@ function showResults(run) {
     ? '메쉬 생성 실행에는 계산한 압력과 속도 값이 없습니다.'
     : '유동해석이 완료되면 입구와 출구의 평균 압력 및 셀별 속도를 표시합니다.');
   download('csv-link', run, 'csv', 'profile.csv');
+  download('case-link', summary ? run : null, 'case', 'case.zip');
   notice('sample-result-note', summary && run.result_source === 'sample'
     ? '표시 검증용 데이터입니다. OpenFOAM 솔버에서 계산한 유동 결과가 아닙니다.' : '');
   notice('early-result-note', summary && run.finished_early
@@ -2533,6 +3095,7 @@ function showResults(run) {
   showReynolds('reynolds-result-note', reynolds && {...reynolds, peak: false});
   contourPanel.setRun(live ? {...run, contours: true} : summary ? run : null);
   timeHistory.setRun(run);
+  updatePathPressure(summary && !run.mesh_only ? run : null);
   const form = byId('live-inlet');
   form.hidden = !(run?.inlet_open && run.status === 'running' && !run.finish_requested);
   if (form.dataset.run !== (run?.id || '')) {
@@ -2857,9 +3420,15 @@ async function refresh() {
     if (!selected && chosen) chooseRun(runs[0]?.id ?? null, 'replaceState');
     const finishedKey=runs.filter(r=>r.status==='complete' && r.setup.refinement_group).map(r=>r.id).join(',');
     if(comparison.dataset.finished!==finishedKey) {comparison.dataset.finished=finishedKey;compareMeshes();}
+    historyThumbnailRuns = runs;
+    const knownIds = new Set(runs.map(run => run.id));
+    for (const id of historyRebuildIds) {
+      if (!knownIds.has(id)) historyRebuildIds.delete(id);
+    }
     const historyRuns = byId('archived-runs').checked ? (await request(runPath + '?archived=1')).runs : runs;
     if (version !== refreshVersion) return;
     showHistory(historyRuns);
+    syncHistoryCapture();
     timeHistory.setCandidates(runs);
     if (!chosen) showRun(null);
     if (chosen) {
@@ -2929,31 +3498,51 @@ async function submitRun(event) {
 
 // Preset fluids follow the reference temperature and pressure (fluid-properties.js).
 function changeFluid(prefix) {
+  showHumidifiedControls(prefix);
   const properties = fluidProperties(byId(prefix + 'fluid').value,
-    byId(prefix + 'temperature').valueAsNumber, byId(prefix + 'reference-pressure').valueAsNumber);
-  if (properties) {
+    byId(prefix + 'temperature').valueAsNumber, byId(prefix + 'reference-pressure').valueAsNumber,
+    byId(prefix + 'humidifier-temperature')?.valueAsNumber);
+  if (properties && !properties.error) {
     byId(prefix + 'rho').value = Number(properties.rho.toPrecision(6));
     byId(prefix + 'mu').value = Number(properties.mu.toPrecision(5));
   }
   showFluidNote(prefix, properties);
+  updateInletEquivalent(prefix);
 }
 
 function showFluidNote(prefix, properties) {
   const note = byId(prefix + 'fluid-note');
-  const custom = byId(prefix + 'fluid').value === 'custom';
-  note.dataset.tone = properties?.warning ? 'warning' : '';
-  note.textContent = custom
-    ? '직접 입력한 밀도와 점도로 계산합니다. 온도·절대압은 조건에 기록만 됩니다.'
-    : properties
-      ? '밀도·점도는 기준 온도와 절대압에서 ' + properties.basis + '으로 계산했습니다. '
-        + '해석은 등온 비압축이라 이 두 값으로 전체를 계산합니다. ' + properties.warning
-      : '기준 온도와 절대압을 확인하세요.';
+  const key = byId(prefix + 'fluid').value;
+  const custom = key === 'custom';
+  note.dataset.tone = properties?.warning || properties?.error ? 'warning' : '';
+  if (custom) {
+    note.textContent = '직접 입력한 밀도와 점도로 계산합니다. 온도·절대압은 조건에 기록만 됩니다.';
+    return;
+  }
+  if (!properties) {
+    note.textContent = '기준 온도와 절대압을 확인하세요.';
+    return;
+  }
+  if (properties.error) {
+    note.textContent = properties.error;
+    return;
+  }
+  if (isHumidifiedFluid(key)) {
+    const summary = `수증기 x = ${format(properties.vaporFraction * 100, '%')} (상대습도 ${format(properties.relativeHumidity * 100, '%')})`
+      + ` · ρ = ${format(properties.rho, 'kg/m³')} · μ = ${format(properties.mu, 'Pa·s')} · ν = ${format(properties.nu, 'm²/s')}. `;
+    note.textContent = summary + properties.basis + '으로 계산했습니다. ' + (properties.warning || '');
+    return;
+  }
+  note.textContent = '밀도·점도는 기준 온도와 절대압에서 ' + properties.basis + '으로 계산했습니다. '
+    + '해석은 등온 비압축이라 이 두 값으로 전체를 계산합니다. ' + properties.warning;
 }
 
 // The note for values already in the form (restored or saved), without recomputing them.
 function refreshFluidNote(prefix) {
+  showHumidifiedControls(prefix);
   showFluidNote(prefix, fluidProperties(byId(prefix + 'fluid').value,
-    byId(prefix + 'temperature').valueAsNumber, byId(prefix + 'reference-pressure').valueAsNumber));
+    byId(prefix + 'temperature').valueAsNumber, byId(prefix + 'reference-pressure').valueAsNumber,
+    byId(prefix + 'humidifier-temperature')?.valueAsNumber));
 }
 
 function populateFluids() {
@@ -3087,21 +3676,31 @@ function showContourSaveFields(prefix) {
 function inletSpeed(prefix, area, unit = byId(prefix + 'inlet-unit').value) {
   const value = byId(prefix + 'inlet-value').valueAsNumber;
   if (unit in inletUnits.speed) return value * inletUnits.speed[unit];
-  return value * inletUnits.flow[unit] / (60 * area);
+  const basis = byId(prefix + 'inlet-flow-basis')?.value ?? 'dry';
+  const actual = isHumidifiedFluid(byId(prefix + 'fluid')?.value)
+    ? actualFlowRate(value, currentVaporFraction(prefix), basis)
+    : value;
+  return actual * inletUnits.flow[unit] / (60 * area);
 }
 
 function showInletUnits(prefix, selected) {
   const kind = byId(prefix + 'inlet-condition').value;
   const select = byId(prefix + 'inlet-unit');
-  select.replaceChildren(...Object.keys(inletUnits[kind]).map(unit => new Option(unit, unit)));
+  select.replaceChildren(...Object.keys(inletUnits[kind]).map(unit => new Option(inletUnitLabel(unit), unit)));
   if (selected && Object.hasOwn(inletUnits[kind], selected)) select.value = selected;
   select.dataset.previous = select.value;
   byId(prefix + 'inlet-value-label').textContent = kind === 'flow' ? 'Flow Rate (유량)' : 'Velocity (속도)';
+  showHumidifiedControls(prefix);
 }
 
 function setInletValue(prefix, speed, area) {
   const unit = byId(prefix + 'inlet-unit').value;
-  const converted = unit in inletUnits.speed ? speed / inletUnits.speed[unit] : speed * 60 * area / inletUnits.flow[unit];
+  let converted = unit in inletUnits.speed ? speed / inletUnits.speed[unit] : speed * 60 * area / inletUnits.flow[unit];
+  if (!(unit in inletUnits.speed) && isHumidifiedFluid(byId(prefix + 'fluid')?.value)
+      && (byId(prefix + 'inlet-flow-basis')?.value ?? 'dry') === 'dry') {
+    const x = currentVaporFraction(prefix);
+    if (x > 0 && x < 1) converted *= (1 - x);
+  }
   if (Number.isFinite(converted)) byId(prefix + 'inlet-value').value = Number(converted.toPrecision(12));
 }
 
@@ -3111,7 +3710,7 @@ function changeInletUnits(prefix, area, changeKind) {
   if (changeKind) showInletUnits(prefix);
   setInletValue(prefix, speed, area);
   unit.dataset.previous = unit.value;
-  if (!prefix) updateInletEquivalent();
+  updateInletEquivalent(prefix);
 }
 
 function showOutletFields(prefix) {
@@ -3123,6 +3722,7 @@ function showOutletFields(prefix) {
 function boundaryInputs(prefix, area) {
   const value = id => byId(prefix + id).value;
   const number = id => byId(prefix + id).valueAsNumber;
+  const humid = isHumidifiedFluid(value('fluid'));
   return {
     inlet_speed_m_s: inletSpeed(prefix, area),
     flow_model: value('flow-model'),
@@ -3132,6 +3732,11 @@ function boundaryInputs(prefix, area) {
     outlet_pressure_pa: number('outlet-pressure'),
     temperature_c: number('temperature'),
     reference_pressure_kpa: number('reference-pressure'),
+    ...(humid ? {
+      humidifier_temperature_c: number('humidifier-temperature'),
+      vapor_mole_fraction: currentVaporFraction(prefix),
+      ...(value('inlet-condition') === 'flow' ? {inlet_flow_basis: value('inlet-flow-basis')} : {}),
+    } : {}),
   };
 }
 
@@ -3148,6 +3753,8 @@ function openMeshSolveDialog() {
     'inlet-condition': setup.inlet_kind ?? 'speed',
     'outlet-mode': setup.outlet_mode ?? 'target', 'outlet-pressure': setup.outlet_pressure_pa,
     temperature: setup.temperature_c ?? 20, 'reference-pressure': setup.reference_pressure_kpa ?? 101.325,
+    'humidifier-temperature': setup.humidifier_temperature_c ?? 86,
+    'inlet-flow-basis': setup.inlet_flow_basis ?? 'dry',
     'compute-backend': defaultComputeBackend(),
     mode: setup.mode, 'end-time': setup.end_time_s ?? 0.1,
     'time-step-mode': setup.time_step_mode ?? (setup.step_count ? 'fixed' : 'adaptive'),
@@ -3263,6 +3870,14 @@ byId('mesh-fit').onclick = () => meshViewport?.fit();
 byId('mesh-hide-face').onclick = hideMeshFace;
 byId('mesh-show-faces').onclick = showMeshFaces;
 byId('mesh-clip').onchange = () => loadMeshPreview(false);
+const meshWireframeSlider = byId('mesh-wireframe-opacity');
+if (meshWireframeSlider) {
+  meshWireframeSlider.oninput = () => {
+    const out = byId('mesh-wireframe-opacity-value');
+    if (out) out.textContent = meshWireframeSlider.value + ' %';
+    meshViewport?.setWireframeOpacity(Number(meshWireframeSlider.value) / 100);
+  };
+}
 byId('quality-threshold').onchange = () => loadMeshPreview(false);
 // H hides the picked mesh face while the mesh step is shown (as in CAD).
 window.addEventListener('keydown', (event) => {
@@ -3290,7 +3905,7 @@ byId('mesh-position').oninput = () => {
   showSlicePosition();
   clearTimeout(previewTimer);
   previewAbort?.abort();
-  previewTimer = setTimeout(() => loadMeshPreview(false), 160);
+  previewTimer = setTimeout(() => loadMeshPreview(false), 40);
 };
 byId('solve-mesh-button').onclick = openMeshSolveDialog;
 byId('mesh-solve-form').onsubmit = submitSavedMesh;
@@ -3359,14 +3974,16 @@ for (const prefix of ['', 'saved-']) {
   // Runs before the form's listener, so the notes see the user's choice.
   byId(prefix + 'flow-model').onchange = () => { modelChosen[prefix] = true; };
   byId(prefix + 'fluid').onchange = () => changeFluid(prefix);
-  for (const id of ['temperature', 'reference-pressure']) {
+  for (const id of ['temperature', 'reference-pressure', 'humidifier-temperature']) {
     byId(prefix + id).addEventListener('input', () => {
       if (byId(prefix + 'fluid').value !== 'custom') changeFluid(prefix);
     });
   }
   for (const id of ['rho', 'mu']) byId(prefix + id).oninput = () => {
     byId(prefix + 'fluid').value = 'custom';
+    showHumidifiedControls(prefix);
     showFluidNote(prefix, null);
+    updateInletEquivalent(prefix);
   };
   for (const id of ['end-time', 'time-step']) byId(prefix + id).oninput = () => showTimeStep(prefix);
   byId(prefix + 'time-step-mode').onchange = () => showTimeStep(prefix);
@@ -3378,6 +3995,8 @@ for (const prefix of ['', 'saved-']) {
   const area = prefix ? () => sourceInletArea(solveSource) : inletArea;
   byId(prefix + 'inlet-condition').onchange = () => changeInletUnits(prefix, area(), true);
   byId(prefix + 'inlet-unit').onchange = () => changeInletUnits(prefix, area(), false);
+  byId(prefix + 'inlet-flow-basis').onchange = () => updateInletEquivalent(prefix);
+  byId(prefix + 'inlet-value').oninput = () => updateInletEquivalent(prefix);
   byId(prefix + 'outlet-mode').onchange = () => showOutletFields(prefix);
   byId(prefix + 'schedule-toggle').onclick = () => setScheduleOpen(prefix, byId(prefix + 'schedule-fields').hidden);
   byId(prefix + 'schedule-add').onclick = () => addScheduleRow(prefix);
@@ -3385,7 +4004,6 @@ for (const prefix of ['', 'saved-']) {
   showOutletFields(prefix);
   resetSchedule(prefix);
 }
-byId('inlet-value').oninput = updateInletEquivalent;
 for (const [form, prefix] of [['flow-form', ''], ['mesh-solve-form', 'saved-']]) {
   // Fluid, inlet, mode, mesh and schedule edits all change the Reynolds
   // number and the run estimate.
@@ -3431,6 +4049,7 @@ function navigateStep(step, updateURL = true) {
     else link.removeAttribute('aria-current');
   }
   if (updateURL && location.hash !== active.hash) history.pushState(null, '', active.hash);
+  reportUiState();
 }
 for (const link of stepLinks) link.onclick = event => {
   event.preventDefault();
@@ -3655,6 +4274,18 @@ async function loadResiduals(run) {
       const pct = Math.max(0, Math.min(100, (iter / steadyIterationLimit) * 100));
       notice('solver-step', '반복 단계 ' + formatCount(iter) + ' / ' + formatCount(steadyIterationLimit) + ' (' + format(pct, '%') + ')');
     }
+    // Solver stage card (showProgress): % of the end time for transient runs; steady runs usually
+    // converge long before the iteration limit, so they show the iteration count instead of a %.
+    const iterations = Number.isFinite(update.time) ? Math.round(update.time) : update.step;
+    solverStage = transient
+      ? {id: run.id, pct: endTime > 0 && Number.isFinite(update.time) ? (update.time / endTime) * 100 : null}
+      : {id: run.id, pct: null, text: iterations ? '반복 ' + formatCount(iterations) + '회' : ''};
+    const solverCard = document.querySelector('#flow-stages li[data-stage="foamRun"][data-state="active"]');
+    if (live && solverCard) {
+      solverCard.querySelector('small').textContent = Number.isFinite(solverStage.pct)
+        ? setStageBar(solverCard, solverStage.pct)
+        : setStageBar(solverCard, null) + (solverStage.text ? ' · ' + solverStage.text : '');
+    }
     if (transient) showStepDiagnostics(update.diagnostics, run.status);
     const rows = update.residuals;
     if (!rows.length) {
@@ -3664,7 +4295,7 @@ async function loadResiduals(run) {
     notice('residual-status', (live ? '계산 중 갱신 · ' : '') + '각 시점의 최대 초기 잔차 · 세로축 로그 눈금');
     // k and omega appear only for k-ω SST runs (cfd_case.residual_progress).
     const fields = [['p','#f6ba5c'],['Ux','#53cafa'],['Uy','#7ddba9'],['Uz','#f393cd'],['k','#b89cff'],['omega','#ff8a65']];
-    const width = 700, height = 275, x0 = 65, x1 = 675, y0 = 18, y1 = 222;
+    const width = 700, height = 430, x0 = 65, x1 = 675, y0 = 18, y1 = 376;
     const x = t => x0 + (x1-x0) * (t-rows[0].time) / ((rows.at(-1).time-rows[0].time) || 1);
     const exponent = v => Math.log10(Math.max(v, 1e-16));
     let low = -1, high = 0;
@@ -3688,10 +4319,10 @@ async function loadResiduals(run) {
       svg.append(svgNode('line',{x1:x(t),y1:y1,x2:x(t),y2:y1+5,stroke:'currentColor',opacity:0.6}),
         svgNode('text',{x:x(t),y:y1+20,fill:'currentColor','text-anchor':'middle'},formatAxis(t)));
     }
-    svg.append(svgNode('text',{x:x0,y:266,fill:'currentColor'},steady ? 'Iteration (반복 단계)' : 'Physical Time (물리 시간, s)'));
+    svg.append(svgNode('text',{x:x0,y:height - 10,fill:'currentColor'},steady ? 'Iteration (반복 단계)' : 'Physical Time (물리 시간, s)'));
     const shown = fields.filter(([field]) => rows.some(row => row[field] != null));
     shown.forEach(([field,color], i) => svg.append(svgNode('text',
-      {x:x1 - (shown.length-1-i)*55,y:266,fill:color,'text-anchor':'end'},field === 'omega' ? 'ω' : field)));
+      {x:x1 - (shown.length-1-i)*55,y:height - 10,fill:color,'text-anchor':'end'},field === 'omega' ? 'ω' : field)));
     for (const [field,color] of fields) {
       const points = rows.filter(row => row[field] != null);
       const windowSize = Math.max(1, Math.ceil(points.length / 1200));
@@ -3710,10 +4341,390 @@ async function loadResiduals(run) {
     if (residualRequest === controller) residualRequest = null;
   }
 }
-const contourPanel = createContourPanel(request, wireframeForRun, portsForRun);
+const contourPanel = createContourPanel(request, wireframeForRun, portsForRun, saveThumbnail);
 const timeHistory = createTimeHistory(request, {
   onStartChange: (run, startSec) => refreshAerodynamics(run, startSec),
 });
+
+let pathPressureData = null;
+const PATH_BAND_NAMES = {straight: '직선', turn: '턴', hole: '관통 구멍', header: '헤더'};
+const PATH_LANE_COLORS = ['#53cafa', '#7ddba9', '#f6ba5c', '#f393cd', '#b89cff'];
+const PATH_SHARED_COLOR = '#c8d6e5';
+// Lanes the user switched off (parallel channels only); shared header/hole lines always show.
+const pathLaneHidden = new Set();
+
+function pathLaneVisible(lane) {
+  return lane == null || !pathLaneHidden.has(lane);
+}
+
+function pathLineColor(lane) {
+  return lane == null ? PATH_SHARED_COLOR : PATH_LANE_COLORS[lane % PATH_LANE_COLORS.length];
+}
+
+// 3D point at path distance s on one lane: the same length scaling as path_pressure.py
+// _flatten_subsegments (each segment's polyline is stretched to its s range).
+function pathPointAt(path, s, lane) {
+  const near = path.filter((seg) => s >= seg.s_start_mm - 1e-6 && s <= seg.s_end_mm + 1e-6
+    && (lane == null ? seg.lane == null : seg.lane === lane || seg.lane == null));
+  const seg = near.find((item) => item.lane === lane) || near[0];
+  if (!seg) return null;
+  const pts = seg.points_mm;
+  const lens = pts.slice(1).map((point, i) => Math.hypot(...point.map((v, k) => v - pts[i][k])));
+  const total = lens.reduce((a, b) => a + b, 0);
+  const span = seg.s_end_mm - seg.s_start_mm;
+  let target = span > 1e-12 ? (s - seg.s_start_mm) / span * total : 0;
+  for (let i = 0; i < lens.length; i++) {
+    if (target <= lens[i] || i === lens.length - 1) {
+      const u = lens[i] > 1e-12 ? Math.max(0, Math.min(1, target / lens[i])) : 0;
+      return pts[i].map((v, k) => v + u * (pts[i + 1][k] - v));
+    }
+    target -= lens[i];
+  }
+  return pts[0];
+}
+
+function cssRgba(hex, alpha = 1) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255, alpha];
+}
+
+// Draws the centerline of the visible lanes on the contour, plus a dot per hovered line.
+function syncPathOverlay(hits = []) {
+  const data = pathPressureData;
+  if (!data?.supported || !data.path?.length || !byId('path-show-contour').checked) {
+    contourPanel.setPathOverlay(null);
+    return;
+  }
+  const single = data.geometry.lanes <= 1;
+  const lines = data.path.filter((seg) => pathLaneVisible(seg.lane)).map((seg) => ({
+    coords: seg.points_mm.flat(),
+    color: single ? [1, 1, 1, 0.95] : cssRgba(pathLineColor(seg.lane), 0.95),
+  }));
+  const markers = hits.map(({ser, color, point}) => {
+    const at = pathPointAt(data.path, point.s_mm, ser.lane);
+    return at ? {point: at, color} : null;
+  }).filter(Boolean);
+  contourPanel.setPathOverlay({lines, markers});
+}
+
+function renderPathLaneToggles(data) {
+  for (const id of ['path-lane-toggles', 'path-lane-toggles-dialog']) {
+    const box = byId(id);
+    const lanes = data?.supported ? data.geometry.lanes : 0;
+    box.hidden = lanes <= 1;
+    if (lanes <= 1) {
+      box.replaceChildren();
+      continue;
+    }
+    const title = document.createElement('span');
+    title.className = 'subtle';
+    title.textContent = 'Lanes (갈래 표시)';
+    const items = data.series.filter((ser) => ser.lane != null).map((ser) => {
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.checked = !pathLaneHidden.has(ser.lane);
+      input.onchange = () => {
+        if (input.checked) pathLaneHidden.delete(ser.lane);
+        else pathLaneHidden.add(ser.lane);
+        refreshPathPressureViews();
+      };
+      const swatch = document.createElement('i');
+      swatch.style.background = pathLineColor(ser.lane);
+      label.append(input, swatch, ser.label);
+      return label;
+    });
+    box.replaceChildren(title, ...items);
+  }
+}
+
+function refreshPathPressureViews() {
+  if (!pathPressureData?.supported) return;
+  renderPathLaneToggles(pathPressureData);
+  renderPathPressureChart(byId('path-pressure-chart'), pathPressureData, 700, 260);
+  if (byId('path-pressure-dialog').open) openPathPressureDialog();
+  syncPathOverlay();
+}
+
+// Draws the path-pressure chart into `svg` with a width x height viewBox. The results panel
+// uses 700 x 260 (scaled with the panel); the enlarged dialog passes its pixel size so the
+// text stays at page size. Hovering shows s, the band and each line's pressure at that s.
+function renderPathPressureChart(svg, data, width, height) {
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const tip = svg.parentElement?.querySelector('.chart-tip');
+  if (tip) tip.hidden = true;
+  const g = data.geometry;
+  const series = data.series.filter((ser) => pathLaneVisible(ser.lane));
+  const allPts = series.flatMap((s) => s.points);
+  if (!allPts.length) {
+    svg.replaceChildren();
+    return;
+  }
+  const x0 = 70, x1 = width - 20, y0 = 20, y1 = height - 48;
+  const sMax = Math.max(g.total_length_mm || 0, ...allPts.map((p) => p.s_mm), 1e-6);
+  let pMin = Math.min(...allPts.map((p) => p.p_pa));
+  let pMax = Math.max(...allPts.map((p) => p.p_pa));
+  if (pMax - pMin < 1e-9) { pMin -= 1; pMax += 1; }
+  const pad = (pMax - pMin) * 0.06;
+  pMin -= pad; pMax += pad;
+  const xOf = (s) => x0 + (x1 - x0) * (s / sMax);
+  const yOf = (p) => y1 - (y1 - y0) * ((p - pMin) / (pMax - pMin));
+
+  const frag = document.createDocumentFragment();
+  const bandFills = {
+    straight: 'rgba(83, 202, 250, 0.07)',
+    turn: 'rgba(246, 186, 92, 0.18)',
+    hole: 'rgba(184, 156, 255, 0.18)',
+    header: 'rgba(94, 234, 212, 0.14)',
+  };
+  for (const band of data.bands || []) {
+    const bx0 = xOf(band.s_start_mm), bx1 = xOf(band.s_end_mm);
+    if (bx1 <= bx0) continue;
+    frag.append(svgNode('rect', {
+      x: bx0, y: y0, width: bx1 - bx0, height: y1 - y0,
+      fill: bandFills[band.kind] || 'transparent',
+    }));
+  }
+  const yTicks = niceTicks(pMin, pMax, Math.max(5, Math.round((y1 - y0) / 60))).filter((v) => v >= pMin && v <= pMax);
+  for (const v of yTicks) {
+    const yy = yOf(v);
+    frag.append(
+      svgNode('line', {x1: x0, y1: yy, x2: x1, y2: yy, stroke: 'currentColor', opacity: 0.25}),
+      svgNode('text', {x: x0 - 8, y: yy + 4, fill: 'currentColor', 'text-anchor': 'end'}, formatDisplayNumber(v)),
+    );
+  }
+  const xTicks = niceTicks(0, sMax, Math.max(6, Math.round((x1 - x0) / 110))).filter((v) => v >= 0 && v <= sMax + 1e-9);
+  frag.append(svgNode('line', {x1: x0, y1: y1, x2: x1, y2: y1, stroke: 'currentColor', opacity: 0.6}));
+  for (const v of xTicks) {
+    const xx = xOf(v);
+    frag.append(
+      svgNode('line', {x1: xx, y1: y1, x2: xx, y2: y1 + 5, stroke: 'currentColor', opacity: 0.6}),
+      svgNode('text', {x: xx, y: y1 + 19, fill: 'currentColor', 'text-anchor': 'middle'}, formatDisplayNumber(v)),
+    );
+  }
+  frag.append(
+    svgNode('text', {x: x0, y: height - 12, fill: 'currentColor'}, 'Path Distance s (유로 경로 거리, mm)'),
+    svgNode('text', {x: 16, y: (y0 + y1) / 2, fill: 'currentColor', 'text-anchor': 'middle',
+      transform: `rotate(-90 16 ${(y0 + y1) / 2})`}, 'Pressure (Pa)'),
+  );
+
+  const drawn = [];
+  const legendItems = [];
+  for (const ser of series) {
+    if (!ser.points.length) continue;
+    const color = pathLineColor(ser.lane);
+    const ptsAttr = ser.points.map((p) => `${xOf(p.s_mm).toFixed(1)},${yOf(p.p_pa).toFixed(1)}`).join(' ');
+    frag.append(svgNode('polyline', {
+      points: ptsAttr, fill: 'none', stroke: color,
+      'stroke-width': ser.lane == null ? 1.8 : 2.2,
+      'stroke-dasharray': ser.lane == null ? '4 2' : 'none',
+    }));
+    drawn.push({ser, color});
+    if (g.lanes > 1 && ser.lane != null) legendItems.push([ser.label, color]);
+  }
+  legendItems.forEach(([label, color], idx) => {
+    frag.append(svgNode('text', {
+      x: x1 - (legendItems.length - 1 - idx) * 62, y: height - 12, fill: color, 'text-anchor': 'end',
+    }, label));
+  });
+
+  // Hover guide: a vertical line, one dot per line at the nearest bin, and the small tip box.
+  const guide = svgNode('g', {visibility: 'hidden', 'pointer-events': 'none'});
+  const guideLine = svgNode('line', {y1: y0, y2: y1, stroke: 'currentColor', opacity: 0.55, 'stroke-dasharray': '3 3'});
+  const dots = drawn.map(({color}) => svgNode('circle', {r: 3.5, fill: color, stroke: '#0b121e', 'stroke-width': 1}));
+  guide.append(guideLine, ...dots);
+  frag.append(guide);
+  svg.replaceChildren(frag);
+
+  const nearest = (points, s) => {
+    let best = null;
+    for (const point of points) {
+      if (!best || Math.abs(point.s_mm - s) < Math.abs(best.s_mm - s)) best = point;
+    }
+    return best;
+  };
+  const hide = () => {
+    guide.setAttribute('visibility', 'hidden');
+    if (tip) tip.hidden = true;
+    syncPathOverlay();
+  };
+  svg.onpointerleave = hide;
+  svg.onpointermove = (event) => {
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return;
+    const local = new DOMPoint(event.clientX, event.clientY).matrixTransform(ctm.inverse());
+    if (local.x < x0 || local.x > x1 || local.y < y0 || local.y > y1) {
+      hide();
+      return;
+    }
+    const s = (local.x - x0) / (x1 - x0) * sMax;
+    const hits = drawn.map(({ser, color}) => ({ser, color, point: nearest(ser.points, s)}));
+    // Lines that have no bin near the pointer (a lane outside its own path) are left out.
+    const reach = Math.max(2 * (data.bin_width_mm || 0), sMax / 200);
+    const shown = hits.filter((hit) => hit.point && Math.abs(hit.point.s_mm - s) <= reach);
+    if (!shown.length) {
+      hide();
+      return;
+    }
+    const sAt = shown[0].point.s_mm;
+    guideLine.setAttribute('x1', xOf(sAt));
+    guideLine.setAttribute('x2', xOf(sAt));
+    hits.forEach((hit, idx) => {
+      const visible = shown.includes(hit);
+      dots[idx].setAttribute('visibility', visible ? 'visible' : 'hidden');
+      if (visible) {
+        dots[idx].setAttribute('cx', xOf(hit.point.s_mm));
+        dots[idx].setAttribute('cy', yOf(hit.point.p_pa));
+      }
+    });
+    guide.setAttribute('visibility', 'visible');
+    syncPathOverlay(shown);
+    if (!tip) return;
+    const band = (data.bands || []).find((item) => sAt >= item.s_start_mm && sAt <= item.s_end_mm);
+    const head = document.createElement('strong');
+    head.textContent = `s = ${formatDisplayNumber(sAt)} mm${band ? ' · ' + (PATH_BAND_NAMES[band.kind] || band.kind) : ''}`;
+    const lines = shown.map(({ser, color, point}) => {
+      const line = document.createElement('span');
+      const swatch = document.createElement('i');
+      swatch.style.background = color;
+      line.append(swatch, `${shown.length > 1 || g.lanes > 1 ? (ser.label || '공통') + ' ' : 'p '}${formatDisplayNumber(point.p_pa)} Pa`);
+      return line;
+    });
+    tip.replaceChildren(head, ...lines);
+    tip.hidden = false;
+    const box = svg.parentElement.getBoundingClientRect();
+    const left = event.clientX - box.left + 14;
+    const top = event.clientY - box.top + 14;
+    tip.style.left = Math.min(left, box.width - tip.offsetWidth - 4) + 'px';
+    tip.style.top = (top + tip.offsetHeight > box.height ? top - tip.offsetHeight - 22 : top) + 'px';
+  };
+}
+
+function openPathPressureDialog() {
+  const dialog = byId('path-pressure-dialog');
+  if (!pathPressureData?.supported) return;
+  byId('path-pressure-dialog-meta').textContent = byId('path-pressure-meta').textContent;
+  if (!dialog.open) dialog.showModal();
+  const svg = byId('path-pressure-chart-large');
+  const box = svg.parentElement.getBoundingClientRect();
+  renderPathPressureChart(svg, pathPressureData, Math.max(480, Math.round(box.width)), Math.max(300, Math.round(box.height)));
+}
+
+let pathPressureKey = '';
+let pathPressureAbort = null;
+
+function drawPathPressure(data) {
+  const svg = byId('path-pressure-chart');
+  const body = byId('path-pressure-body');
+  const meta = byId('path-pressure-meta');
+  const noteEl = byId('path-pressure-note');
+  if (!data?.supported) {
+    pathPressureData = null;
+    renderPathLaneToggles(null);
+    syncPathOverlay();
+    body.hidden = true;
+    meta.textContent = '';
+    noteEl.textContent = data?.reason || '사행 유로 생성기로 만든 형상만 경로 압력 분포를 표시합니다.';
+    svg.replaceChildren();
+    return;
+  }
+  body.hidden = false;
+  const g = data.geometry;
+  const b = data.breakdown;
+  const avgLabel = data.averaging === 'volume' ? '체적 가중 평균' : '단순 셀 평균';
+  meta.textContent = `${g.lanes > 1 ? g.lanes + '갈래 · ' : ''}총 경로 ${formatDisplayNumber(g.total_length_mm)} mm · ${avgLabel} (구간 ${formatDisplayNumber(data.bin_width_mm)} mm)`;
+  const diffNote = b.gradient_diff_pct != null && Math.abs(b.gradient_diff_pct) > 5
+    ? ` 직선 기울기가 완전 발달 이론보다 ${b.gradient_diff_pct > 0 ? '+' : ''}${formatDisplayNumber(b.gradient_diff_pct)} % 다릅니다(짧은 직선 구간의 발달 유동·턴 이후 이차 유동 영향).`
+    : '';
+  noteEl.textContent = `입구(s = 0)에서 출구까지의 중심선 거리별 평균 압력입니다.${diffNote}`;
+
+  if (pathPressureData !== data) pathLaneHidden.clear();
+  pathPressureData = data;
+  renderPathLaneToggles(data);
+  renderPathPressureChart(svg, data, 700, 260);
+  if (byId('path-pressure-dialog').open) openPathPressureDialog();
+  syncPathOverlay();
+
+  const pctText = (v) => formatDisplayNumber(v) + ' %';
+  const rows = [
+    ['Straight Friction (직선 마찰)', formatDisplayNumber(b.straight_friction_pa), pctText(b.straight_friction_pct),
+      `평균 G ${formatDisplayNumber(b.mean_gradient_pa_mm)} Pa/mm (이론 ${formatDisplayNumber(b.theory_gradient_pa_mm)} Pa/mm)`],
+    ['Turn Loss (턴 손실)', formatDisplayNumber(b.turn_loss_pa), pctText(b.turn_loss_pct),
+      `턴 ${formatCount(b.turn_count_per_lane)}개 · 평균 K = ${formatDisplayNumber(b.mean_turn_k)}`],
+    ['Inlet / Outlet (입·출구 구멍·헤더)', formatDisplayNumber(b.ports_loss_pa), pctText(b.ports_loss_pct),
+      `입구 ${formatDisplayNumber(b.inlet_loss_pa)} Pa · 출구 ${formatDisplayNumber(b.outlet_loss_pa)} Pa`],
+    ['Remainder (나머지)', formatDisplayNumber(b.remainder_pa), pctText(b.remainder_pct),
+      `턴 중심선 마찰 ${formatDisplayNumber(b.turn_friction_pa)} Pa 포함`],
+    ['Total ΔP (전체 압력강하)', formatDisplayNumber(b.total_pa), '100 %',
+      `입구 ${formatDisplayNumber(b.p_inlet_pa)} → 출구 ${formatDisplayNumber(b.p_outlet_pa)} Pa`],
+  ];
+  const tbody = byId('loss-breakdown-rows');
+  tbody.replaceChildren(...rows.map((cells, idx) => {
+    const tr = document.createElement('tr');
+    if (idx === rows.length - 1) tr.className = 'loss-total';
+    for (const text of cells) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      tr.append(td);
+    }
+    return tr;
+  }));
+
+  const facts = [
+    ['직선 기울기 G (실측 / 이론)', `${formatDisplayNumber(b.mean_gradient_pa_mm)} / ${formatDisplayNumber(b.theory_gradient_pa_mm)} Pa/mm (${b.gradient_diff_pct >= 0 ? '+' : ''}${formatDisplayNumber(b.gradient_diff_pct)} %)`],
+    ['턴 평균 손실계수 K', formatDisplayNumber(b.mean_turn_k)],
+    ['채널 평균 속도 V', `${formatDisplayNumber(b.channel_velocity_m_s)} m/s (동압 ${formatDisplayNumber(b.dynamic_pressure_pa)} Pa)`],
+    ['정사각·직사각 f·Re (Darcy)', formatDisplayNumber(b.f_re_darcy)],
+  ];
+  byId('path-pressure-facts').replaceChildren(...facts.map(([term, val]) => description(term, val)));
+}
+
+byId('path-pressure-chart').onclick = openPathPressureDialog;
+byId('path-pressure-expand').onclick = openPathPressureDialog;
+byId('path-show-contour').onchange = () => syncPathOverlay();
+byId('path-pressure-dialog-close').onclick = () => byId('path-pressure-dialog').close();
+// A click on the dimmed backdrop (outside the dialog box) closes it too.
+byId('path-pressure-dialog').onclick = (event) => {
+  if (event.target === byId('path-pressure-dialog')) byId('path-pressure-dialog').close();
+};
+window.addEventListener('resize', () => {
+  if (byId('path-pressure-dialog').open) openPathPressureDialog();
+});
+
+async function updatePathPressure(run) {
+  const section = byId('results-path-pressure');
+  if (!run || run.status !== 'complete' || run.mesh_only) {
+    pathPressureKey = '';
+    pathPressureAbort?.abort();
+    pathPressureData = null;
+    syncPathOverlay();
+    if (byId('path-pressure-dialog').open) byId('path-pressure-dialog').close();
+    section.hidden = true;
+    return;
+  }
+  const key = run.id + ':' + Boolean(run.setup?.serpentine);
+  if (key === pathPressureKey) return;
+  pathPressureKey = key;
+  pathPressureAbort?.abort();
+  section.hidden = false;
+  byId('path-pressure-body').hidden = true;
+  byId('path-pressure-meta').textContent = '';
+  byId('path-pressure-note').textContent = '경로 압력 분포 계산 중…';
+  pathPressureData = null;
+  syncPathOverlay();
+  const controller = new AbortController();
+  pathPressureAbort = controller;
+  try {
+    const data = await request(runPath + '/' + run.id + '/path-pressure', undefined, controller.signal);
+    if (controller.signal.aborted) return;
+    drawPathPressure(data);
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      byId('path-pressure-body').hidden = true;
+      byId('path-pressure-note').textContent = error.message;
+    }
+  }
+}
 window.addEventListener('popstate', () => {
   navigateStep(currentStep(), false);
   chooseRun(new URL(location.href).searchParams.get('run'));
@@ -3723,6 +4734,11 @@ window.addEventListener('popstate', () => {
 try {
   viewport = createViewport(byId('domain-canvas'), {
     allowSectionPick: true,
+    captureName: 'Fluid-Domain',
+    captureDetails: () => ({
+      title: 'Fluid Domain (유체 체적)',
+      lines: [projectName(documentState) || 'CAD 프로젝트', formatVolume(cadVolume)],
+    }),
     onPick: (face) => { if (face) setPort(activePort, face.ref); },
   });
   byId('domain-section').onclick = (event) => {
@@ -3749,5 +4765,142 @@ byId('design-compare-clear').onclick = () => {
   showDesignComparison();
 };
 showDesignComparison();
+// Fold-style draggable vertical splitter shared across Setup, Mesh, Run, and Results.
+(() => {
+  const splitKey = 'flowform.cfdSplit';
+  const applySplit = (pct) => {
+    const clamped = Math.min(76, Math.max(26, Number(pct) || 54));
+    document.documentElement.style.setProperty('--cfd-split', clamped.toFixed(2) + '%');
+    return clamped;
+  };
+  try {
+    const stored = localStorage.getItem(splitKey);
+    if (stored) applySplit(stored);
+  } catch { /* Ignore storage errors. */ }
+  for (const handle of document.querySelectorAll('.split-handle')) {
+    let dragging = null;
+    handle.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      const parent = handle.parentElement;
+      if (!parent) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      handle.dataset.dragging = 'true';
+      dragging = {id: event.pointerId, rect: parent.getBoundingClientRect(), last: 54};
+    });
+    handle.addEventListener('pointermove', (event) => {
+      if (!dragging || dragging.id !== event.pointerId) return;
+      const {left, width} = dragging.rect;
+      if (width <= 0) return;
+      dragging.last = applySplit(((event.clientX - left) / width) * 100);
+    });
+    const finish = (event) => {
+      if (!dragging || dragging.id !== event.pointerId) return;
+      delete handle.dataset.dragging;
+      try { localStorage.setItem(splitKey, dragging.last.toFixed(2)); } catch { /* Ignore. */ }
+      dragging = null;
+    };
+    handle.addEventListener('pointerup', finish);
+    handle.addEventListener('pointercancel', finish);
+    handle.addEventListener('dblclick', () => {
+      const value = applySplit(54);
+      try { localStorage.setItem(splitKey, value.toFixed(2)); } catch { /* Ignore. */ }
+    });
+  }
+})();
+for (const id of ['contour-field', 'contour-axis', 'contour-position', 'contour-vectors', 'contour-smooth', 'mesh-section']) {
+  byId(id)?.addEventListener('change', reportUiState);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) reportUiState(); });
+
+function applyUiCommand(cmd) {
+  if (!cmd || typeof cmd !== 'object') return;
+  const fire = (el, type) => el?.dispatchEvent(new Event(type, {bubbles: true}));
+  if (cmd.run_id) {
+    chooseRun(cmd.run_id, 'replaceState');
+    refresh();
+  }
+  if (cmd.step) navigateStep(cmd.step, true);
+  if (cmd.contour_field != null) {
+    const el = byId('contour-field');
+    if (el) { el.value = cmd.contour_field; fire(el, 'change'); }
+  }
+  if (cmd.contour_axis != null) {
+    const el = byId('contour-axis');
+    if (el) { el.value = cmd.contour_axis; fire(el, 'change'); }
+  }
+  if (cmd.contour_fraction != null) {
+    const el = byId('contour-position');
+    if (el) {
+      el.value = String(Math.round(cmd.contour_fraction * Number(el.max || 1000)));
+      fire(el, 'input');
+      fire(el, 'change');
+    }
+  }
+  if (cmd.contour_vectors != null) {
+    const el = byId('contour-vectors');
+    if (el) { el.checked = Boolean(cmd.contour_vectors); fire(el, 'change'); }
+  }
+  if (cmd.contour_vector_mode != null) {
+    const el = byId('vector-mode');
+    if (el) { el.value = cmd.contour_vector_mode; fire(el, 'change'); }
+  }
+  if (cmd.contour_smooth != null) {
+    const el = byId('contour-smooth');
+    if (el) { el.checked = Boolean(cmd.contour_smooth); fire(el, 'change'); }
+  }
+  if (cmd.contour_opacity != null) {
+    const el = byId('contour-opacity');
+    if (el) { el.value = String(cmd.contour_opacity); fire(el, 'input'); }
+  }
+  if (cmd.color_range_mode != null) {
+    const el = byId('color-range-mode');
+    if (el) { el.value = cmd.color_range_mode; fire(el, 'change'); }
+  }
+  if (cmd.color_range_min != null) {
+    const el = byId('color-range-min');
+    if (el) { el.value = String(cmd.color_range_min); fire(el, 'change'); }
+  }
+  if (cmd.color_range_max != null) {
+    const el = byId('color-range-max');
+    if (el) { el.value = String(cmd.color_range_max); fire(el, 'change'); }
+  }
+  if (cmd.contour_view === 'iso') byId('contour-iso')?.click();
+  else if (cmd.contour_view === 'section') byId('contour-section-view')?.click();
+  else if (cmd.contour_view === 'fit') byId('contour-fit')?.click();
+  if (cmd.mesh_section != null) {
+    const el = byId('mesh-section');
+    if (el) { el.value = cmd.mesh_section; fire(el, 'change'); }
+  }
+  if (cmd.mesh_fraction != null) {
+    const el = byId('mesh-position');
+    if (el) {
+      el.value = String(Math.round(cmd.mesh_fraction * Number(el.max || 1000)));
+      fire(el, 'input');
+    }
+  }
+  if (cmd.scroll_to) byId(cmd.scroll_to)?.scrollIntoView({behavior: 'smooth', block: 'start'});
+  reportUiState();
+}
+
+let lastUiCmdSeq = null;
+async function pollUiCommands() {
+  if (!document.hidden) {
+    try {
+      const after = lastUiCmdSeq === null ? 0 : lastUiCmdSeq;
+      const data = await request('/api/flow/ui-command?after=' + after);
+      if (lastUiCmdSeq === null) {
+        lastUiCmdSeq = data.seq ?? 0;
+      } else {
+        if (typeof data.seq === 'number') lastUiCmdSeq = data.seq;
+        for (const item of data.commands ?? []) applyUiCommand(item.command);
+      }
+    } catch { /* Ignore transient polling errors. */ }
+  }
+  setTimeout(pollUiCommands, 700);
+}
+
 request('/api/flow/environment').then(showEnvironment).catch((error) => notice('request-error', error.message));
 refresh();
+reportUiState();
+pollUiCommands();

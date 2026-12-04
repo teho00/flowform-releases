@@ -1,5 +1,6 @@
 """Exercise the local server with generated cases, without requiring OpenFOAM."""
 
+import base64
 import csv
 import io
 import json
@@ -85,6 +86,42 @@ def await_terminal_run(server, run_id):
 
 
 class AppIntegrationTest(unittest.TestCase):
+    def test_run_thumbnail_upload_and_download(self):
+        # One small WebP, plus a legacy SVG that must not satisfy the GET.
+        image = base64.b64decode("UklGRjgAAABXRUJQVlA4ICwAAADwAQCdASoCAAIAAUAmJaACdLoB+AAETAAA/u+9V/43bjDfgu/33oDeBgAAAA==")
+        with tempfile.TemporaryDirectory(prefix="flowform-thumbnail-") as temporary:
+            directory = Path(temporary)
+            ids = ("111111111111", "222222222222", "333333333333")
+            for run_id, status, mesh_only in zip(ids, ("complete", "complete", "running"), (False, True, False)):
+                folder = directory / "flow" / run_id
+                folder.mkdir(parents=True)
+                (folder / "run.json").write_text(json.dumps({
+                    "id": run_id, "status": status, "mesh_only": mesh_only, "setup": {}, "created_at": "2026-12-03",
+                }), encoding="utf-8")
+            (directory / "flow" / ids[0] / "thumbnail.svg").write_text("<svg/>", encoding="utf-8")
+
+            with running_server(directory, demo=True) as server:
+                def route(run_id):
+                    return f"/api/flow/runs/{run_id}/thumbnail"
+
+                def upload(run_id, content, overwrite=False):
+                    body = json.dumps({"data_url": content, "overwrite": overwrite}).encode()
+                    return get_json(server, route(run_id), data=body)
+
+                webp = "data:image/webp;base64," + base64.b64encode(image).decode()
+                self.assertEqual(get_json(server, route(ids[0]))[0], 404)
+                self.assertEqual(upload(ids[2], webp)[0], 409)
+                self.assertEqual(upload(ids[0], "data:image/webp;base64,QUJD")[0], 400)
+                oversized = "data:image/jpeg;base64," + base64.b64encode(b"x" * 65537).decode()
+                self.assertEqual(upload(ids[0], oversized)[0], 413)
+                for run_id in ids[:2]:
+                    status, saved = upload(run_id, webp)
+                    self.assertEqual(status, 200, saved)
+                    self.assertEqual(upload(run_id, webp)[1], saved)
+                    with urlopen(server + route(run_id), timeout=5) as response:
+                        self.assertEqual(response.headers.get_content_type(), "image/webp")
+                        self.assertEqual(response.read(), image)
+
     def test_demo_runs_generate_results_and_survive_restart(self):
         with tempfile.TemporaryDirectory(prefix="openfoam-app-test-") as temporary:
             runs_dir = Path(temporary)
@@ -324,6 +361,55 @@ class DesktopFallbackTest(unittest.TestCase):
         self.assertGreater(gmsh_seen[0], 0)
         self.assertGreaterEqual(gmsh_seen[-1], 90)
         self.assertLess(gmsh_seen[-1], 100)
+
+    def test_ui_state_round_trip(self):
+        with tempfile.TemporaryDirectory(prefix="openfoam-app-ui-") as temporary:
+            with running_server(Path(temporary), demo=True) as server:
+                status, initial = get_json(server, "/api/flow/ui-state")
+                self.assertEqual((status, initial), (200, {}))
+                status, posted = get_json(server, "/api/flow/ui-state", data=json.dumps({
+                    "step": "results",
+                    "run_id": "abc123def456",
+                    "contour_field": "q",
+                    "contour_axis": "z",
+                    "contour_fraction": 0.5,
+                    "contour_vectors": True,
+                    "contour_smooth": True,
+                    "mesh_section": "",
+                }).encode("utf-8"))
+                self.assertEqual((status, posted), (200, {"ok": True}))
+                status, loaded = get_json(server, "/api/flow/ui-state")
+                self.assertEqual(status, 200)
+                self.assertEqual(loaded["step"], "results")
+                self.assertEqual(loaded["run_id"], "abc123def456")
+                self.assertEqual(loaded["contour_field"], "q")
+                self.assertTrue(loaded["contour_vectors"])
+                self.assertIn("updated_at", loaded)
+                bad_status, _ = get_json(server, "/api/flow/ui-state", data=json.dumps({"step": "unknown"}).encode("utf-8"))
+                self.assertEqual(bad_status, 400)
+
+    def test_ui_command_queue(self):
+        with tempfile.TemporaryDirectory(prefix="openfoam-app-cmd-") as temporary:
+            with running_server(Path(temporary), demo=True) as server:
+                status, initial = get_json(server, "/api/flow/ui-command?after=0")
+                self.assertEqual((status, initial), (200, {"seq": 0, "commands": []}))
+                status, posted = get_json(server, "/api/flow/ui-command", data=json.dumps({
+                    "step": "results",
+                    "run_id": "abc123def456",
+                    "contour_field": "q",
+                    "color_range_mode": "manual",
+                    "color_range_min": 0,
+                }).encode("utf-8"))
+                self.assertEqual((status, posted), (200, {"ok": True, "seq": 1}))
+                status, pending = get_json(server, "/api/flow/ui-command?after=0")
+                self.assertEqual(status, 200)
+                self.assertEqual(pending["seq"], 1)
+                self.assertEqual(len(pending["commands"]), 1)
+                self.assertEqual(pending["commands"][0]["command"]["contour_field"], "q")
+                status, caught_up = get_json(server, "/api/flow/ui-command?after=1")
+                self.assertEqual((status, caught_up), (200, {"seq": 1, "commands": []}))
+                bad_status, _ = get_json(server, "/api/flow/ui-command", data=json.dumps({}).encode("utf-8"))
+                self.assertEqual(bad_status, 400)
 
 
 if __name__ == "__main__":

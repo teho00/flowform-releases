@@ -68,7 +68,8 @@ def first_layer_mm(setup):
         return LAYER_FINAL_RELATIVE * setup["mesh_mm"] / ratio ** (layers - 1)
     return total * (ratio - 1) / (ratio ** layers - 1)
 # Fluid presets (channel_ui/fluid-properties.js FLUIDS) and direct input.
-FLUIDS = ("air", "water", "hydrogen", "oxygen", "nitrogen", "helium", "carbon_dioxide", "custom")
+FLUIDS = ("air", "water", "hydrogen", "oxygen", "humidified_hydrogen", "humidified_oxygen",
+          "nitrogen", "helium", "carbon_dioxide", "custom")
 GPU_BIN_DIR = "/opt/openfoam14/platforms/linux64GccDPInt32Opt/bin"
 FOAM_BASHRC = "/opt/openfoam14/etc/bashrc"
 _wsl_environment = None
@@ -466,9 +467,16 @@ def parse_conditions(body):
     for key, label, minimum in (
         ("temperature_c", "기준 온도 (°C)", -273.149),
         ("reference_pressure_kpa", "기준 절대압 (kPa)", 1e-9),
+        ("humidifier_temperature_c", "가습기 온도 (°C)", 0.01),
     ):
-        if key in body:
+        if key in body and body[key] is not None:
             setup[key] = number(body, key, label, minimum=minimum)
+    if body.get("vapor_mole_fraction") is not None:
+        setup["vapor_mole_fraction"] = number(body, "vapor_mole_fraction", "수증기 몰분율", minimum=0, maximum=0.999999)
+    if body.get("inlet_flow_basis") is not None:
+        if body["inlet_flow_basis"] not in ("dry", "actual"):
+            raise ValueError("유량 기준은 건조 가스 기준 또는 입력 그대로를 선택하세요.")
+        setup["inlet_flow_basis"] = body["inlet_flow_basis"]
     if "inlet_kind" in body or "inlet_unit" in body:
         kind, unit = body.get("inlet_kind"), body.get("inlet_unit")
         units = {"speed": ("m/s", "km/h", "cm/s", "mm/s"), "flow": ("mL/min", "L/min", "mL/s", "m³/s")}

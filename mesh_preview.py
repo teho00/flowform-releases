@@ -1,16 +1,19 @@
 """Read boundary polygons and cell cross-sections from a saved Gmsh mesh."""
 
 import math
+from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
+
+import numpy as np
 
 from cfd_mesh import MAX_CELLS
 
 
 PATCH_NAMES = ("inlet", "outlet", "walls")
 OPTIONAL_PATCH_NAMES = ("slip", "freestream", "movingGround", "body")
-PATCH_LIMITS = {"inlet": 8_000, "outlet": 8_000, "walls": 40_000, "slip": 20_000, "freestream": 20_000, "movingGround": 20_000, "body": 30_000}
-SECTION_LIMIT = 30_000
+PATCH_LIMITS = {"inlet": 30_000, "outlet": 30_000, "walls": 160_000, "slip": 60_000, "freestream": 60_000, "movingGround": 60_000, "body": 160_000}
+SECTION_LIMIT = 80_000
 TET_EDGES = tuple(combinations(range(4), 2))
 HEX_EDGES = (
     (0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4),
@@ -266,45 +269,94 @@ def smooth_regions(faces, points):
     return [numbers.setdefault(root(index), len(numbers) + 1) for index in range(len(faces))]
 
 
+def cell_section_index(points, faces, owners, neighbours, cells):
+    """Build per-cell face lists and axis-aligned cell bounds (mm) for fast slicing."""
+    by_cell = [[] for _ in range(cells)]
+    for index, cell in enumerate(owners):
+        by_cell[cell].append(faces[index])
+    for index, cell in enumerate(neighbours):
+        by_cell[cell].append(faces[index])
+    pts = np.asarray(points, dtype=np.float64)
+    n_faces = len(faces)
+    face_min = np.full((n_faces, 3), np.inf, dtype=np.float64)
+    face_max = np.full((n_faces, 3), -np.inf, dtype=np.float64)
+    if n_faces:
+        lengths = np.fromiter((len(face) for face in faces), dtype=np.intp, count=n_faces)
+        total_verts = int(lengths.sum())
+        if total_verts:
+            flat_nodes = np.fromiter((node for face in faces for node in face), dtype=np.intp, count=total_verts)
+            flat_faces = np.repeat(np.arange(n_faces, dtype=np.intp), lengths)
+            coords = pts[flat_nodes]
+            np.minimum.at(face_min, flat_faces, coords)
+            np.maximum.at(face_max, flat_faces, coords)
+    cell_min = np.full((cells, 3), np.inf, dtype=np.float64)
+    cell_max = np.full((cells, 3), -np.inf, dtype=np.float64)
+    owners_arr = np.asarray(owners, dtype=np.intp)
+    if owners_arr.size:
+        np.minimum.at(cell_min, owners_arr, face_min)
+        np.maximum.at(cell_max, owners_arr, face_max)
+    neigh_arr = np.asarray(neighbours, dtype=np.intp)
+    if neigh_arr.size:
+        np.minimum.at(cell_min, neigh_arr, face_min[:neigh_arr.size])
+        np.maximum.at(cell_max, neigh_arr, face_max[:neigh_arr.size])
+    return by_cell, cell_min, cell_max
+
+
+def _polymesh_stamp(mesh_dir):
+    names = ("points", "faces", "owner", "neighbour", "boundary")
+    stamps = []
+    for name in names:
+        stat = (mesh_dir / name).stat()
+        stamps.append((stat.st_mtime_ns, stat.st_size))
+    return tuple(stamps)
+
+
+@lru_cache(maxsize=1)
+def _load_polymesh(mesh_dir_str, stamp):
+    import cfd_case  # Local: cfd_case is not needed for Gmsh previews.
+    mesh_dir = Path(mesh_dir_str)
+    patches = cfd_case.boundary_patches(mesh_dir / "boundary")
+    owners, neighbours = (cfd_case.labels(mesh_dir / name) for name in ("owner", "neighbour"))
+    points = [tuple(1000 * value for value in point) for point in cfd_case.mesh_points(mesh_dir)]
+    faces = list(cfd_case.mesh_faces(mesh_dir, len(owners), len(points)))
+    count = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
+    if not 0 < count <= MAX_CELLS:
+        raise ValueError("저장된 OpenFOAM 메쉬의 셀 수가 올바르지 않습니다.")
+    bounds = [min(axis_values) for axis_values in zip(*points)] + [max(axis_values) for axis_values in zip(*points)]
+    by_cell, cell_min, cell_max = cell_section_index(points, faces, owners, neighbours, count)
+    cells = {}
+    for cell_faces in by_cell:
+        kind = cell_kind(cell_faces)
+        cells[kind] = cells.get(kind, 0) + 1
+    return patches, points, bounds, faces, by_cell, cells, cell_min, cell_max
+
+
 def preview_polymesh(mesh_dir, axis=None, fraction=0.5, clip=False):
     """The same preview from an OpenFOAM polyMesh (snappyHexMesh meshes have no Gmsh file)."""
-    import cfd_case  # Local: cfd_case is not needed for Gmsh previews.
     if axis is not None and axis not in ("x", "y", "z"):
         raise ValueError("단면 축은 X, Y 또는 Z입니다.")
     if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
         raise ValueError("단면 위치는 0부터 1 사이여야 합니다.")
     mesh_dir = Path(mesh_dir)
     try:
-        patches = cfd_case.boundary_patches(mesh_dir / "boundary")
-        owners, neighbours = (cfd_case.labels(mesh_dir / name) for name in ("owner", "neighbour"))
-        points = [tuple(1000 * value for value in point) for point in cfd_case.mesh_points(mesh_dir)]
-        faces = list(cfd_case.mesh_faces(mesh_dir, len(owners), len(points)))
+        patches, points, bounds, faces, by_cell, cells, cell_min, cell_max = _load_polymesh(
+            str(mesh_dir), _polymesh_stamp(mesh_dir)
+        )
     except (ValueError, OSError) as error:
         raise ValueError("저장된 OpenFOAM 메쉬를 읽을 수 없습니다.") from error
-    count = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
-    if not 0 < count <= MAX_CELLS:
-        raise ValueError("저장된 OpenFOAM 메쉬의 셀 수가 올바르지 않습니다.")
-    bounds = [min(axis_values) for axis_values in zip(*points)] + [max(axis_values) for axis_values in zip(*points)]
-    by_cell = [[] for _ in range(count)]
-    for index, cell in enumerate(owners):
-        by_cell[cell].append(faces[index])
-    for index, cell in enumerate(neighbours):
-        by_cell[cell].append(faces[index])
-    cells = {}
-    for cell_faces in by_cell:
-        kind = cell_kind(cell_faces)
-        cells[kind] = cells.get(kind, 0) + 1
     section, position, offsets = PreviewSample(SECTION_LIMIT), None, None
+    index = "xyz".index(axis) if axis is not None else None
+    epsilon = 0.0
     if axis is not None:
-        index = "xyz".index(axis)
         low, high = bounds[index], bounds[index + 3]
         position = low + (high - low) * fraction
         epsilon = max((high - low) * 1e-12, math.ulp(position) * 8)
-        offsets = [point[index] - position for point in points]
-        offsets = [offset if abs(offset) > epsilon else 0 for offset in offsets]
     active_names = tuple(name for name in (*PATCH_NAMES, *OPTIONAL_PATCH_NAMES) if patches.get(name, (0, 0))[1])
     patch_samples = {name: PreviewSample(PATCH_LIMITS[name]) for name in active_names}
     if axis is None or clip:
+        if clip:
+            offsets = [point[index] - position for point in points]
+            offsets = [offset if abs(offset) > epsilon else 0 for offset in offsets]
         for name in active_names:
             start, size = patches[name]
             boundary = faces[start:start + size]
@@ -312,18 +364,21 @@ def preview_polymesh(mesh_dir, axis=None, fraction=0.5, clip=False):
                 if axis is None or all(offsets[node] <= 0 for node in face):
                     patch_samples[name].append((face, region))
     if axis is not None:
+        candidates = np.flatnonzero((cell_min[:, index] <= position + epsilon) & (cell_max[:, index] >= position - epsilon))
+        local_offsets = offsets if offsets is not None else {}
         coplanar = set()
-        for cell_faces in by_cell:
-            nodes = {node for face in cell_faces for node in face}
-            if min(offsets[node] for node in nodes) > 0 or max(offsets[node] for node in nodes) < 0:
-                continue
+        for cell_idx in candidates.tolist():
+            cell_faces = by_cell[cell_idx]
             labels, edges = {}, set()
             for face in cell_faces:
                 for node in face:
                     labels.setdefault(node, len(labels))
+                    if offsets is None and node not in local_offsets:
+                        off = points[node][index] - position
+                        local_offsets[node] = off if abs(off) > epsilon else 0.0
                 for a, b in zip(face, (*face[1:], face[0])):
                     edges.add(tuple(sorted((labels[a], labels[b]))))
-            polygon = cut_polygon(tuple(labels), sorted(edges), points, offsets, index, position, epsilon)
+            polygon = cut_polygon(tuple(labels), sorted(edges), points, local_offsets, index, position, epsilon)
             if polygon is None:
                 continue
             keys = tuple(sorted(key[0] for key, _ in polygon if key[0] == key[1]))

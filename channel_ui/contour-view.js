@@ -1,4 +1,4 @@
-import {createViewport, formatCount, formatDisplayNumber as format, sectionEntry} from '/cad-view.js';
+import {captureLength, createViewport, formatCount, formatDisplayNumber as format, sectionEntry} from '/cad-view.js';
 
 import {MAX_PLAYBACK_SECONDS, playbackPlan} from '/contour-playback.js';
 import {encodeWebm, webmAvailable} from '/contour-webm.js';
@@ -105,23 +105,69 @@ function vectorArrowFaces(vectors, axis, opts, speedRange) {
 
 // low/high: color limits; values outside them take the end colors.
 // ports: inlet/outlet/GDL overlay faces (flow.js portsForRun) whose toggles are on.
-function contourModel(data, axis, wireframe, low, high, ports = [], opacity = 1, vectorFaces = []) {
+export function contourModel(data, axis, wireframe, low, high, ports = [], opacity = 1, vectorFaces = [], smooth = true) {
   const alpha = axis ? Math.max(0, Math.min(1, opacity)) : 1;
   const faces = [];
-  if (alpha > 0.001) {
-    const bins = Array.from({length: colorBins}, () => []);
+  if (alpha > 0.001 && data.polygons.length) {
     const span = high - low;
-    for (let index = 0; index < data.polygons.length; index++) {
-      const nodes = data.polygons[index];
-      const fraction = span > 0 ? (data.values[index] - low) / span : 0.5;
-      const bucket = Math.round(Math.max(0, Math.min(1, fraction)) * (colorBins - 1));
-      for (let triangle = 1; triangle + 1 < nodes.length; triangle++) {
-        const points = data.points_mm;
-        bins[bucket].push(...points[nodes[0]], ...points[nodes[triangle]], ...points[nodes[triangle + 1]]);
+    const points = data.points_mm;
+    if (smooth) {
+      const nPts = points.length;
+      const sum = new Float64Array(nPts);
+      const cnt = new Uint32Array(nPts);
+      let triCount = 0;
+      for (let i = 0; i < data.polygons.length; i++) {
+        const nodes = data.polygons[i];
+        if (nodes.length >= 3) triCount += nodes.length - 2;
+        const v = data.values[i];
+        for (let k = 0; k < nodes.length; k++) {
+          const n = nodes[k];
+          sum[n] += v;
+          cnt[n] += 1;
+        }
       }
-    }
-    for (let id = 0; id < bins.length; id++) {
-      if (bins[id].length) faces.push({id, positions: bins[id], color: colorAt(id / (colorBins - 1), alpha)});
+      const nodeRgb = new Float32Array(nPts * 3);
+      for (let n = 0; n < nPts; n++) {
+        if (!cnt[n]) continue;
+        const frac = span > 0 ? (sum[n] / cnt[n] - low) / span : 0.5;
+        const c = colorAt(frac, 1);
+        const o = n * 3;
+        nodeRgb[o] = c[0]; nodeRgb[o + 1] = c[1]; nodeRgb[o + 2] = c[2];
+      }
+      const positions = new Float32Array(triCount * 9);
+      const vertColors = new Float32Array(triCount * 9);
+      let pOff = 0;
+      for (let i = 0; i < data.polygons.length; i++) {
+        const nodes = data.polygons[i];
+        if (nodes.length < 3) continue;
+        const n0 = nodes[0], p0 = points[n0], c0 = n0 * 3;
+        for (let t = 1; t + 1 < nodes.length; t++) {
+          const n1 = nodes[t], n2 = nodes[t + 1];
+          const p1 = points[n1], p2 = points[n2];
+          const c1 = n1 * 3, c2 = n2 * 3;
+          positions[pOff] = p0[0]; positions[pOff + 1] = p0[1]; positions[pOff + 2] = p0[2];
+          positions[pOff + 3] = p1[0]; positions[pOff + 4] = p1[1]; positions[pOff + 5] = p1[2];
+          positions[pOff + 6] = p2[0]; positions[pOff + 7] = p2[1]; positions[pOff + 8] = p2[2];
+          vertColors[pOff] = nodeRgb[c0]; vertColors[pOff + 1] = nodeRgb[c0 + 1]; vertColors[pOff + 2] = nodeRgb[c0 + 2];
+          vertColors[pOff + 3] = nodeRgb[c1]; vertColors[pOff + 4] = nodeRgb[c1 + 1]; vertColors[pOff + 5] = nodeRgb[c1 + 2];
+          vertColors[pOff + 6] = nodeRgb[c2]; vertColors[pOff + 7] = nodeRgb[c2 + 1]; vertColors[pOff + 8] = nodeRgb[c2 + 2];
+          pOff += 9;
+        }
+      }
+      if (triCount) faces.push({id: 'contour-smooth', positions, colors: vertColors, color: [1, 1, 1, alpha]});
+    } else {
+      const bins = Array.from({length: colorBins}, () => []);
+      for (let index = 0; index < data.polygons.length; index++) {
+        const nodes = data.polygons[index];
+        const fraction = span > 0 ? (data.values[index] - low) / span : 0.5;
+        const bucket = Math.round(Math.max(0, Math.min(1, fraction)) * (colorBins - 1));
+        for (let triangle = 1; triangle + 1 < nodes.length; triangle++) {
+          bins[bucket].push(...points[nodes[0]], ...points[nodes[triangle]], ...points[nodes[triangle + 1]]);
+        }
+      }
+      for (let id = 0; id < bins.length; id++) {
+        if (bins[id].length) faces.push({id, positions: bins[id], color: colorAt(id / (colorBins - 1), alpha)});
+      }
     }
   }
   const bounds = [...data.bounds_mm];
@@ -135,11 +181,42 @@ function contourModel(data, axis, wireframe, low, high, ports = [], opacity = 1,
 
 const SURFACE_ONLY = new Set(['wall_shear']);
 
-export function createContourPanel(request, wireframeForRun, portsForRun) {
+export function createContourPanel(request, wireframeForRun, portsForRun, saveThumbnail) {
+  let thumbnailRun, captureRun;
+  let pathOverlay = null;
+  let thumbnailReady = false;
+  const thumbnailButton = byId('contour-thumbnail');
+  const thumbnailStatus = byId('contour-thumbnail-status');
+  thumbnailButton.onclick = () => {
+    if (thumbnailReady && document.body.dataset.step === 'results') {
+      saveThumbnail(thumbnailRun, viewport, canvas, thumbnailStatus);
+    }
+  };
   const roleToggles = {inlet: byId('contour-inlet'), outlet: byId('contour-outlet'), gdl: byId('contour-gdl')};
   let gdl = null;
   const panel = byId('results-contour');
   const controls = byId('contour-controls');
+  const menus = [...controls.querySelectorAll('.contour-menu')];
+  const closeMenus = (except) => {
+    for (const menu of menus) {
+      if (menu !== except) menu.open = false;
+    }
+  };
+  for (const menu of menus) {
+    menu.addEventListener('toggle', () => {
+      if (menu.open) closeMenus(menu);
+    });
+  }
+  document.addEventListener('pointerdown', (event) => {
+    closeMenus(event.target.closest('.contour-menu'));
+  });
+  panel.addEventListener('keydown', (event) => {
+    const menu = menus.find((item) => item.open);
+    if (event.key === 'Escape' && menu) {
+      menu.open = false;
+      menu.querySelector('summary').focus();
+    }
+  });
   const canvas = byId('contour-canvas');
   const field = byId('contour-field');
   const axis = byId('contour-axis');
@@ -307,6 +384,9 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
   const vectorColorMode = byId('vector-color-mode');
   const opacitySlider = byId('contour-opacity');
   const opacityOut = byId('contour-opacity-value');
+  const smoothToggle = byId('contour-smooth');
+  const wireframeOpacitySlider = byId('contour-wireframe-opacity');
+  const wireframeOpacityOut = byId('contour-wireframe-opacity-value');
   let opacityTouchedByUser = false;
 
   function syncVectorControls() {
@@ -356,22 +436,27 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
     const [low, high] = manual ?? [data.minimum, data.maximum];
     const opacity = shownAxis && opacitySlider ? Number(opacitySlider.value) / 100 : 1;
     let vectorFaces = [];
+    shown.vectorDisplay = null;
     if (shownAxis && vectorsToggle?.checked && data.vectors) {
       const speedManual = manualRanges.get('speed');
       const speedRange = speedManual ?? (field.value === 'speed' ? [low, high] : [0, data.vectors.p98_speed_m_s || data.vectors.max_speed_m_s || 1]);
-      vectorFaces = vectorArrowFaces(data.vectors, shownAxis, {
+      const options = {
         mode: vectorMode?.value ?? '3d',
         lengthMode: vectorLengthMode?.value ?? 'proportional',
         scale: Number(vectorScale?.value ?? 1),
         colorMode: vectorColorMode?.value ?? 'speed',
-      }, speedRange);
+      };
+      vectorFaces = vectorArrowFaces(data.vectors, shownAxis, options, speedRange);
+      if (vectorFaces.length) shown.vectorDisplay = {...options, range: speedRange, manual: Boolean(speedManual)};
     }
-    const model = contourModel(data, shownAxis, wireframe, low, high, ports.filter(face => roleToggles[face.id]?.checked), opacity, vectorFaces);
+    const smooth = smoothToggle ? smoothToggle.checked : true;
+    const model = contourModel(data, shownAxis, wireframe, low, high, ports.filter(face => roleToggles[face.id]?.checked), opacity, vectorFaces, smooth);
     viewport.setModel(model);
     legend.hidden = !model.domain;
     byId('contour-legend-label').textContent = field.selectedOptions[0].textContent;
     const below = manual ? data.values.some(value => value < low) : data.clipped;
     const above = manual ? data.values.some(value => value > high) : data.clipped;
+    shown.legend = opacity > 0.001 && data.polygons.length ? {low, high, below, above, manual: Boolean(manual)} : null;
     byId('contour-min').textContent = (below ? '≤ ' : '') + format(low) + ' ' + data.unit;
     byId('contour-max').textContent = (above ? '≥ ' : '') + format(high) + ' ' + data.unit;
     const whole = '전체 범위 ' + format(data.range_minimum) + ' ~ ' + format(data.range_maximum) + ' ' + data.unit;
@@ -390,6 +475,56 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
   function sceneTime(data) {
     return '해석 시간 ' + format(Number(data.time_directory)) + ' s' +
       (data.frame_ml_min == null ? '' : ' · 입구 ' + format(data.frame_ml_min) + ' mL/min');
+  }
+
+  function captureLegend(title, unit, {low, high, below, above, manual}) {
+    const magnitude = Math.max(Math.abs(low), Math.abs(high));
+    let factor = 1;
+    if (magnitude > 0 && unit === 'm/s' && magnitude < 1) {
+      [factor, unit] = magnitude >= 0.01 ? [0.01, 'cm/s'] : [0.001, 'mm/s'];
+    } else if (unit === 'Pa') {
+      if (magnitude >= 1e6) [factor, unit] = [1e6, 'MPa'];
+      else if (magnitude >= 1000) [factor, unit] = [1000, 'kPa'];
+      else if (magnitude > 0 && magnitude < 1) [factor, unit] = [0.001, 'mPa'];
+    }
+    return {
+      title: title + (manual ? ' · 고정 범위' : ''),
+      low: low / factor, high: high / factor,
+      min: (below ? '≤ ' : '') + format(low / factor) + ' ' + unit,
+      max: (above ? '≥ ' : '') + format(high / factor) + ' ' + unit,
+      colors: colors.map(rgb => 'rgb(' + rgb.join(', ') + ')'),
+      flat: low === high ? 'rgb(' + colors[3].join(', ') + ')' : '',
+    };
+  }
+
+  function captureDetails() {
+    if (!shown) return {title: 'Contours (유동 컨투어)'};
+    const {data, axis, fieldKey = field.value, fieldTitle = field.selectedOptions[0].textContent, vectorDisplay} = shown;
+    const setup = captureRun?.setup ?? {};
+    const placement = axis ? '단면 ' + axis.toUpperCase() + ' = ' + captureLength(data.position_mm) : '전체 표면';
+    const source = data.source === 'sample' ? '시험용 데이터' : '실행 ' + runId;
+    const geometry = captureRun?.label || setup.project_name || 'CAD 프로젝트';
+    const model = setup.flow_model === 'kOmegaSST' ? 'k-ω SST' : '층류';
+    const condition = [transient ? '비정상' : '정상', model];
+    if (!transient && Number.isFinite(setup.inlet_speed_m_s)) condition.push('입구 속도 ' + format(setup.inlet_speed_m_s) + ' m/s');
+    const lines = [geometry + ' · ' + condition.join(' · '), placement + ' · ' + source, transient && sceneTime(data)];
+    const scalar = shown.legend;
+    const vectorRange = vectorDisplay?.colorMode === 'speed' ? vectorDisplay.range : null;
+    const shared = vectorRange && scalar && fieldKey === 'speed' && vectorRange[0] === scalar.low && vectorRange[1] === scalar.high;
+    const legends = [];
+    if (scalar) legends.push(captureLegend(shared ? '컨투어·벡터 색' : '컨투어 색', data.unit, scalar));
+    if (vectorRange && !shared) {
+      const [low, high] = vectorRange;
+      legends.push(captureLegend('벡터 색 · 속력', 'm/s', {low, high, manual: vectorDisplay.manual}));
+    }
+    if (vectorDisplay) {
+      const direction = vectorDisplay.mode === 'inplane' ? '단면 투영' : '3D 방향';
+      const lengths = vectorDisplay.lengthMode === 'uniform' ? '길이 고정' : '길이 ∝ 속력';
+      lines.push('속도 벡터 · ' + direction + ' · ' + lengths + (vectorRange ? '' : ' · 단색'));
+    }
+    const outward = setup.inlet?.normal;
+    const inletDirection = outward?.length === 3 && outward.every(Number.isFinite) ? outward.map(value => -value) : null;
+    return {title: fieldTitle, lines, legends, inletDirection};
   }
 
   function videoCanvas() {
@@ -648,6 +783,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
 
   async function draw(resetView) {
     if (!runId || !viewport || exporting) return;
+    thumbnailReady = false;
+    thumbnailButton.disabled = true;
     const session = playback;
     clearTimeout(playbackTimer);
     requestInFlight?.abort();
@@ -684,7 +821,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
       }
       bounds = data.bounds_mm;
       updatePosition();
-      shown = {data, axis: currentAxis, wireframe, ports};
+      shown = {data, axis: currentAxis, wireframe, ports, fieldKey: field.value, fieldTitle: field.selectedOptions[0].textContent};
       const model = paint();
       if (model.domain || model.wireframe) {
         viewport.setFocus('domain');
@@ -693,6 +830,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
           viewport.fit();
         }
       }
+      thumbnailReady = Boolean(model.domain || model.wireframe);
+      thumbnailButton.disabled = !thumbnailReady;
       const title = field.selectedOptions[0].textContent;
       const placement = currentAxis ? entry.label() : '유체 체적 표면';
       canvas.setAttribute('aria-label', title + ' 컨투어 · ' + placement);
@@ -719,7 +858,10 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
   }
 
   function setRun(run) {
+    captureRun = run;
     const next = run?.contours ? run.id : null;
+    thumbnailRun = next && run.status === 'complete' ? run : null;
+    thumbnailButton.hidden = !thumbnailRun;
     const nextFrame = run?.frame;
     transient = run?.setup?.mode === 'transient';
     saveStart = run?.setup?.save_start_s ?? 0;
@@ -727,6 +869,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
     byId('contour-gdl-toggle').hidden = !gdl;
     const completed = next && transient && run.status === 'complete' ? next : null;
     if (timelineId !== completed || runId !== next) {
+      closeMenus();
       pause();
       exporting?.abort();
       if (!exporting) playbackMessage();
@@ -753,6 +896,9 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
     frame = nextFrame;
     byId('frame-time').textContent = '';
     runId = next;
+    thumbnailReady = false;
+    thumbnailButton.disabled = true;
+    thumbnailStatus.textContent = '';
     clearTimeout(timer);
     requestInFlight?.abort();
     viewport?.setModel(null);
@@ -764,7 +910,9 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
     byId('contour-sample').hidden = run.result_source !== 'sample';
     if (!viewport) {
       try {
-        viewport = createViewport(canvas, {inspectMesh: true, captureFrames: true});
+        viewport = createViewport(canvas, {inspectMesh: true, captureFrames: true, captureName: 'Contour', captureDetails});
+        if (wireframeOpacitySlider) viewport.setWireframeOpacity(Number(wireframeOpacitySlider.value) / 100);
+        viewport.setPathOverlay(pathOverlay);
       } catch {
         controls.hidden = true;
         status.textContent = '이 브라우저에서 3D 컨투어를 열 수 없습니다.';
@@ -801,9 +949,10 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
     updatePosition();
     clearTimeout(timer);
     requestInFlight?.abort();
-    timer = setTimeout(() => draw(false), 160);
+    timer = setTimeout(() => draw(false), 40);
   };
   for (const toggle of Object.values(roleToggles)) toggle.onchange = () => { if (shown && viewport) paint(); };
+  if (smoothToggle) smoothToggle.onchange = () => { if (shown && viewport) paint(); };
   if (vectorsToggle) {
     vectorsToggle.onchange = () => {
       if (!opacityTouchedByUser && opacitySlider) {
@@ -842,11 +991,22 @@ export function createContourPanel(request, wireframeForRun, portsForRun) {
       if (shown && viewport) paint();
     };
   }
+  if (wireframeOpacitySlider) {
+    wireframeOpacitySlider.oninput = () => {
+      if (wireframeOpacityOut) wireframeOpacityOut.textContent = wireframeOpacitySlider.value + ' %';
+      viewport?.setWireframeOpacity(Number(wireframeOpacitySlider.value) / 100);
+    };
+  }
   byId('contour-fit').onclick = () => viewport?.fit();
   byId('contour-iso').onclick = () => viewport?.setView('iso');
   byId('contour-section-view').onclick = () => {
     viewport?.setView(viewForAxis[axis.value]);
     viewport?.fit();
   };
-  return {setRun};
+  // flow.js Path Pressure draws the centerline and the graph's hover point on the contour.
+  function setPathOverlay(overlay) {
+    pathOverlay = overlay;
+    viewport?.setPathOverlay(overlay);
+  }
+  return {setRun, setPathOverlay};
 }

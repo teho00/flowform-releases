@@ -16,9 +16,17 @@
   <header class="studio-head">
     <a class="studio-brand" href="/cad" aria-label="FlowForm CAD"><img class="studio-mark" src="/flowform.svg" width="29" height="29" alt="">FlowForm</a>
     <nav aria-label="작업공간"><a href="/cad">3D CAD</a><a href="/flow" aria-current="page">OpenFOAM CFD</a></nav>
+    <details id="environment" class="runtime-pill">
+      <summary class="status-pill" id="environment-badge" role="status" title="클릭해 실행 환경 세부 정보 보기">실행 환경 확인 중</summary>
+      <div class="card environment-body">
+        <p class="subtle runtime-popover-head"><span id="environment-caption"></span><a class="download" href="/">평행 평판 예제 검증</a></p>
+        <dl id="command-list" class="commands"></dl>
+        <ul id="environment-problems" class="problems" hidden></ul>
+      </div>
+    </details>
   </header>
 
-  <main class="wrap"><div class="workspace-title"><h1>Flow Analysis (유동해석)</h1>
+  <main class="wrap"><div class="workspace-title">
     <nav class="section-jumps" aria-label="CFD 작업 단계">
       <a href="#setup-title" data-step="setup"><span class="step-index" aria-hidden="true">01</span><span class="step-name">Setup <small>(형상·조건)</small></span></a>
       <a href="#mesh-results" data-step="mesh"><span class="step-index" aria-hidden="true">02</span><span class="step-name">Mesh <small>(메쉬)</small></span></a>
@@ -167,11 +175,14 @@
                   </select>
                 </label>
                 <div class="field-pair">
-                  <label class="field">기준 온도 (°C)
+                  <label class="field">기준 온도 (셀 온도, °C)
                     <input type="number" id="temperature" min="-273.149" step="any" value="20" required>
                   </label>
                   <label class="field">기준 절대압 (kPa)
                     <input type="number" id="reference-pressure" min="0.000000001" step="any" value="101.325" required>
+                  </label>
+                  <label class="field" id="humidifier-field" hidden>Humidifier Temp (가습기 이슬점, °C)
+                    <input type="number" id="humidifier-temperature" min="0.01" max="200" step="any" value="86" disabled>
                   </label>
                   <label class="field">Density (밀도) · kg/m³
                     <input type="number" id="rho" min="0.000000001" step="any" value="1.204" required>
@@ -209,6 +220,12 @@
                   </label>
                   <label class="field">Unit (단위)<select id="inlet-unit"></select></label>
                 </div>
+                <label class="field" id="inlet-flow-basis-field" hidden>Flow Basis (유량 기준)
+                  <select id="inlet-flow-basis">
+                    <option value="dry" selected>Dry Gas (건조 가스 기준 · 가습으로 수증기만큼 증가)</option>
+                    <option value="actual">As Is (입력 그대로)</option>
+                  </select>
+                </label>
                 <p class="subtle" id="inlet-equivalent" hidden></p>
                 <p class="subtle reynolds-note" id="reynolds-note" role="status" hidden></p>
                 <div class="field-pair outlet-controls">
@@ -318,14 +335,17 @@
             <span id="storage-summary" class="subtle"></span>
             <button type="button" id="storage-compact" hidden title="완료된 실행에서 결과 화면이 읽지 않는 중간 시점 폴더를 지웁니다. 결과·컨투어·메쉬는 그대로입니다.">Clean Up (기록 정리)</button>
           </div>
-          <p class="subtle history-hint">카드를 누르면 그 실행의 결과(메쉬만 만든 실행은 메쉬)를 엽니다. 형상·조건이 같은 실행은 <b>비교</b>에 체크해 아래 설계 비교 표에서 나란히 봅니다. <b>✎ 이름</b>으로 이름을 붙여 두면 검색으로 바로 찾을 수 있습니다.</p>
+          <p class="subtle history-hint">항목을 누르면 결과(메쉬 기록은 메쉬)를 엽니다. <b>비교</b>에 체크하면 아래 설계 비교 표에서 나란히 봅니다.</p>
+          <div class="history-tabs" role="tablist" aria-label="기록 분류">
+            <button type="button" role="tab" id="history-tab-solve" data-history-tab="solve" aria-selected="true">Simulation Runs (유동해석) <span class="tab-count" id="history-solve-count">0</span></button>
+            <button type="button" role="tab" id="history-tab-mesh" data-history-tab="mesh" aria-selected="false">Mesh Runs (메쉬 생성) <span class="tab-count" id="history-mesh-count">0</span></button>
+          </div>
           <div class="history-filters" role="search" aria-label="실행 기록 찾기">
             <input type="search" id="history-search" placeholder="이름·프로젝트·메쉬·ID 검색" aria-label="실행 기록 검색">
-            <select id="history-kind" aria-label="실행 종류">
-              <option value="">All Runs (전체)</option>
+            <select id="history-kind" aria-label="해석 방식">
+              <option value="">All Modes (전체 방식)</option>
               <option value="steady">Steady (정상)</option>
               <option value="transient">Transient (비정상)</option>
-              <option value="mesh">Mesh Only (메쉬만)</option>
             </select>
             <select id="history-state" aria-label="실행 상태">
               <option value="">모든 상태</option>
@@ -333,11 +353,19 @@
               <option value="problem">실패·중지</option>
               <option value="active">진행·대기 중</option>
             </select>
+            <select id="history-view" aria-label="View (보기)" title="View (보기) · Ctrl + 휠로 전환">
+              <option value="large">Large Icons (큰 아이콘)</option>
+              <option value="medium">Medium Icons (보통 아이콘)</option>
+              <option value="details" selected>Details (자세히)</option>
+              <option value="list">List (목록)</option>
+            </select>
             <span id="history-count" class="subtle" role="status"></span>
+            <button type="button" class="secondary-button" id="history-thumbnail-rebuild">속력 단면 썸네일 갱신</button>
+            <span id="history-thumbnail-progress" class="subtle" role="status" hidden></span>
             <button type="button" class="secondary-button" id="history-bulk" hidden></button>
           </div>
           <p id="history-empty" class="subtle">저장된 실행이 없습니다.</p>
-          <ul id="history-list" class="history" aria-label="실행 목록"></ul>
+          <div id="history-list" class="history" role="region" aria-label="실행 기록 목록"></div>
         </section>
         <section class="card panel" id="design-compare" data-page="history" aria-labelledby="design-compare-title">
           <div class="section-head">
@@ -353,6 +381,7 @@
           <ul id="design-compare-notes" class="estimate-warnings" hidden></ul>
         </section>
       </div>
+      <div class="split-handle setup-split-handle" role="separator" aria-orientation="vertical" aria-label="좌우 영역 너비 조절" title="드래그해 좌우 너비 조절 · 더블클릭으로 초기화"></div>
 
       <div class="workspace">
         <section class="card panel domain-panel" data-page="setup" aria-labelledby="domain-title">
@@ -376,15 +405,23 @@
                 <label><input type="radio" name="pick-role" value="movingGround"><i class="port-color moving-ground" aria-hidden="true"></i>Moving Ground (움직이는 바닥)</label>
                 <label id="pick-gdl" hidden><input type="radio" name="pick-role" value="gdl"><i class="port-color gdl" aria-hidden="true"></i>GDL</label>
               </fieldset>
-              <div class="view-buttons" aria-label="유체 체적 보기">
-                <button type="button" data-view="iso">등각</button>
-                <button type="button" data-view="top">상면</button>
-                <button type="button" data-view="left">−X 방향</button>
-                <button type="button" id="port-view" disabled>선택 면 정면</button>
-                <button type="button" id="fit-view">맞춤</button>
+              <div class="view-buttons">
                 <button type="button" id="domain-section" aria-pressed="false" aria-controls="domain-section-controls">Section (단면)</button>
+                <button type="button" id="fit-view">맞춤</button>
               </div>
             </div>
+            <details class="viewport-drawer">
+              <summary>View Tools (보기 방향 · 조작 안내)</summary>
+              <div class="viewport-drawer-body">
+                <div class="view-buttons" aria-label="유체 체적 보기">
+                  <button type="button" data-view="iso">등각</button>
+                  <button type="button" data-view="top">상면</button>
+                  <button type="button" data-view="left">−X 방향</button>
+                  <button type="button" id="port-view" disabled>선택 면 정면</button>
+                </div>
+                <p class="subtle preview-caption" id="pick-status" role="status">목록에서도 면을 고를 수 있습니다. 가운데 버튼 또는 Shift + 우클릭 드래그로 회전, 우클릭 드래그로 이동, 휠로 확대합니다.</p>
+              </div>
+            </details>
             <div id="domain-section-controls" class="mesh-slice domain-section-controls" hidden>
               <label for="domain-cut-axis">절단축
                 <select id="domain-cut-axis">
@@ -399,24 +436,16 @@
             <div class="domain-viewport">
               <canvas id="domain-canvas" aria-label="유체 체적. 평면을 클릭해 경계를 지정하세요."></canvas>
             </div>
-            <p class="subtle preview-caption" id="pick-status" role="status">목록에서도 면을 고를 수 있습니다. 가운데 버튼 또는 Shift + 우클릭 드래그로 회전, 우클릭 드래그로 이동, 휠로 확대합니다.</p>
           </div>
           <p id="view-error" class="subtle" hidden></p>
         </section>
 
-        <section class="card panel" id="mesh-results" data-page="mesh" aria-labelledby="mesh-title" hidden>
-          <div class="section-head mesh-heading">
-            <h2 id="mesh-title">Generated Mesh (생성된 메쉬)</h2>
-            <div class="downloads">
-              <a id="mesh-link" class="download" download hidden>메쉬 다운로드</a>
-              <a id="quality-link" class="download" download hidden>직교 품질 CSV</a>
-              <a id="case-link" class="download" download hidden>OpenFOAM 케이스 다운로드</a>
-            </div>
-          </div>
-          <dl id="mesh-quality-summary" class="metrics mesh-readouts" hidden></dl>
-          <p class="subtle" id="mesh-layer-note" role="status" hidden></p>
-          <div class="mesh-review-grid">
-            <div class="mesh-geometry">
+        <section class="split-page" id="mesh-results" data-page="mesh" aria-labelledby="mesh-title" hidden>
+          <div class="stage-split mesh-review-grid">
+            <div class="card panel stage-visual mesh-geometry">
+              <div class="section-head mesh-heading">
+                <h2 id="mesh-title">Generated Mesh (생성된 메쉬)</h2>
+              </div>
               <div id="mesh-preview" hidden>
                 <div class="preview-tools">
                   <div class="axis-select">
@@ -438,24 +467,48 @@
                     </select>
                   </div>
                   <div class="view-buttons" aria-label="메쉬 보기 방향">
-                    <button type="button" data-mesh-view="iso">등각</button>
-                    <button type="button" data-mesh-view="top">상면</button>
-                    <button type="button" data-mesh-view="front">정면</button>
-                    <button type="button" data-mesh-view="left">−X 방향</button>
                     <button type="button" id="mesh-section-view" hidden>단면 정면</button>
                     <button type="button" id="mesh-fit">맞춤</button>
                   </div>
                 </div>
+                <details class="viewport-drawer">
+                  <summary>View &amp; Face Tools (보기 방향 · 면 숨기기 · 범례)</summary>
+                  <div class="viewport-drawer-body">
+                    <div class="view-buttons" aria-label="메쉬 보기 방향">
+                      <button type="button" data-mesh-view="iso">등각</button>
+                      <button type="button" data-mesh-view="top">상면</button>
+                      <button type="button" data-mesh-view="front">정면</button>
+                      <button type="button" data-mesh-view="left">−X 방향</button>
+                      <button type="button" id="mesh-thumbnail" hidden disabled>Set Thumbnail (현재 화면을 썸네일로)</button>
+                      <span id="mesh-thumbnail-status" class="subtle" role="status"></span>
+                    </div>
+                    <div class="face-hide-tools" id="mesh-face-tools">
+                      <button type="button" id="mesh-hide-face" disabled>선택 면 숨기기 (H)</button>
+                      <button type="button" id="mesh-show-faces" disabled>모두 보이기</button>
+                      <span class="subtle" id="mesh-face-status">면을 클릭해 선택한 뒤 숨기면 안쪽 형상을 볼 수 있습니다.</span>
+                    </div>
+                    <div class="mesh-key" id="mesh-patch-key" aria-label="경계면 색상">
+                      <span><i class="port-color inlet" aria-hidden="true"></i>입구</span>
+                      <span><i class="port-color outlet" aria-hidden="true"></i>출구</span>
+                      <span><i class="port-color wall" aria-hidden="true"></i>벽</span>
+                      <span><i class="port-color slip" aria-hidden="true"></i>미끄럼</span>
+                      <span><i class="port-color freestream" aria-hidden="true"></i>자유류</span>
+                      <span><i class="port-color moving-ground" aria-hidden="true"></i>움직이는 바닥</span>
+                    </div>
+                    <p class="subtle preview-caption">드래그로 회전 · Shift + 드래그 또는 우클릭 드래그로 이동 · 휠로 확대 · 클릭으로 면 선택</p>
+                  </div>
+                </details>
                 <div id="mesh-slice" class="mesh-slice" hidden>
                   <label for="mesh-position">단면 위치</label>
                   <input type="range" id="mesh-position" min="0" max="1000" value="500">
                   <output id="mesh-position-value" for="mesh-position"></output>
-                  <label class="check-field mesh-clip"><input type="checkbox" id="mesh-clip"> 단면 뒤쪽 표면 함께 보기</label>
-                </div>
-                <div class="face-hide-tools" id="mesh-face-tools">
-                  <button type="button" id="mesh-hide-face" disabled>선택 면 숨기기 (H)</button>
-                  <button type="button" id="mesh-show-faces" disabled>모두 보이기</button>
-                  <span class="subtle" id="mesh-face-status">면을 클릭해 선택한 뒤 숨기면 안쪽 형상을 볼 수 있습니다.</span>
+                  <div class="mesh-slice-options">
+                    <label class="check-field mesh-clip"><input type="checkbox" id="mesh-clip"> 단면 뒤쪽 표면 함께 보기</label>
+                    <label class="wireframe-opacity">Wireframe Opacity (골격 투명도)
+                      <input type="range" id="mesh-wireframe-opacity" min="0" max="100" step="5" value="40">
+                      <output id="mesh-wireframe-opacity-value" for="mesh-wireframe-opacity">40 %</output>
+                    </label>
+                  </div>
                 </div>
                 <div class="domain-viewport mesh-viewport">
                   <canvas id="mesh-canvas" role="img" aria-label="생성된 메쉬"></canvas>
@@ -463,256 +516,332 @@
                   <span data-view-axis="y" aria-hidden="true">Y</span>
                   <span data-view-axis="z" aria-hidden="true">Z</span>
                 </div>
-                <div class="mesh-key" id="mesh-patch-key" aria-label="경계면 색상">
-                  <span><i class="port-color inlet" aria-hidden="true"></i>입구</span>
-                  <span><i class="port-color outlet" aria-hidden="true"></i>출구</span>
-                  <span><i class="port-color wall" aria-hidden="true"></i>벽</span>
-                  <span><i class="port-color slip" aria-hidden="true"></i>미끄럼</span>
-                  <span><i class="port-color freestream" aria-hidden="true"></i>자유류</span>
-                  <span><i class="port-color moving-ground" aria-hidden="true"></i>움직이는 바닥</span>
-                </div>
-                <p class="subtle preview-caption">드래그로 회전 · Shift + 드래그 또는 우클릭 드래그로 이동 · 휠로 확대 · 클릭으로 면 선택</p>
               </div>
               <p id="mesh-preview-status" class="subtle" role="status" hidden></p>
             </div>
-            <section class="mesh-assessment" aria-labelledby="quality-title">
-              <h3 id="quality-title">Mesh Quality (메쉬 품질 분포)</h3>
-              <p class="subtle">Non-orthogonality(비직교각)는 OpenFOAM 정확도와 안정성을 가장 크게 좌우합니다. 20° 이하는 보정이 필요 없고, 45°까지는 비직교 보정으로 충분하며, 65°를 넘으면 위험하고 70°를 넘으면 checkMesh 불합격입니다. 몇 셀만 높은 것은 흔하니 개수와 위치를 함께 봅니다. Size Ratio(이웃 셀 크기 비)는 이웃 셀 부피 비의 세제곱근으로, snappyHexMesh 세분화 경계가 2이고 그보다 크면 급격합니다. Hex Dominant는 checkMesh와 같은 방식으로, 사면체·Hex Sweep은 경계 면을 포함한 셀 각도로 셉니다.</p>
-              <p id="quality-status" role="status" class="subtle"></p>
-              <div id="quality-spectrum"></div>
-            </section>
-          </div>
-          <details class="dashboard-detail" id="mesh-details" hidden>
-            <summary>Mesh Details (메쉬 상세)</summary>
-            <dl id="mesh-data" class="facts"></dl>
-          </details>
-          <p class="subtle" id="mesh-note"></p>
-          <div class="mesh-solve-action">
-            <button type="button" class="primary" id="solve-mesh-button" disabled>이 메쉬로 해석 실행</button>
-            <p id="mesh-solve-availability" class="subtle"></p>
-          </div>
-        </section>
-
-        <section class="card panel" id="run-progress" data-page="run" aria-labelledby="progress-title">
-          <div class="section-head">
-            <h2 id="progress-title">Run Status (실행 상태)</h2>
-            <div class="run-toolbar">
-              <button id="finish-run" class="primary" type="button" hidden>여기까지 계산하고 결과 보기</button>
-              <button id="stop-run" class="stop-button" type="button" hidden>해석 중단</button>
-              <span id="run-status" class="badge" role="status">대기</span>
-            </div>
-          </div>
-          <p id="run-description" class="subtle">입구와 출구를 지정한 뒤 메쉬를 생성하거나 유동해석을 실행하세요.</p>
-          <div class="review-tools" id="run-management" hidden><span id="run-version"></span></div>
-          <ol id="flow-stages" class="steps" aria-label="실행 단계">
-            <li data-stage="prepare"><span>케이스 생성</span><small>대기</small></li>
-            <li data-stage="mesh"><span>메쉬 생성</span><small>대기</small></li>
-            <li data-stage="convert"><span>메쉬 변환</span><small>대기</small></li>
-            <li data-stage="checkMesh"><span>메쉬 검사</span><small>대기</small></li>
-            <li data-stage="foamRun"><span>솔버 실행</span><small>대기</small></li>
-            <li data-stage="postprocess"><span>후처리</span><small>대기</small></li>
-          </ol>
-          <dl id="run-timing" class="metrics run-timing" hidden>
-            <div><dt>Elapsed Time (경과 시간)</dt><dd id="run-elapsed">—</dd></div>
-            <div id="run-remaining-card"><dt>Estimated Time Left (예상 남은 시간)</dt><dd id="run-remaining">—</dd></div>
-            <div id="run-finish-card"><dt id="run-finish-label">예상 완료 시각</dt><dd id="run-finish">—</dd></div>
-          </dl>
-          <p id="run-timing-note" class="subtle" hidden></p>
-          <button id="open-run-output" class="secondary-button" type="button" hidden>결과 보기</button>
-          <section class="notice error run-failure" id="run-error" aria-labelledby="run-error-title" hidden>
-            <div role="alert">
-              <h3 id="run-error-title"></h3>
-              <p id="run-error-message"></p>
-              <ul id="run-error-facts" hidden></ul>
-              <p id="run-error-advice" hidden></p>
-              <pre id="run-error-excerpt" hidden></pre>
-            </div>
-            <div class="run-error-actions">
-              <button type="button" class="secondary-button" id="run-error-setup" hidden>메쉬 설정으로</button>
-              <button type="button" class="secondary-button" id="run-error-log" hidden>원문 로그 보기</button>
-            </div>
-          </section>
-          <div id="run-residuals">
-            <section id="solver-monitor" class="chart-section" aria-labelledby="residual-heading" hidden>
-              <h3 id="residual-heading">Solver Residuals (솔버 잔차 그래프)</h3>
-              <p id="solver-step" class="subtle" role="status" hidden></p>
-              <p id="solver-diagnostics" class="subtle" hidden></p>
-              <p id="solver-diagnostic-warning" class="subtle solver-diagnostic-warning" role="status" hidden></p>
-              <p id="residual-status" class="subtle" role="status"></p>
-              <div id="residual-chart"></div>
-            </section>
-          </div>
-          <form id="live-inlet" hidden>
-            <label>입구 유량 (mL/min) <input id="live-rate" type="number" min="0" step="any" required></label>
-            <button type="submit">다음 구간에 적용</button>
-            <p id="live-message" role="status"></p>
-          </form>
-          <details class="log-panel" id="log-panel" hidden>
-            <summary>실행 로그</summary>
-            <label for="log-select" class="log-picker">파일 <select id="log-select"></select></label>
-            <pre id="log-text" tabindex="0" aria-label="선택한 실행 로그"></pre>
-          </details>
-        </section>
-
-        <section class="card panel" data-page="results" aria-labelledby="results-title">
-          <div class="section-head">
-            <h2 id="results-title">Simulation Results (유동해석 결과)</h2>
-            <a id="csv-link" class="download" download hidden>CSV 다운로드</a>
-          </div>
-          <p id="results-empty" class="subtle">유동해석이 완료되면 입구와 출구의 평균 압력 및 셀별 속도를 표시합니다.</p>
-          <div id="results-data" hidden>
-            <p id="sample-result-note" class="notice" hidden></p>
-            <p id="early-result-note" class="notice" hidden></p>
-            <p class="subtle" id="convergence-note" hidden></p>
-            <p class="subtle reynolds-note" id="reynolds-result-note" role="status" hidden></p>
-            <p class="subtle" id="aero-note" role="status" hidden></p>
-            <section id="result-readouts" class="result-readouts" aria-label="해석 결과 요약" hidden>
-              <dl class="metrics result-pressure" id="pressure-data"></dl>
-              <dl class="facts result-facts" id="field-data"></dl>
-            </section>
-            <section id="results-contour" class="chart-section" aria-labelledby="contour-heading" hidden>
-              <div class="section-head">
-                <h3 id="contour-heading">Contours (유동 컨투어)</h3>
-                <span id="frame-time"></span>
-                <span class="badge" id="contour-sample" data-tone="warning" hidden>시험용 데이터</span>
+            <div class="split-handle" role="separator" aria-orientation="vertical" aria-label="좌우 영역 너비 조절" title="드래그해 좌우 너비 조절 · 더블클릭으로 초기화"></div>
+            <div class="card panel stage-content mesh-right">
+              <div class="section-head mesh-heading">
+                <h3 id="quality-title">Mesh Quality (메쉬 품질 분포)</h3>
+                <div class="downloads">
+                  <a id="mesh-link" class="download" download hidden>메쉬 다운로드</a>
+                  <a id="mesh-case-link" class="download" download hidden>OpenFOAM Case (케이스 zip)</a>
+                  <a id="quality-link" class="download" download hidden>직교 품질 CSV</a>
+                  <button type="button" class="primary mesh-solve-inline" id="solve-mesh-button" disabled>이 메쉬로 해석 실행</button>
+                </div>
               </div>
-              <div id="contour-controls">
-                <div class="preview-tools">
-                  <div class="axis-select">
-                    <label for="contour-field">물리량</label>
-                    <select id="contour-field">
-                      <option value="pressure">Gauge Pressure (게이지 압력)</option>
-                      <option value="total_pressure">Total Pressure (전압 · p + ½ρU²)</option>
-                      <option value="speed" selected>Speed (속력)</option>
-                      <option value="ux">Velocity X (속도 X 성분)</option>
-                      <option value="uy">Velocity Y (속도 Y 성분)</option>
-                      <option value="uz">Velocity Z (속도 Z 성분)</option>
-                      <option value="vorticity">Vorticity (와도 크기)</option>
-                      <option value="q">Q-criterion (Q 기준 · 와류 식별)</option>
-                      <option value="wall_shear">Wall Shear Stress (벽 전단응력 · 표면)</option>
-                    </select>
-                  </div>
-                  <div class="axis-select">
-                    <label for="contour-axis">표시 위치</label>
-                    <select id="contour-axis">
-                      <option value="">전체 표면</option>
-                      <option value="x">X 단면</option>
-                      <option value="y">Y 단면</option>
-                      <option value="z" selected>Z 단면</option>
-                    </select>
-                  </div>
-                  <div class="view-buttons" aria-label="컨투어 보기">
-                    <button type="button" id="contour-iso">등각</button>
-                    <button type="button" id="contour-section-view">단면 정면</button>
-                    <button type="button" id="contour-fit">맞춤</button>
-                  </div>
-                  <div class="contour-roles" role="group" aria-label="경계 면 표시">
-                    <label class="check-field"><input type="checkbox" id="contour-inlet" checked><i class="port-color inlet" aria-hidden="true"></i>Inlet (입구)</label>
-                    <label class="check-field"><input type="checkbox" id="contour-outlet" checked><i class="port-color outlet" aria-hidden="true"></i>Outlet (출구)</label>
-                    <label class="check-field" id="contour-gdl-toggle" hidden><input type="checkbox" id="contour-gdl" checked><i class="port-color gdl" aria-hidden="true"></i>GDL (GDL 접촉 면)</label>
-                  </div>
-                </div>
-                <div id="contour-slice" class="mesh-slice">
-                  <label for="contour-position">단면 위치</label>
-                  <input type="range" id="contour-position" min="0" max="1000" value="500">
-                  <output id="contour-position-value" for="contour-position"></output>
-                </div>
-                <div id="contour-vector-bar" class="contour-vector-tools">
-                  <label class="check-field"><input type="checkbox" id="contour-vectors">Velocity Vectors (속도 벡터)</label>
-                  <label class="vector-slider">Contour Opacity (배경 투명도)
-                    <input type="range" id="contour-opacity" min="0" max="100" step="5" value="100">
-                    <output id="contour-opacity-value" for="contour-opacity">100 %</output>
-                  </label>
-                  <div id="vector-options" class="vector-options" hidden>
-                    <label>밀도
-                      <select id="vector-density">
-                        <option value="coarse">Coarse (성김)</option>
-                        <option value="medium" selected>Medium (보통)</option>
-                        <option value="fine">Fine (촘촘)</option>
-                      </select>
-                    </label>
-                    <label>방향
-                      <select id="vector-mode">
-                        <option value="3d" selected>3D 방향</option>
-                        <option value="inplane">단면 투영 (2D)</option>
-                      </select>
-                    </label>
-                    <label>길이
-                      <select id="vector-length-mode">
-                        <option value="proportional" selected>속력 비례</option>
-                        <option value="uniform">고정 길이</option>
-                      </select>
-                    </label>
-                    <label class="vector-slider">배율
-                      <input type="range" id="vector-scale" min="0.3" max="3" step="0.1" value="1">
-                      <output id="vector-scale-value" for="vector-scale">1.0×</output>
-                    </label>
-                    <label>색
-                      <select id="vector-color-mode">
-                        <option value="speed" selected>속력 컬러맵</option>
-                        <option value="white">단색 (흰색)</option>
-                        <option value="dark">단색 (어두운색)</option>
-                      </select>
-                    </label>
+              <p id="mesh-solve-availability" class="subtle"></p>
+              <dl id="mesh-quality-summary" class="metrics mesh-readouts" hidden></dl>
+              <p class="subtle" id="mesh-layer-note" role="status" hidden></p>
+              <section class="mesh-assessment" aria-labelledby="quality-title">
+                <p class="subtle">Non-orthogonality(비직교각)는 OpenFOAM 정확도와 안정성을 가장 크게 좌우합니다. 20° 이하는 보정이 필요 없고, 45°까지는 비직교 보정으로 충분하며, 65°를 넘으면 위험하고 70°를 넘으면 checkMesh 불합격입니다. 몇 셀만 높은 것은 흔하니 개수와 위치를 함께 봅니다. Size Ratio(이웃 셀 크기 비)는 이웃 셀 부피 비의 세제곱근으로, snappyHexMesh 세분화 경계가 2이고 그보다 크면 급격합니다. Hex Dominant는 checkMesh와 같은 방식으로, 사면체·Hex Sweep은 경계 면을 포함한 셀 각도로 셉니다.</p>
+                <p id="quality-status" role="status" class="subtle"></p>
+                <div id="quality-spectrum"></div>
+              </section>
+              <details class="dashboard-detail" id="mesh-details" hidden>
+                <summary>Mesh Details (메쉬 상세)</summary>
+                <dl id="mesh-data" class="facts"></dl>
+              </details>
+              <p class="subtle" id="mesh-note"></p>
+            </div>
+          </div>
+        </section>
+
+        <section class="split-page" id="run-progress" data-page="run" aria-labelledby="progress-title">
+          <div class="stage-split run-split">
+            <div class="card panel stage-visual">
+              <div id="run-residuals">
+                <section id="solver-monitor" class="chart-section" aria-labelledby="residual-heading" hidden>
+                  <h3 id="residual-heading">Solver Residuals (솔버 잔차 그래프)</h3>
+                  <p id="solver-step" class="subtle" role="status" hidden></p>
+                  <p id="solver-diagnostics" class="subtle" hidden></p>
+                  <p id="solver-diagnostic-warning" class="subtle solver-diagnostic-warning" role="status" hidden></p>
+                  <p id="residual-status" class="subtle" role="status"></p>
+                  <div id="residual-chart"></div>
+                </section>
+              </div>
+              <form id="live-inlet" hidden>
+                <label>입구 유량 (mL/min) <input id="live-rate" type="number" min="0" step="any" required></label>
+                <button type="submit">다음 구간에 적용</button>
+                <p id="live-message" role="status"></p>
+              </form>
+            </div>
+            <div class="split-handle" role="separator" aria-orientation="vertical" aria-label="좌우 영역 너비 조절" title="드래그해 좌우 너비 조절 · 더블클릭으로 초기화"></div>
+            <div class="card panel stage-content">
+              <div class="run-status-main">
+                <div class="section-head">
+                  <h2 id="progress-title">Run Status (실행 상태)</h2>
+                  <div class="run-toolbar">
+                    <button id="finish-run" class="primary" type="button" hidden>여기까지 계산하고 결과 보기</button>
+                    <button id="stop-run" class="stop-button" type="button" hidden>해석 중단</button>
+                    <span id="run-status" class="badge" role="status">대기</span>
                   </div>
                 </div>
-                <div class="review-tools" id="playback" hidden>
-                  <div class="playback-actions">
-                    <button type="button" id="play-frames">재생</button>
-                    <label for="playback-length">Playback Length (재생 길이)
-                      <input type="number" id="playback-length" min="1" max="60" step="any" value="5"> s
-                    </label>
-                    <label for="playback-timing">Timing (시간 배분)
-                      <select id="playback-timing">
-                        <option value="physical">Simulation Time (해석 시간 비례)</option>
-                        <option value="uniform">Equal Scenes (장면 균등)</option>
-                      </select>
-                    </label>
-                    <button type="button" id="export-contour">Download WebM (영상 저장)</button>
+                <p id="run-description" class="subtle">입구와 출구를 지정한 뒤 메쉬를 생성하거나 유동해석을 실행하세요.</p>
+                <div class="review-tools" id="run-management" hidden><span id="run-version"></span></div>
+                <ol id="flow-stages" class="steps" aria-label="실행 단계">
+                  <li data-stage="prepare"><span>케이스 생성</span><small>대기</small></li>
+                  <li data-stage="mesh"><span>메쉬 생성</span><small>대기</small></li>
+                  <li data-stage="convert"><span>메쉬 변환</span><small>대기</small></li>
+                  <li data-stage="checkMesh"><span>메쉬 검사</span><small>대기</small></li>
+                  <li data-stage="foamRun"><span>솔버 실행</span><small>대기</small></li>
+                  <li data-stage="postprocess"><span>후처리</span><small>대기</small></li>
+                </ol>
+                <dl id="run-timing" class="metrics run-timing" hidden>
+                  <div><dt>Elapsed Time (경과 시간)</dt><dd id="run-elapsed">—</dd></div>
+                  <div id="run-remaining-card"><dt>Estimated Time Left (예상 남은 시간)</dt><dd id="run-remaining">—</dd></div>
+                  <div id="run-finish-card"><dt id="run-finish-label">예상 완료 시각</dt><dd id="run-finish">—</dd></div>
+                </dl>
+                <p id="run-timing-note" class="subtle" hidden></p>
+                <button id="open-run-output" class="secondary-button" type="button" hidden>결과 보기</button>
+                <section class="notice error run-failure" id="run-error" aria-labelledby="run-error-title" hidden>
+                  <div role="alert">
+                    <h3 id="run-error-title"></h3>
+                    <p id="run-error-message"></p>
+                    <ul id="run-error-facts" hidden></ul>
+                    <p id="run-error-advice" hidden></p>
+                    <pre id="run-error-excerpt" hidden></pre>
                   </div>
-                  <p id="playback-details" class="subtle" aria-live="polite"></p>
-                  <p id="playback-status" class="subtle" role="status" hidden></p>
-                  <label class="playback-scrub">해석 시간 <input type="range" min="0" value="0" step="1" id="frame-index" list="frame-marks"></label>
-                  <datalist id="frame-marks"></datalist>
-                </div>
-                <div class="contour-display">
-                  <div class="contour-view">
+                  <div class="run-error-actions">
+                    <button type="button" class="secondary-button" id="run-error-setup" hidden>메쉬 설정으로</button>
+                    <button type="button" class="secondary-button" id="run-error-log" hidden>원문 로그 보기</button>
+                  </div>
+                </section>
+              </div>
+              <details class="log-panel" id="log-panel" hidden>
+                <summary>실행 로그</summary>
+                <label for="log-select" class="log-picker">파일 <select id="log-select"></select></label>
+                <pre id="log-text" tabindex="0" aria-label="선택한 실행 로그"></pre>
+              </details>
+            </div>
+          </div>
+        </section>
+
+        <section class="split-page" data-page="results" aria-labelledby="results-title">
+          <p id="results-empty" class="card panel subtle">유동해석이 완료되면 입구와 출구의 평균 압력 및 셀별 속도를 표시합니다.</p>
+          <div id="results-data" hidden>
+            <div class="stage-split results-split">
+              <div class="card panel stage-visual">
+                <section id="results-contour" class="chart-section" aria-labelledby="contour-heading" hidden>
+                  <div class="contour-title">
+                    <h3 id="contour-heading">Contours (유동 컨투어)</h3>
+                    <span id="frame-time"></span>
+                    <span class="badge" id="contour-sample" data-tone="warning" hidden>시험용 데이터</span>
+                  </div>
+                  <div id="contour-controls">
+                    <div class="contour-toolbar">
+                      <div class="axis-select">
+                        <label for="contour-field">물리량</label>
+                        <select id="contour-field">
+                          <option value="total_pressure">Total Pressure (전압 · p + ½ρU²)</option>
+                          <option value="speed" selected>Speed (속력)</option>
+                          <option value="dynamic_pressure">Dynamic Pressure (동압 · ½ρU²)</option>
+                          <option value="ux">Velocity X (속도 X 성분)</option>
+                          <option value="uy">Velocity Y (속도 Y 성분)</option>
+                          <option value="uz">Velocity Z (속도 Z 성분)</option>
+                          <option value="vorticity">Vorticity (와도 크기)</option>
+                          <option value="q">Q-criterion (Q 기준 · 와류 식별)</option>
+                          <option value="pressure">Gauge Pressure (정압 · 게이지 압력)</option>
+                          <option value="wall_shear">Wall Shear Stress (벽 전단응력 · 표면)</option>
+                        </select>
+                      </div>
+                      <div class="axis-select">
+                        <label for="contour-axis">단면</label>
+                        <select id="contour-axis">
+                          <option value="">전체 표면</option>
+                          <option value="x">X 단면</option>
+                          <option value="y">Y 단면</option>
+                          <option value="z" selected>Z 단면</option>
+                        </select>
+                      </div>
+                      <div class="view-buttons" aria-label="컨투어 보기">
+                        <button type="button" id="contour-section-view">단면 정면</button>
+                        <button type="button" id="contour-fit">맞춤</button>
+                      </div>
+                      <details class="contour-menu">
+                        <summary>표시 설정</summary>
+                        <div class="contour-menu-body">
+                          <div class="contour-appearance">
+                            <label class="check-field"><input type="checkbox" id="contour-smooth" checked>색 보간</label>
+                            <label class="wireframe-opacity">Wireframe Opacity (골격 투명도)
+                              <input type="range" id="contour-wireframe-opacity" min="0" max="100" step="5" value="40">
+                              <output id="contour-wireframe-opacity-value" for="contour-wireframe-opacity">40 %</output>
+                            </label>
+                          </div>
+                          <div class="view-buttons" aria-label="컨투어 보기 방향">
+                            <button type="button" id="contour-iso">등각</button>
+                            <button type="button" id="contour-thumbnail" hidden disabled>Set Thumbnail (현재 화면을 썸네일로)</button>
+                            <span id="contour-thumbnail-status" class="subtle" role="status"></span>
+                          </div>
+                          <div class="contour-roles" role="group" aria-label="경계 면 표시">
+                            <label class="check-field"><input type="checkbox" id="contour-inlet" checked><i class="port-color inlet" aria-hidden="true"></i>Inlet (입구)</label>
+                            <label class="check-field"><input type="checkbox" id="contour-outlet" checked><i class="port-color outlet" aria-hidden="true"></i>Outlet (출구)</label>
+                            <label class="check-field" id="contour-gdl-toggle" hidden><input type="checkbox" id="contour-gdl" checked><i class="port-color gdl" aria-hidden="true"></i>GDL (GDL 접촉 면)</label>
+                          </div>
+                          <div id="contour-vector-bar" class="contour-vector-tools">
+                            <label class="check-field"><input type="checkbox" id="contour-vectors">Velocity Vectors (속도 벡터)</label>
+                            <label class="vector-slider">Contour Opacity (배경 투명도)
+                              <input type="range" id="contour-opacity" min="0" max="100" step="5" value="100">
+                              <output id="contour-opacity-value" for="contour-opacity">100 %</output>
+                            </label>
+                            <div id="vector-options" class="vector-options" hidden>
+                              <label>밀도
+                                <select id="vector-density">
+                                  <option value="coarse">Coarse (성김)</option>
+                                  <option value="medium" selected>Medium (보통)</option>
+                                  <option value="fine">Fine (촘촘)</option>
+                                </select>
+                              </label>
+                              <label>방향
+                                <select id="vector-mode">
+                                  <option value="3d" selected>3D 방향</option>
+                                  <option value="inplane">단면 투영 (2D)</option>
+                                </select>
+                              </label>
+                              <label>길이
+                                <select id="vector-length-mode">
+                                  <option value="proportional" selected>속력 비례</option>
+                                  <option value="uniform">고정 길이</option>
+                                </select>
+                              </label>
+                              <label class="vector-slider">배율
+                                <input type="range" id="vector-scale" min="0.3" max="3" step="0.1" value="1">
+                                <output id="vector-scale-value" for="vector-scale">1.0×</output>
+                              </label>
+                              <label>색
+                                <select id="vector-color-mode">
+                                  <option value="speed" selected>속력 컬러맵</option>
+                                  <option value="white">단색 (흰색)</option>
+                                  <option value="dark">단색 (어두운색)</option>
+                                </select>
+                              </label>
+                            </div>
+                          </div>
+                          <div class="color-range-tools">
+                            <label for="color-range-mode">Color Range (색 범위)</label>
+                            <select id="color-range-mode">
+                              <option value="auto">Auto (자동)</option>
+                              <option value="manual">Manual (직접 입력)</option>
+                            </select>
+                            <span id="color-range-inputs" hidden>
+                              <label>최소 <input type="number" id="color-range-min" step="any" inputmode="decimal"></label>
+                              <label>최대 <input type="number" id="color-range-max" step="any" inputmode="decimal"></label>
+                              <span id="color-range-unit" class="subtle"></span>
+                            </span>
+                          </div>
+                          <p id="color-range-note" class="subtle" role="status"></p>
+                          <p id="contour-range" class="subtle" hidden></p>
+                        </div>
+                      </details>
+                    </div>
+                    <div id="contour-slice" class="mesh-slice">
+                      <label for="contour-position">단면 위치</label>
+                      <input type="range" id="contour-position" min="0" max="1000" value="500">
+                      <output id="contour-position-value" for="contour-position"></output>
+                    </div>
                     <div class="domain-viewport mesh-viewport">
                       <canvas id="contour-canvas" role="img" aria-label="유동 컨투어"></canvas>
                       <span data-view-axis="x" aria-hidden="true">X</span>
                       <span data-view-axis="y" aria-hidden="true">Y</span>
                       <span data-view-axis="z" aria-hidden="true">Z</span>
                     </div>
-                    <div id="contour-legend" class="contour-legend" hidden>
-                      <p id="contour-legend-label"></p>
-                      <div id="contour-colors" class="contour-colors" aria-hidden="true"></div>
-                      <div class="contour-values"><span id="contour-min"></span><span id="contour-max"></span></div>
-                      <p id="contour-range" class="subtle" hidden></p>
-                      <div class="color-range-tools">
-                        <label for="color-range-mode">Color Range (색 범위)</label>
-                        <select id="color-range-mode">
-                          <option value="auto">Auto (자동)</option>
-                          <option value="manual">Manual (직접 입력)</option>
-                        </select>
-                        <span id="color-range-inputs" hidden>
-                          <label>최소 <input type="number" id="color-range-min" step="any" inputmode="decimal"></label>
-                          <label>최대 <input type="number" id="color-range-max" step="any" inputmode="decimal"></label>
-                          <span id="color-range-unit" class="subtle"></span>
-                        </span>
+                    <div class="contour-footer">
+                      <div id="contour-legend" class="contour-legend" aria-labelledby="contour-legend-label" hidden>
+                        <span id="contour-legend-label" class="sr-only"></span>
+                        <span id="contour-min"></span>
+                        <div id="contour-colors" class="contour-colors" aria-hidden="true"></div>
+                        <span id="contour-max"></span>
                       </div>
-                      <p id="color-range-note" class="subtle" role="status"></p>
+                      <div id="playback" class="contour-playback" hidden>
+                        <button type="button" id="play-frames">재생</button>
+                        <label class="playback-scrub">해석 시간 <input type="range" min="0" value="0" step="1" id="frame-index" list="frame-marks"></label>
+                        <datalist id="frame-marks"></datalist>
+                        <details id="contour-response" class="contour-menu" hidden>
+                          <summary>유량·압력차</summary>
+                          <div class="contour-menu-body">
+                            <svg id="response-plot" viewBox="0 0 400 158" role="img" aria-label="입구 유량과 입출구 압력차의 시간 응답"></svg>
+                            <p id="rate-transitions" class="subtle"></p>
+                          </div>
+                        </details>
+                        <details class="contour-menu">
+                          <summary>재생 옵션</summary>
+                          <div class="contour-menu-body">
+                            <div class="playback-options">
+                              <label for="playback-length">Playback Length (재생 길이)
+                                <input type="number" id="playback-length" min="1" max="60" step="any" value="5"> s
+                              </label>
+                              <label for="playback-timing">Timing (시간 배분)
+                                <select id="playback-timing">
+                                  <option value="physical">Simulation Time (해석 시간 비례)</option>
+                                  <option value="uniform">Equal Scenes (장면 균등)</option>
+                                </select>
+                              </label>
+                              <button type="button" id="export-contour">Download WebM (영상 저장)</button>
+                            </div>
+                            <p id="playback-details" class="subtle" aria-live="polite"></p>
+                          </div>
+                        </details>
+                        <p id="playback-status" class="subtle" role="status" hidden></p>
+                      </div>
                     </div>
                   </div>
-                  <section class="contour-response" id="contour-response" aria-labelledby="contour-response-title" hidden>
-                    <h4 id="contour-response-title">Flow and Pressure Drop (유량·압력차)</h4>
-                    <svg id="response-plot" viewBox="0 0 400 158" role="img" aria-label="입구 유량과 입출구 압력차의 시간 응답"></svg>
-                    <p id="rate-transitions" class="subtle"></p>
-                  </section>
-                </div>
+                  <p id="contour-status" class="subtle" role="status"></p>
+                </section>
               </div>
-              <p id="contour-status" class="subtle" role="status"></p>
-            </section>
-            <section id="results-trace" class="chart-section" aria-labelledby="trace-heading" hidden>
+              <div class="split-handle" role="separator" aria-orientation="vertical" aria-label="좌우 영역 너비 조절" title="드래그해 좌우 너비 조절 · 더블클릭으로 초기화"></div>
+              <div class="card panel stage-content">
+                <div class="section-head">
+                  <h2 id="results-title">Simulation Results (유동해석 결과)</h2>
+                  <div class="downloads">
+                    <a id="csv-link" class="download" download hidden>CSV 다운로드</a>
+                    <a id="case-link" class="download" download hidden>OpenFOAM Case (케이스 zip)</a>
+                  </div>
+                </div>
+                <p id="sample-result-note" class="notice" hidden></p>
+                <p id="early-result-note" class="notice" hidden></p>
+                <p class="subtle" id="convergence-note" hidden></p>
+                <p class="subtle reynolds-note" id="reynolds-result-note" role="status" hidden></p>
+                <p class="subtle" id="aero-note" role="status" hidden></p>
+                <section id="result-readouts" class="result-readouts" aria-label="해석 결과 요약" hidden>
+                  <dl class="metrics result-pressure" id="pressure-data"></dl>
+                  <dl class="facts result-facts" id="field-data"></dl>
+                </section>
+                <section id="results-path-pressure" class="chart-section" aria-labelledby="path-pressure-heading" hidden>
+                  <div class="section-head">
+                    <h3 id="path-pressure-heading">Path Pressure (경로 압력)</h3>
+                    <span id="path-pressure-meta" class="subtle"></span>
+                    <button type="button" class="secondary-button" id="path-pressure-expand" title="그래프를 큰 창으로 엽니다">Enlarge (크게 보기)</button>
+                  </div>
+                  <p id="path-pressure-note" class="subtle" role="status"></p>
+                  <div id="path-pressure-body" hidden>
+                    <div class="path-band-legend" aria-label="유로 구간 구분">
+                      <span><i class="band-swatch straight" aria-hidden="true"></i>직선</span>
+                      <span><i class="band-swatch turn" aria-hidden="true"></i>턴</span>
+                      <span><i class="band-swatch hole" aria-hidden="true"></i>관통 구멍</span>
+                      <span><i class="band-swatch header" aria-hidden="true"></i>헤더</span>
+                      <label class="path-show-contour"><input type="checkbox" id="path-show-contour" checked>Show on Contour (컨투어에 경로 표시)</label>
+                    </div>
+                    <div class="path-lane-toggles" id="path-lane-toggles" hidden></div>
+                    <div class="path-chart-wrap">
+                      <svg id="path-pressure-chart" viewBox="0 0 700 260" role="img" aria-labelledby="path-pressure-heading" aria-describedby="path-pressure-note"></svg>
+                      <div class="chart-tip" role="status" hidden></div>
+                    </div>
+                    <h4 class="loss-breakdown-title">Loss Breakdown (손실 분해)</h4>
+                    <div class="comparison">
+                      <table id="loss-breakdown-table">
+                        <thead><tr>
+                          <th scope="col">Component (구간)</th>
+                          <th scope="col">ΔP (Pa)</th>
+                          <th scope="col">Share (비중)</th>
+                          <th scope="col">Detail (세부)</th>
+                        </tr></thead>
+                        <tbody id="loss-breakdown-rows"></tbody>
+                      </table>
+                    </div>
+                    <dl class="facts path-pressure-facts" id="path-pressure-facts"></dl>
+                  </div>
+                </section>
+                <section id="results-trace" class="chart-section" aria-labelledby="trace-heading" hidden>
               <div class="section-head">
                 <h3 id="trace-heading">Time History (매 스텝 시간 이력)</h3>
                 <span id="trace-steps" class="subtle"></span>
@@ -791,22 +920,32 @@
               </div>
               <svg id="velocity-chart" viewBox="0 0 680 315" role="img" aria-labelledby="chart-heading" aria-describedby="chart-note"></svg>
               <p id="chart-note" class="subtle"></p>
+                </div>
+              </div>
             </div>
           </div>
         </section>
       </div>
     </div>
-    <section class="card environment">
-      <details id="environment">
-        <summary>Runtime (실행 환경) <span id="environment-caption" class="subtle"></span> <span id="environment-badge" class="badge" role="status">실행 환경 확인 중</span></summary>
-        <div class="environment-body">
-          <p><a class="download" href="/">평행 평판 예제 검증</a></p>
-          <dl id="command-list" class="commands"></dl>
-          <ul id="environment-problems" class="problems" hidden></ul>
-        </div>
-      </details>
-    </section>
   </main>
+  <dialog id="path-pressure-dialog" class="card panel chart-dialog" aria-labelledby="path-pressure-dialog-title">
+    <div class="section-head">
+      <h2 id="path-pressure-dialog-title">Path Pressure (경로 압력)</h2>
+      <span id="path-pressure-dialog-meta" class="subtle"></span>
+      <button type="button" class="secondary-button" id="path-pressure-dialog-close">닫기</button>
+    </div>
+    <div class="path-band-legend" aria-label="유로 구간 구분">
+      <span><i class="band-swatch straight" aria-hidden="true"></i>직선</span>
+      <span><i class="band-swatch turn" aria-hidden="true"></i>턴</span>
+      <span><i class="band-swatch hole" aria-hidden="true"></i>관통 구멍</span>
+      <span><i class="band-swatch header" aria-hidden="true"></i>헤더</span>
+    </div>
+    <div class="path-lane-toggles" id="path-lane-toggles-dialog" hidden></div>
+    <div class="path-chart-wrap path-chart-large">
+      <svg id="path-pressure-chart-large" role="img" aria-labelledby="path-pressure-dialog-title"></svg>
+      <div class="chart-tip" role="status" hidden></div>
+    </div>
+  </dialog>
   <dialog id="mesh-solve-dialog" class="card panel mesh-solve-dialog" aria-labelledby="mesh-solve-title">
     <div class="section-head mesh-dialog-header">
       <h2 id="mesh-solve-title">선택한 메쉬 해석</h2>
@@ -831,11 +970,14 @@
           </select>
         </label>
         <div class="field-pair">
-          <label class="field">기준 온도 (°C)
+          <label class="field">기준 온도 (셀 온도, °C)
             <input type="number" id="saved-temperature" min="-273.149" step="any" value="20" required>
           </label>
           <label class="field">기준 절대압 (kPa)
             <input type="number" id="saved-reference-pressure" min="0.000000001" step="any" value="101.325" required>
+          </label>
+          <label class="field" id="saved-humidifier-field" hidden>Humidifier Temp (가습기 이슬점, °C)
+            <input type="number" id="saved-humidifier-temperature" min="0.01" max="200" step="any" value="86" disabled>
           </label>
           <label class="field">Density (밀도) · kg/m³
             <input type="number" id="saved-rho" min="0.000000001" step="any" required>
@@ -858,6 +1000,13 @@
           </label>
           <label class="field">Unit (단위)<select id="saved-inlet-unit"></select></label>
         </div>
+        <label class="field" id="saved-inlet-flow-basis-field" hidden>Flow Basis (유량 기준)
+          <select id="saved-inlet-flow-basis">
+            <option value="dry" selected>Dry Gas (건조 가스 기준 · 가습으로 수증기만큼 증가)</option>
+            <option value="actual">As Is (입력 그대로)</option>
+          </select>
+        </label>
+        <p class="subtle" id="saved-inlet-equivalent" hidden></p>
         <p class="subtle reynolds-note" id="saved-reynolds-note" role="status" hidden></p>
         <div class="field-pair outlet-controls">
           <label class="field">Outlet Condition (출구 조건)
