@@ -17,7 +17,7 @@ from OCP.TopTools import TopTools_ListOfShape
 from cad_sketch import MAX_COORDINATE, MIN_DIMENSION, real_number
 
 
-def channel_dimensions(operation):
+def basic_channel_dimensions(operation):
     labels = {"width": "활성면적 가로", "length": "활성면적 세로", "channel": "채널 폭",
               "rib": "리브 폭", "depth": "채널 깊이", "extension": "입·출구 연장 길이"}
     dimensions = {key: real_number(operation.get(key), label) for key, label in labels.items()}
@@ -28,6 +28,11 @@ def channel_dimensions(operation):
     lanes = operation.get("parallel")
     if type(lanes) is not int or not 1 <= lanes <= 128:
         raise ValueError("병렬 채널 수는 1~128의 정수로 입력하세요.")
+    return width, length, channel, rib, depth, extension, lanes
+
+
+def channel_dimensions(operation):
+    width, length, channel, rib, depth, extension, lanes = basic_channel_dimensions(operation)
     turn = operation.get("turn")
     if turn not in ("square", "curved"):
         raise ValueError("직각 또는 곡률 턴을 선택하세요.")
@@ -220,7 +225,62 @@ def _staggered_channel(width, length, channel, depth, extension, lanes, turn, pi
     return solid, tuple((x, y, -extension) for x, y in centers)
 
 
+def parallel_layout(operation):
+    width, length, channel, rib, depth, extension, lanes = basic_channel_dimensions(operation)
+    layout = operation.get("manifold")
+    if layout not in ("u", "z"):
+        raise ValueError("평행 유로의 입·출구 배치는 U형 또는 Z형을 선택하세요.")
+    if lanes < 2:
+        raise ValueError("평행 유로에는 직선 채널을 두 개 이상 지정하세요.")
+    pitch = channel + rib
+    span = (lanes - 1) * pitch + channel
+    if span > length + 1e-9:
+        raise ValueError("채널과 리브가 활성면적 세로에 들어오도록 채널 수나 폭을 줄이세요.")
+    raw_header = operation.get("headerWidth")
+    header = channel if raw_header is None else real_number(raw_header, "매니폴드 폭")
+    if header < MIN_DIMENSION or width - 2 * header < MIN_DIMENSION or width + extension > MAX_COORDINATE:
+        raise ValueError("두 매니폴드 사이에 직선 채널이 들어오도록 활성면적 가로와 매니폴드 폭을 확인하세요.")
+    port = operation.get("port", "side")
+    if port not in ("side", "hole"):
+        raise ValueError("입·출구 형식은 옆으로 연장 또는 관통 구멍을 선택하세요.")
+    hole = None
+    if port == "hole":
+        raw_hole = operation.get("portDiameter")
+        hole = min(channel, header) if raw_hole is None else real_number(raw_hole, "관통 구멍 지름")
+        if not MIN_DIMENSION <= hole <= min(channel, header):
+            raise ValueError("관통 구멍 지름을 채널 폭과 매니폴드 폭 중 작은 값 이하로 입력하세요.")
+    start = (length - span + channel) / 2
+    centers = tuple(start + lane * pitch for lane in range(lanes))
+    return width, channel, depth, extension, header, pitch, centers, layout, hole
+
+
+def parallel_channel(operation):
+    width, channel, depth, extension, header, _, centers, layout, hole = parallel_layout(operation)
+    half = channel / 2
+    inlet_y, outlet_y = centers[-1], centers[-1] if layout == "u" else centers[0]
+    y0, y1 = centers[0] - half, centers[-1] + half
+    faces = [rectangle(0, header, y0, y1), rectangle(width - header, width, y0, y1)]
+    faces.extend(rectangle(header, width - header, y - half, y + half) for y in centers)
+    if hole is None:
+        faces.extend((rectangle(-extension, 0, inlet_y - half, inlet_y + half),
+                      rectangle(width, width + extension, outlet_y - half, outlet_y + half)))
+    solid = BRepPrimAPI_MakePrism(union_face(faces), gp_Vec(0, 0, depth), True).Shape()
+    if hole is None:
+        return solid, ((-extension, inlet_y, depth / 2), (width + extension, outlet_y, depth / 2))
+    ports = ((header / 2, inlet_y, -extension), (width - header / 2, outlet_y, -extension))
+    for x, y, z in ports:
+        cylinder = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, y, z), gp_Dir(0, 0, 1)), hole / 2, extension).Shape()
+        fuse = BRepAlgoAPI_Fuse(solid, cylinder)
+        if not fuse.IsDone():
+            raise ValueError("평행 유로와 관통 구멍을 연결하지 못했습니다. 입·출구 지름을 확인하세요.")
+        fuse.SimplifyResult()
+        solid = fuse.Shape()
+    return solid, ports
+
+
 def serpentine_channel(operation):
+    if operation.get("manifold") is not None:
+        return parallel_channel(operation)
     width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole = channel_dimensions(operation)
     if header_layout(operation, lanes, hole) == "staggered":
         return _staggered_channel(width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole)
@@ -370,8 +430,43 @@ def _staggered_centerline(width, length, channel, depth, extension, lanes, turn,
     }
 
 
+def parallel_centerline(operation):
+    width, channel, depth, extension, header, pitch, centers, layout, hole = parallel_layout(operation)
+    z = depth / 2
+    left, right = header / 2, width - header / 2
+    inlet_y, outlet_y = centers[-1], centers[-1] if layout == "u" else centers[0]
+    port_length = extension + (z if hole is not None else header / 2)
+    span = centers[-1] - centers[0]
+    segments = []
+
+    def add(kind, a, b, length, start, *, role=None, lane=None):
+        segments.append({"id": len(segments), "kind": kind, "role": role, "lane": lane,
+                         "row": 0 if lane is not None else None, "points": [a, b],
+                         "length": length, "s_start": start, "s_end": start + length})
+
+    inlet = (left, inlet_y, z)
+    outlet = (right, outlet_y, z)
+    port_in = (left, inlet_y, -extension) if hole is not None else (-extension, inlet_y, z)
+    port_out = (right, outlet_y, -extension) if hole is not None else (width + extension, outlet_y, z)
+    kind = "hole" if hole is not None else "header"
+    add(kind, port_in, inlet, port_length, 0, role="inlet")
+    add("header", inlet, (left, centers[0], z), span, port_length, role="inlet")
+    for lane, y in enumerate(centers):
+        add("straight", (left, y, z), (right, y, z), right - left, port_length + inlet_y - y, lane=lane)
+    longest = max(port_length + inlet_y - y + right - left + abs(y - outlet_y) for y in centers)
+    other = centers[0] if layout == "u" else centers[-1]
+    add("header", (right, other, z), outlet, span, longest - span, role="outlet")
+    add(kind, outlet, port_out, port_length, longest, role="outlet")
+    return {"lanes": len(centers), "rows": 1, "channel_mm": channel, "depth_mm": depth,
+            "pitch_mm": pitch, "turn": "square", "radius_mm": None,
+            "port": "hole" if hole is not None else "side", "port_diameter_mm": hole,
+            "header_layout": layout, "segments": segments, "total_length_mm": longest + port_length}
+
+
 def centerline(operation):
     """Return exact 3D centerline segments (mm) matching serpentine_channel coordinates."""
+    if operation.get("manifold") is not None:
+        return parallel_centerline(operation)
     width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole = channel_dimensions(operation)
     if header_layout(operation, lanes, hole) == "staggered":
         return _staggered_centerline(width, length, channel, depth, extension, lanes, turn, pitch, rows, margin, radius, hole)

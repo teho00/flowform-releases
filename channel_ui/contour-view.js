@@ -1,21 +1,56 @@
-import {captureLength, createViewport, formatCount, formatDisplayNumber as format, sectionEntry} from '/cad-view.js';
+import {captureLength, createViewport, formatCount, formatDisplayNumber as format, niceStep, sectionEntry} from '/cad-view.js';
 
 import {MAX_PLAYBACK_SECONDS, playbackPlan} from '/contour-playback.js';
 import {encodeWebm, webmAvailable} from '/contour-webm.js';
+import {setChartPublication} from '/publication-export.js';
 
 const colors = [
   [31, 41, 98], [33, 90, 170], [18, 153, 172],
   [84, 189, 110], [242, 213, 75], [243, 137, 51], [184, 44, 56],
 ];
+const viridis = [
+  [68, 1, 84], [72, 40, 120], [62, 73, 137], [49, 104, 142], [38, 130, 142],
+  [31, 158, 137], [53, 183, 121], [110, 206, 88], [181, 222, 43], [253, 231, 37],
+];
 const colorBins = 64;
 const viewForAxis = {x: 'right', y: 'front', z: 'top', '': 'iso'};
 const byId = (id) => document.getElementById(id);
 
-function colorAt(fraction, alpha = 1) {
-  const t = Math.max(0, Math.min(1, fraction)) * (colors.length - 1);
-  const index = Math.min(Math.floor(t), colors.length - 2);
+const SUPERSCRIPT = {'-': '⁻', '0': '⁰', '1': '¹', '2': '²', '3': '³', '4': '⁴', '5': '⁵', '6': '⁶', '7': '⁷', '8': '⁸', '9': '⁹'};
+const superscript = n => String(n).replace(/./g, ch => SUPERSCRIPT[ch] ?? ch);
+
+function contourScale(unit, low, high) {
+  const magnitude = Math.max(Math.abs(low), Math.abs(high));
+  if (!Number.isFinite(magnitude) || magnitude === 0) return {factor: 1, unit};
+  if (unit === 'Pa') {
+    if (magnitude >= 1e9) return {factor: 1e9, unit: 'GPa'};
+    if (magnitude >= 1e6) return {factor: 1e6, unit: 'MPa'};
+    if (magnitude >= 1e3) return {factor: 1e3, unit: 'kPa'};
+    if (magnitude >= 1e-3 && magnitude < 1) return {factor: 1e-3, unit: 'mPa'};
+    if (magnitude >= 1) return {factor: 1, unit};
+  } else if (unit === 'm/s') {
+    if (magnitude >= 1e3) return {factor: 1e3, unit: 'km/s'};
+    if (magnitude >= 1) return {factor: 1, unit};
+    if (magnitude >= 0.01) return {factor: 0.01, unit: 'cm/s'};
+    if (magnitude >= 1e-4) return {factor: 1e-3, unit: 'mm/s'};
+  }
+  if (magnitude >= 1e4 || magnitude < 1e-3) {
+    const exp = Math.floor(Math.log10(magnitude) / 3) * 3;
+    if (exp !== 0) return {factor: 10 ** exp, unit: `×10${superscript(exp)} ${unit}`};
+  }
+  return {factor: 1, unit};
+}
+
+function defaultExponent(unit, low, high) {
+  const factor = contourScale(unit, low, high).factor;
+  return Number.isFinite(factor) && factor > 0 ? Math.round(Math.log10(factor)) : 0;
+}
+
+function colorAt(fraction, alpha = 1, palette = colors) {
+  const t = Math.max(0, Math.min(1, fraction)) * (palette.length - 1);
+  const index = Math.min(Math.floor(t), palette.length - 2);
   const blend = t - index;
-  return colors[index].map((value, channel) => (value + blend * (colors[index + 1][channel] - value)) / 255).concat(alpha);
+  return palette[index].map((value, channel) => (value + blend * (palette[index + 1][channel] - value)) / 255).concat(alpha);
 }
 
 // Build solid 3D arrows (round cylinder shaft + cone head) with outward normals;
@@ -28,7 +63,7 @@ const ARROW_RINGS = new Map([16, 20, 24].map((sides) => [
   }),
 ]));
 
-function vectorArrowFaces(vectors, axis, opts, speedRange) {
+function vectorArrowFaces(vectors, axis, opts, speedRange, palette = colors) {
   if (!vectors?.origins_mm?.length || !axis) return [];
   const sides = vectors.origins_mm.length <= 700 ? 24 : vectors.origins_mm.length <= 1800 ? 20 : 16;
   const ring = ARROW_RINGS.get(sides);
@@ -100,12 +135,12 @@ function vectorArrowFaces(vectors, axis, opts, speedRange) {
     return bins[0].length ? [{id: 'vec-mono', positions: bins[0], color: mono, bias: -0.00035}] : [];
   }
   return bins.flatMap((positions, idx) => positions.length
-    ? [{id: 'vec-' + idx, positions, color: colorAt(idx / (colorBins - 1), 1), bias: -0.00035}] : []);
+    ? [{id: 'vec-' + idx, positions, color: colorAt(idx / (colorBins - 1), 1, palette), bias: -0.00035}] : []);
 }
 
 // low/high: color limits; values outside them take the end colors.
 // ports: inlet/outlet/GDL overlay faces (flow.js portsForRun) whose toggles are on.
-export function contourModel(data, axis, wireframe, low, high, ports = [], opacity = 1, vectorFaces = [], smooth = true) {
+export function contourModel(data, axis, wireframe, low, high, ports = [], opacity = 1, vectorFaces = [], smooth = true, palette = colors) {
   const alpha = axis ? Math.max(0, Math.min(1, opacity)) : 1;
   const faces = [];
   if (alpha > 0.001 && data.polygons.length) {
@@ -130,7 +165,7 @@ export function contourModel(data, axis, wireframe, low, high, ports = [], opaci
       for (let n = 0; n < nPts; n++) {
         if (!cnt[n]) continue;
         const frac = span > 0 ? (sum[n] / cnt[n] - low) / span : 0.5;
-        const c = colorAt(frac, 1);
+        const c = colorAt(frac, 1, palette);
         const o = n * 3;
         nodeRgb[o] = c[0]; nodeRgb[o + 1] = c[1]; nodeRgb[o + 2] = c[2];
       }
@@ -166,7 +201,7 @@ export function contourModel(data, axis, wireframe, low, high, ports = [], opaci
         }
       }
       for (let id = 0; id < bins.length; id++) {
-        if (bins[id].length) faces.push({id, positions: bins[id], color: colorAt(id / (colorBins - 1), alpha)});
+        if (bins[id].length) faces.push({id, positions: bins[id], color: colorAt(id / (colorBins - 1), alpha, palette)});
       }
     }
   }
@@ -224,6 +259,24 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   const status = byId('contour-status');
   const legend = byId('contour-legend');
   const colorsBar = byId('contour-colors');
+  const legendTicks = byId('contour-ticks');
+  // Round values between the two ends of the colour bar (max 42 -> 10 20 30 40). The step rule
+  // matches the PNG capture legend in cad-view.js (niceStep of span / 5).
+  function drawLegendTicks(low, high) {
+    legendTicks.replaceChildren();
+    const span = high - low;
+    if (!Number.isFinite(span) || span <= 0) return;
+    const step = niceStep(span / 5);
+    if (!Number.isFinite(step) || step <= 0) return;
+    for (let value = Math.ceil(low / step) * step; value < high; value += step) {
+      const at = (value - low) / span;
+      if (at < 0.04 || at > 0.96) continue;  // keep clear of the end labels
+      const tick = document.createElement('span');
+      tick.style.left = (at * 100).toFixed(3) + '%';
+      tick.textContent = format(Math.abs(value) < step * 1e-9 ? 0 : value);
+      legendTicks.append(tick);
+    }
+  }
   const gradient = 'linear-gradient(90deg, ' + colors.map(rgb => 'rgb(' + rgb.join(', ') + ')').join(', ') + ')';
   let viewport;
   let runId;
@@ -320,6 +373,12 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     }
     svg('text',{x:responseLeft,y:149},'0 s'); svg('text',{x:responseRight,y:149,'text-anchor':'end'},format(end)+' s');
     svg('line',{id:'response-cursor',x1:responseRight,x2:responseRight,y1:12,y2:125,stroke:'#fff','stroke-dasharray':'3 3'});
+    setChartPublication(graph, {name: 'flow-response', project: captureRun?.setup?.project_name || captureRun?.label,
+      id: runId, xLabel: 'Time', xUnit: 's', xDomain: [0, end],
+      panels: [['ml_min', 'Inlet Flow', 'mL/min'], ['pressure_drop_pa', 'Pressure Drop', 'Pa']].map(([key, name, unit]) => ({
+        yLabel: name, yUnit: unit, series: [{name, points: frames.map(frame => [Number(frame.time), frame[key]]),
+          step: key === 'ml_min' ? 'before' : null}],
+      }))});
   }
   graph.onclick = event => {
     if (!canScrub() || exporting) return;
@@ -409,9 +468,13 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   // Manual color limits per quantity, kept while the page is open so that runs, sections and
   // playback frames share one scale. Auto uses the server's range (flow_contours.contour).
   const manualRanges = new Map();
+  const manualExponents = new Map();
   const rangeMode = byId('color-range-mode');
   const rangeMin = byId('color-range-min');
   const rangeMax = byId('color-range-max');
+  const rangeExp = byId('color-range-exp');
+  const rangeExpDown = byId('color-range-exp-down');
+  const rangeExpUp = byId('color-range-exp-up');
   const rangeNote = byId('color-range-note');
   let shown = null;
 
@@ -425,8 +488,13 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const manual = manualRanges.get(field.value);
     rangeMode.value = manual ? 'manual' : 'auto';
     byId('color-range-inputs').hidden = !manual;
-    if (manual && document.activeElement !== rangeMin && document.activeElement !== rangeMax) {
-      [rangeMin.value, rangeMax.value] = manual;
+    const active = document.activeElement;
+    if (manual && active !== rangeMin && active !== rangeMax && active !== rangeExp) {
+      const exp = manualExponents.get(field.value) ?? 0;
+      const factor = 10 ** exp;
+      rangeMin.value = String(Number((manual[0] / factor).toPrecision(6)));
+      rangeMax.value = String(Number((manual[1] / factor).toPrecision(6)));
+      if (rangeExp) rangeExp.value = String(exp);
     }
   }
 
@@ -450,16 +518,22 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       if (vectorFaces.length) shown.vectorDisplay = {...options, range: speedRange, manual: Boolean(speedManual)};
     }
     const smooth = smoothToggle ? smoothToggle.checked : true;
-    const model = contourModel(data, shownAxis, wireframe, low, high, ports.filter(face => roleToggles[face.id]?.checked), opacity, vectorFaces, smooth);
+    const visiblePorts = ports.filter(face => roleToggles[face.id]?.checked);
+    shown.publication = {low, high, opacity, smooth, visiblePorts};
+    const model = contourModel(data, shownAxis, wireframe, low, high, visiblePorts, opacity, vectorFaces, smooth);
     viewport.setModel(model);
     legend.hidden = !model.domain;
     byId('contour-legend-label').textContent = field.selectedOptions[0].textContent;
     const below = manual ? data.values.some(value => value < low) : data.clipped;
     const above = manual ? data.values.some(value => value > high) : data.clipped;
     shown.legend = opacity > 0.001 && data.polygons.length ? {low, high, below, above, manual: Boolean(manual)} : null;
-    byId('contour-min').textContent = (below ? '≤ ' : '') + format(low) + ' ' + data.unit;
-    byId('contour-max').textContent = (above ? '≥ ' : '') + format(high) + ' ' + data.unit;
-    const whole = '전체 범위 ' + format(data.range_minimum) + ' ~ ' + format(data.range_maximum) + ' ' + data.unit;
+    const scale = contourScale(data.unit, low, high);
+    const sLow = low / scale.factor;
+    const sHigh = high / scale.factor;
+    const wholeScale = contourScale(data.unit, data.range_minimum, data.range_maximum);
+    byId('contour-min').textContent = (below ? '≤ ' : '') + format(sLow) + ' ' + scale.unit;
+    byId('contour-max').textContent = (above ? '≥ ' : '') + format(sHigh) + ' ' + scale.unit;
+    const whole = '전체 범위 ' + format(data.range_minimum / wholeScale.factor) + ' ~ ' + format(data.range_maximum / wholeScale.factor) + ' ' + wholeScale.unit;
     const range = byId('contour-range');
     range.hidden = !manual && !data.clipped;
     range.textContent = manual ? '직접 입력한 범위 · 벗어난 값은 양 끝 색 · ' + whole
@@ -468,6 +542,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       ? 'rgba(' + colorAt(0.5).slice(0, 3).map(component => Math.round(component * 255)).join(', ') + ', 1)'
       : gradient;
     byId('color-range-unit').textContent = data.unit;
+    drawLegendTicks(sLow, sHigh);
     syncRangeControls();
     return model;
   }
@@ -477,27 +552,23 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       (data.frame_ml_min == null ? '' : ' · 입구 ' + format(data.frame_ml_min) + ' mL/min');
   }
 
-  function captureLegend(title, unit, {low, high, below, above, manual}) {
-    const magnitude = Math.max(Math.abs(low), Math.abs(high));
-    let factor = 1;
-    if (magnitude > 0 && unit === 'm/s' && magnitude < 1) {
-      [factor, unit] = magnitude >= 0.01 ? [0.01, 'cm/s'] : [0.001, 'mm/s'];
-    } else if (unit === 'Pa') {
-      if (magnitude >= 1e6) [factor, unit] = [1e6, 'MPa'];
-      else if (magnitude >= 1000) [factor, unit] = [1000, 'kPa'];
-      else if (magnitude > 0 && magnitude < 1) [factor, unit] = [0.001, 'mPa'];
-    }
+  function captureLegend(title, unit, {low, high, below, above, manual}, palette, physicalTitle) {
+    const scale = contourScale(unit, low, high);
+    const sLow = low / scale.factor;
+    const sHigh = high / scale.factor;
     return {
       title: title + (manual ? ' · 고정 범위' : ''),
-      low: low / factor, high: high / factor,
-      min: (below ? '≤ ' : '') + format(low / factor) + ' ' + unit,
-      max: (above ? '≥ ' : '') + format(high / factor) + ' ' + unit,
-      colors: colors.map(rgb => 'rgb(' + rgb.join(', ') + ')'),
-      flat: low === high ? 'rgb(' + colors[3].join(', ') + ')' : '',
+      low: sLow, high: sHigh,
+      min: (below ? '≤ ' : '') + format(sLow) + ' ' + scale.unit,
+      max: (above ? '≥ ' : '') + format(sHigh) + ' ' + scale.unit,
+      publicationTitle: physicalTitle + (scale.unit ? ' (' + scale.unit + ')' : ''),
+      colors: palette.map(rgb => 'rgb(' + rgb.join(', ') + ')'),
+      flat: low === high ? 'rgb(' + colorAt(0.5, 1, palette).slice(0, 3).map(c => Math.round(c * 255)).join(', ') + ')' : '',
     };
   }
 
-  function captureDetails() {
+  function captureDetails(colorMap) {
+    const palette = colorMap === 'viridis' ? viridis : colors;
     if (!shown) return {title: 'Contours (유동 컨투어)'};
     const {data, axis, fieldKey = field.value, fieldTitle = field.selectedOptions[0].textContent, vectorDisplay} = shown;
     const setup = captureRun?.setup ?? {};
@@ -507,15 +578,22 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const model = setup.flow_model === 'kOmegaSST' ? 'k-ω SST' : '층류';
     const condition = [transient ? '비정상' : '정상', model];
     if (!transient && Number.isFinite(setup.inlet_speed_m_s)) condition.push('입구 속도 ' + format(setup.inlet_speed_m_s) + ' m/s');
+    if (colorMap) {
+      if (setup.fluid) condition.push('유체 ' + setup.fluid.replaceAll('_', ' '));
+      if (Number.isFinite(setup.temperature_c)) condition.push(format(setup.temperature_c) + ' °C');
+      const phi = captureRun?.summary?.inlet_phi_m3_s;
+      if (!transient && Number.isFinite(phi)) condition.push('입구 ' + format(Math.abs(phi) * 6e7) + ' mL/min');
+    }
     const lines = [geometry + ' · ' + condition.join(' · '), placement + ' · ' + source, transient && sceneTime(data)];
     const scalar = shown.legend;
     const vectorRange = vectorDisplay?.colorMode === 'speed' ? vectorDisplay.range : null;
     const shared = vectorRange && scalar && fieldKey === 'speed' && vectorRange[0] === scalar.low && vectorRange[1] === scalar.high;
     const legends = [];
-    if (scalar) legends.push(captureLegend(shared ? '컨투어·벡터 색' : '컨투어 색', data.unit, scalar));
+    if (scalar) legends.push(captureLegend(shared ? '컨투어·벡터 색' : '컨투어 색', data.unit, scalar,
+      palette, fieldTitle.split(' (')[0]));
     if (vectorRange && !shared) {
       const [low, high] = vectorRange;
-      legends.push(captureLegend('벡터 색 · 속력', 'm/s', {low, high, manual: vectorDisplay.manual}));
+      legends.push(captureLegend('벡터 색 · 속력', 'm/s', {low, high, manual: vectorDisplay.manual}, palette, 'Vector Speed'));
     }
     if (vectorDisplay) {
       const direction = vectorDisplay.mode === 'inplane' ? '단면 투영' : '3D 방향';
@@ -524,7 +602,16 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     }
     const outward = setup.inlet?.normal;
     const inletDirection = outward?.length === 3 && outward.every(Number.isFinite) ? outward.map(value => -value) : null;
-    return {title: fieldTitle, lines, legends, inletDirection};
+    return {title: fieldTitle, lines, legends, inletDirection, project: geometry, id: runId,
+      subject: colorMap ? ['contour', fieldKey, colorMap].join('-') : null};
+  }
+
+  function publicationModel() {
+    if (!shown?.publication) return null;
+    const {data, axis, wireframe, vectorDisplay} = shown;
+    const {low, high, opacity, smooth, visiblePorts} = shown.publication;
+    const vectors = vectorDisplay ? vectorArrowFaces(data.vectors, axis, vectorDisplay, vectorDisplay.range, viridis) : [];
+    return contourModel(data, axis, wireframe, low, high, visiblePorts, opacity, vectors, smooth, viridis);
   }
 
   function videoCanvas() {
@@ -581,8 +668,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const controller = new AbortController();
     exporting = controller;
     const {signal} = controller;
-    const locked = [field, axis, position, rangeMode, rangeMin, rangeMax,
-      ...['contour-fit', 'contour-iso', 'contour-section-view'].map(byId)];
+    const locked = [field, axis, position, rangeMode, rangeMin, rangeMax, rangeExp, rangeExpDown, rangeExpUp,
+      ...['contour-fit', 'contour-iso', 'contour-section-view'].map(byId)].filter(Boolean);
     const wasDisabled = locked.map(control => control.disabled);
     locked.forEach(control => { control.disabled = true; });
     canvas.inert = true;
@@ -632,32 +719,56 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   };
 
   function applyRange() {
-    const low = rangeMin.valueAsNumber;
-    const high = rangeMax.valueAsNumber;
-    if (!Number.isFinite(low) || !Number.isFinite(high)) {
+    const coeffLow = rangeMin.valueAsNumber;
+    const coeffHigh = rangeMax.valueAsNumber;
+    const rawExp = rangeExp ? rangeExp.valueAsNumber : 0;
+    if (!Number.isFinite(coeffLow) || !Number.isFinite(coeffHigh)) {
       note('최소와 최대에 숫자를 입력하세요.', true);
       return;
     }
-    if (low >= high) {
+    if (coeffLow >= coeffHigh) {
       note('최대는 최소보다 커야 합니다. 값을 고치면 바로 적용됩니다.', true);
       return;
     }
-    manualRanges.set(field.value, [low, high]);
+    if (!Number.isFinite(rawExp)) {
+      note('지수는 정수로 입력하세요.', true);
+      return;
+    }
+    const exp = Math.max(-15, Math.min(15, Math.round(rawExp)));
+    const factor = 10 ** exp;
+    manualExponents.set(field.value, exp);
+    manualRanges.set(field.value, [coeffLow * factor, coeffHigh * factor]);
+    if (rangeExp) rangeExp.value = String(exp);
     note('');
     if (shown) paint();
   }
 
+  function stepExponent(delta) {
+    if (!rangeExp) return;
+    const current = Number.isFinite(rangeExp.valueAsNumber) ? Math.round(rangeExp.valueAsNumber) : (manualExponents.get(field.value) ?? 0);
+    const next = Math.max(-15, Math.min(15, current + delta));
+    rangeExp.value = String(next);
+    applyRange();
+  }
+
   rangeMode.onchange = () => {
     note('');
-    if (rangeMode.value === 'auto') manualRanges.delete(field.value);
-    else if (shown) {
-      // Start from the range on screen, rounded to 3 significant digits.
+    if (rangeMode.value === 'auto') {
+      manualRanges.delete(field.value);
+      manualExponents.delete(field.value);
+    } else if (shown) {
+      // Start from the range on screen using its display exponent, rounded to 3 significant digits.
+      const exp = defaultExponent(shown.data.unit, shown.data.minimum, shown.data.maximum);
+      const factor = 10 ** exp;
       const round = value => Number(value.toPrecision(3));
-      const low = round(shown.data.minimum);
-      let high = round(shown.data.maximum);
-      if (!(low < high)) high = round(low + (Math.abs(low) || 1) * 0.1);
-      manualRanges.set(field.value, [low, high]);
-      [rangeMin.value, rangeMax.value] = [low, high];
+      const cLow = round(shown.data.minimum / factor);
+      let cHigh = round(shown.data.maximum / factor);
+      if (!(cLow < cHigh)) cHigh = round(cLow + (Math.abs(cLow) || 1) * 0.1);
+      manualExponents.set(field.value, exp);
+      manualRanges.set(field.value, [cLow * factor, cHigh * factor]);
+      rangeMin.value = String(cLow);
+      rangeMax.value = String(cHigh);
+      if (rangeExp) rangeExp.value = String(exp);
     } else {
       rangeMode.value = 'auto';
       return;
@@ -667,6 +778,9 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   };
   rangeMin.onchange = applyRange;
   rangeMax.onchange = applyRange;
+  if (rangeExp) rangeExp.onchange = applyRange;
+  if (rangeExpDown) rangeExpDown.onclick = () => stepExponent(-1);
+  if (rangeExpUp) rangeExpUp.onclick = () => stepExponent(1);
 
   // Contours already received, so scrubbing back and replaying do not ask the server again.
   // Playback also asks for the next few frames ahead while the current one is shown.
@@ -910,7 +1024,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     byId('contour-sample').hidden = run.result_source !== 'sample';
     if (!viewport) {
       try {
-        viewport = createViewport(canvas, {inspectMesh: true, captureFrames: true, captureName: 'Contour', captureDetails});
+        viewport = createViewport(canvas, {inspectMesh: true, captureFrames: true, captureName: 'Contour', captureDetails, publicationModel});
         if (wireframeOpacitySlider) viewport.setWireframeOpacity(Number(wireframeOpacitySlider.value) / 100);
         viewport.setPathOverlay(pathOverlay);
       } catch {

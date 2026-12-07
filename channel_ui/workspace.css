@@ -409,6 +409,12 @@ html:has(> .flow-workspace) { scrollbar-gutter: auto; }
   z-index: 2;
   top: 8px;
   right: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: end;
+  gap: 5px;
+  max-width: calc(100% - 16px);
 }
 .viewport-capture button {
   min-height: 29px;
@@ -434,6 +440,57 @@ html:has(> .flow-workspace) { scrollbar-gutter: auto; }
   font-size: .76rem;
   pointer-events: none;
 }
+.publication-options, .chart-publication { position: relative; }
+.publication-options > summary, .chart-publication > summary {
+  width: max-content;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: #101c2df5;
+  color: var(--ink, var(--text));
+  font-size: .76rem;
+  cursor: pointer;
+}
+.publication-options > summary { min-height: 29px; }
+.publication-options[data-enabled="true"] > summary { color: var(--accent); border-color: var(--accent-line); }
+.publication-options > div, .chart-publication > div {
+  display: grid;
+  gap: 7px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: #101c2d;
+  color: var(--ink, var(--text));
+  font-size: .76rem;
+}
+.publication-options > div {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 4px);
+  right: 0;
+  min-width: 210px;
+}
+.publication-options label { display: flex; align-items: center; justify-content: space-between; gap: 8px; white-space: nowrap; }
+.publication-options label:has(input) { justify-content: start; }
+.publication-options select, .chart-publication select, .chart-publication button {
+  color: var(--ink, var(--text));
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+  padding: 3px 6px;
+  border-radius: 5px;
+}
+.chart-publication { width: max-content; max-width: 100%; margin-block: 4px; }
+.chart-publication > div { display: flex; flex-wrap: wrap; align-items: center; }
+.chart-publication [role="status"]:empty { display: none; }
+.publication-download {
+  align-self: center;
+  color: var(--accent);
+  padding: 4px 6px;
+  background: #101c2df5;
+  border-radius: 5px;
+  font-size: .76rem;
+}
+.viewport-capture:has(.publication-options[open]) .publication-download { display: none; }
 #section-controls { position:absolute; z-index:2; right:8px; top:42px; max-width:calc(100% - 16px); }
 #section-controls output { min-width:7em; font-variant-numeric:tabular-nums; }
 #section-controls label { white-space:nowrap; }

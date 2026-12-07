@@ -160,7 +160,7 @@ def revision(document):
 
 _SERPENTINE_KEYS = (
     "type", "width", "length", "channel", "rib", "depth", "extension",
-    "parallel", "turn", "radius", "port", "portDiameter", "headerLayout",
+    "parallel", "turn", "radius", "port", "portDiameter", "headerLayout", "manifold", "headerWidth",
 )
 
 
@@ -184,6 +184,11 @@ def serpentine_setup(document):
             chosen = serps[0]
     if chosen is None:
         return None
+    if chosen.get("manifold"):
+        index = next(i for i, op in enumerate(operations) if op is chosen)
+        body_id = f"body-{index + 1}-1"
+        if any(isinstance(op, dict) and op.get("body") == body_id for op in operations[index + 1:]):
+            return None  # Section coordinates describe the generated, unedited body.
     return {key: chosen[key] for key in _SERPENTINE_KEYS if key in chosen and chosen[key] is not None}
 
 

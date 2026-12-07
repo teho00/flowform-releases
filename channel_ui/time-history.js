@@ -2,6 +2,7 @@
 // plotted with its mean, amplitude and dominant frequency (cfd_case.oscillation)
 // from an analysis start time that skips the start-up.
 import {formatDisplayNumber} from '/cad-view.js';
+import {setChartPublication} from '/publication-export.js';
 
 const byId = (id) => document.getElementById(id);
 // The same as flow.js format.
@@ -83,18 +84,18 @@ export function createTimeHistory(request, {onStartChange} = {}) {
 
   function draw() {
     plot.replaceChildren();
-    if (!data?.time?.length) return;
+    if (!data?.time?.length) { setChartPublication(plot, null); return; }
     const primaryOffset = changeOffset(data) ?? 0;
     const end = data.end_s || data.time.at(-1) || 1;
     const from = Math.max(0, Math.min(end, Number(start.value) || 0));
     const cutoff = from - primaryOffset;
-    const traces = [{series: data, offset: primaryOffset}];
+    const traces = [{series: data, offset: primaryOffset, name: titleOf(run)}];
     if (!compare.hidden) {
       for (const [id, color] of selected) {
         const entry = compared.get(id);
         if (entry?.available && entry.signal === data.signal) {
           const offset = changeOffset(entry);
-          if (offset !== null) traces.push({series: entry, offset, color});
+          if (offset !== null) traces.push({series: entry, offset, color, name: titleOf(candidates.get(id))});
         }
       }
     }
@@ -110,7 +111,7 @@ export function createTimeHistory(request, {onStartChange} = {}) {
       });
     }
     const finite = window.length ? window : all;
-    if (!finite.length) return;
+    if (!finite.length) { setChartPublication(plot, null); return; }
     let lo = Math.min(...finite), hi = Math.max(...finite);
     if (hi === lo) { const pad = Math.abs(hi) * 0.01 || 1; lo -= pad; hi += pad; }
     const x = t => LEFT + (RIGHT - LEFT) * (t - minTime) / (xDomain[1] - minTime);
@@ -139,6 +140,14 @@ export function createTimeHistory(request, {onStartChange} = {}) {
     if (minTime < 0) svg('text', {x: x(0), y: BOTTOM + 18, 'text-anchor': 'middle'}, '변경 0 s');
     else if (from > 0) svg('text', {x: x(cutoff), y: BOTTOM + 18, 'text-anchor': 'middle'}, format(from, 's'));
     svg('text', {x: RIGHT, y: BOTTOM + 18, 'text-anchor': 'end'}, format(xDomain[1], 's'));
+    const signalName = signal.selectedOptions[0]?.textContent || data.signal;
+    const series = traces.map(({series, offset, name}) => ({name,
+      points: series.time.map((t, i) => [t - offset, series.values[i]])}));
+    if (Number.isFinite(mean)) series.push({name: 'Mean', points: [[cutoff, mean], [end - primaryOffset, mean]]});
+    setChartPublication(plot, {name: 'time-history-' + data.signal, project: run.setup.project_name || run.label, id: run.id,
+      xLabel: minTime < 0 ? 'Time from Flow Change' : 'Time', xUnit: 's', xDomain,
+      panels: [{yLabel: signalName.split(' · ').at(-1).split(' (')[0], yUnit: unitOf(data.signal),
+        yDomain: [lo, hi], series}]});
   }
 
   function showResponses() {
@@ -369,7 +378,8 @@ export function createTimeHistory(request, {onStartChange} = {}) {
       if (!transient) { run = null; data = null; return; }
       if (changed) {
         data = null; loadedKey = ''; probeKey = '';
-        plot.replaceChildren(); readouts.replaceChildren(); note.textContent = ''; steps.textContent = '';
+        plot.replaceChildren(); setChartPublication(plot, null);
+        readouts.replaceChildren(); note.textContent = ''; steps.textContent = '';
         start.value = 0;
       }
       run = next;

@@ -1,6 +1,7 @@
 import {captureLength, createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep, sectionEntry} from '/cad-view.js';
 import {contourModel, createContourPanel} from '/contour-view.js';
 import {createTimeHistory} from '/time-history.js';
+import {setChartPublication} from '/publication-export.js';
 import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
 import {CUSTOM_FLUID, FLUIDS as fluidModels, actualFlowRate, fluidProperties, isHumidifiedFluid} from '/fluid-properties.js';
 
@@ -2228,6 +2229,7 @@ async function showDesignComparison() {
   const out = byId('design-compare-data');
   const notes = byId('design-compare-notes');
   byId('design-compare-clear').disabled = !compareIds.length;
+  setChartPublication(out, null);
   if (!compareIds.length) {
     compareRows = [];
     byId('design-compare-csv').disabled = true;
@@ -2248,10 +2250,14 @@ async function showDesignComparison() {
   compareRows = rows;
   const valid = rows.filter(row => !row.error);
   const base = valid[0];
+  const hasManifold = valid.some(row => row.manifold);
+  chartPublication(out, base, 'design-comparison', 'Case', '', 'Pressure Drop', 'Pa',
+    valid.map((row, index) => ({name: row.label || row.project_name || row.id, scatter: true,
+      points: [[index + 1, row.pressure_drop_pa]]})), {integerX: true});
   const table = document.createElement('table');
   const header = table.createTHead().insertRow();
   for (const title of ['실행', '형상', '해석', '모델', 'GDL', '유체', '입구 유량 (mL/min)', '평균 속도 (m/s)', 'Re',
-    '메쉬', '목표 길이 (mm)', '셀 수', '압력차 (Pa)', '기준 대비', '최대 속력 (m/s)', '수렴', '']) {
+    '메쉬', '목표 길이 (mm)', '셀 수', '압력차 (Pa)', '기준 대비', ...(hasManifold ? ['채널 유량 CV (%)'] : []), '최대 속력 (m/s)', '수렴', '']) {
     const th = document.createElement('th');
     th.textContent = title;
     header.append(th);
@@ -2267,14 +2273,14 @@ async function showDesignComparison() {
     tr.insertCell().append(link);
     if (row.error) {
       const cell = tr.insertCell();
-      cell.colSpan = 15;
+      cell.colSpan = hasManifold ? 16 : 15;
       cell.className = 'compare-error';
       cell.textContent = row.error;
     } else {
       const shape = [row.project_name, inletSizeText({area_mm2: row.inlet_area_mm2}, row.inlet_sides_mm),
         row.volume_mm3 > 0 ? '체적 ' + formatVolume(row.volume_mm3) : ''].filter(Boolean).join(' · ');
       const cells = [
-        shape || '—',
+        [row.manifold ? row.manifold.toUpperCase() + '형 평행 유로' : '', shape].filter(Boolean).join(' · ') || '—',
         row.mode === 'transient' ? '비정상 · ' + format(row.result_time_s, 's') : '정상',
         flowModelNames[row.flow_model] ?? row.flow_model ?? '—',
         row.gdl_thickness_mm == null ? '없음' : format(row.gdl_thickness_mm, 'mm') + ' · 유입 ' + format(row.gdl_inflow_percent, '%'),
@@ -2282,7 +2288,8 @@ async function showDesignComparison() {
         format(row.flow_ml_min), format(row.mean_speed_m_s),
         Number.isFinite(row.re) ? formatCount(Math.round(row.re)) : '—',
         meshNames[row.mesh_method] ?? row.mesh_method ?? '—', format(row.mesh_mm), formatCount(row.cells),
-        format(row.pressure_drop_pa), compareChange(row, base), format(row.max_speed_m_s),
+        format(row.pressure_drop_pa), compareChange(row, base),
+        ...(hasManifold ? [format(row.channel_flow_cv_percent)] : []), format(row.max_speed_m_s),
         convergenceCell(row),
       ];
       for (const value of cells) tr.insertCell().textContent = value;
@@ -2324,6 +2331,7 @@ function saveComparisonCsv() {
     'rho', 'mu', 'inlet_area_mm2', 'inlet_long_mm', 'inlet_short_mm', 'volume_mm3', 'hydraulic_diameter_mm', 'flow_ml_min', 'mean_speed_m_s', 're', 'regime',
     'mesh_method', 'mesh_mm', 'cells', 'pressure_drop_pa', 'max_speed_m_s', 'flux_imbalance_percent', 'converged',
     'pressure_drop_band_percent', 'solver_profile', 'current_solver', 'gdl_thickness_mm', 'gdl_permeability_in_plane_m2', 'gdl_permeability_through_m2', 'gdl_inflow_percent'];
+  if (valid.some(row => row.manifold)) columns.push('manifold', 'channel_flow_cv_percent');
   const headers = columns.map(column => ({rho: 'rho_kg_m3', mu: 'mu_pa_s'})[column] ?? column);
   const after = columns.indexOf('pressure_drop_pa') + 1;
   headers.splice(after, 0, 'pressure_drop_vs_baseline_percent');
@@ -2971,7 +2979,8 @@ function showMeshPreview(run) {
     try {
       meshViewport = createViewport(byId('mesh-canvas'), {
         inspectMesh: true, onPick: selectMeshFace, captureName: 'Mesh',
-        captureDetails: () => ({title: 'Mesh (메쉬)', lines: meshCaptureLines}),
+        captureDetails: () => ({title: 'Mesh (메쉬)', lines: meshCaptureLines, id: meshRunId,
+          project: shownRun?.setup?.project_name || shownRun?.label}),
       });
       const wireSlider = byId('mesh-wireframe-opacity');
       if (wireSlider) meshViewport.setWireframeOpacity(Number(wireSlider.value) / 100);
@@ -3076,6 +3085,13 @@ function niceTicks(min, max, count = 5) {
   return Array.from({length: last - first + 1}, (_, i) => Number(((first + i) * step).toPrecision(12)));
 }
 
+function chartPublication(host, run, name, xLabel, xUnit, yLabel, yUnit, series, options = {}) {
+  const project = run?.setup?.project_name || run?.project_name || run?.label;
+  const {panel, ...axes} = options;
+  setChartPublication(host, {name, project, id: run?.id, xLabel, xUnit,
+    panels: [{yLabel, yUnit, series, ...panel}], ...axes});
+}
+
 function drawChart(profile) {
   const chart = byId('velocity-chart');
   const axis = byId('chart-axis').value;
@@ -3083,6 +3099,7 @@ function drawChart(profile) {
   const points = (profile ?? []).filter((point) => Number.isFinite(point[xKey]) && Number.isFinite(point.speed_m_s));
   if (!points.length) {
     chart.hidden = true;
+    setChartPublication(chart, null);
     byId('chart-note').textContent = '표시할 셀 표본이 없습니다.';
     return;
   }
@@ -3121,6 +3138,9 @@ function drawChart(profile) {
     cx: projectX(locations[index]).toFixed(2), cy: projectY(point.speed_m_s).toFixed(2), r: 2.25, class: 'velocity-point',
   })));
   chart.replaceChildren(...nodes);
+  chartPublication(chart, shownRun, 'speed-profile-' + axis, axis.toUpperCase() + ' Position', 'mm', 'Speed', 'm/s',
+    [{name: 'Speed', scatter: true, points: points.map((point, i) => [locations[i], point.speed_m_s])}],
+    {xDomain: [min, max], panel: {yDomain: [0, speedMax]}});
   byId('chart-note').textContent = '셀 중심 표본 ' + formatCount(points.length) + '개를 표시합니다. CSV에서 전체 셀 값을 확인할 수 있습니다.';
 }
 
@@ -3395,6 +3415,15 @@ async function compareMeshes() {
     const {rows, convergence} = await request(runPath + '/' + id + '/comparison');
     if (comparison.dataset.run !== id) return;
     showConvergence(convergence, rows);
+    const chosen = convergence?.ids?.length ? rows.filter(row => convergence.ids.includes(row.id)) : rows;
+    const groups = new Map();
+    for (const row of chosen) {
+      const key = row.group || row.method;
+      if (!groups.has(key)) groups.set(key, {name: meshNames[row.method] || row.method || 'Pressure Drop', points: []});
+      groups.get(key).points.push([row.size, row.pressure]);
+    }
+    for (const series of groups.values()) series.points.sort((a, b) => a[0] - b[0]);
+    chartPublication(out, shownRun, 'mesh-convergence', 'Target Mesh Size', 'mm', 'Pressure Drop', 'Pa', [...groups.values()]);
     out.replaceChildren(comparisonTable(rows, id));
     if (byId('profiles-compare').checked) {
       const profiles=document.createElement('table'), headings=profiles.createTHead().insertRow();
@@ -4299,6 +4328,7 @@ async function loadResiduals(run) {
   const endTime = Number(run?.setup?.end_time_s);
   if (newRun) {
     chart.replaceChildren();
+    setChartPublication(chart, null);
     notice('solver-diagnostics', '');
     notice('solver-diagnostic-warning', '');
     notice('solver-step', transient
@@ -4373,18 +4403,22 @@ async function loadResiduals(run) {
     const shown = fields.filter(([field]) => rows.some(row => row[field] != null));
     shown.forEach(([field,color], i) => svg.append(svgNode('text',
       {x:x1 - (shown.length-1-i)*55,y:height - 10,fill:color,'text-anchor':'end'},field === 'omega' ? 'ω' : field)));
-    for (const [field,color] of fields) {
+    const exportSeries = [];
+    for (const [field,color] of shown) {
       const points = rows.filter(row => row[field] != null);
       const windowSize = Math.max(1, Math.ceil(points.length / 1200));
       const plotted = [];
       for (let i = 0; i < points.length; i += windowSize) {
         plotted.push(points.slice(i, i+windowSize).reduce((peak, row) => row[field] > peak[field] ? row : peak));
       }
+      exportSeries.push({name: field === 'omega' ? 'ω' : field, points: plotted.map(row => [row.time, row[field]])});
       svg.append(svgNode('polyline',{points:plotted.map(row=>x(row.time)+','+y(exponent(row[field]))).join(' '),
         fill:'none',stroke:color,'stroke-width':2}));
       if (plotted.length === 1) svg.append(svgNode('circle',{cx:x(plotted[0].time),cy:y(exponent(plotted[0][field])),r:3,fill:color}));
     }
     chart.replaceChildren(svg);
+    chartPublication(chart, run, 'residuals', steady ? 'Iteration' : 'Physical Time', steady ? '' : 's',
+      'Initial Residual', '', exportSeries, {integerX: steady, xDomain: [first, last], panel: {log: true, yDomain: [low, high]}});
   } catch (error) {
     if (!controller.signal.aborted) notice('residual-status', error.message);
   } finally {
@@ -4398,6 +4432,12 @@ const timeHistory = createTimeHistory(request, {
 
 let pathPressureData = null;
 const PATH_BAND_NAMES = {straight: '직선', turn: '턴', hole: '관통 구멍', header: '헤더'};
+const PATH_BAND_STYLES = {
+  straight: {color: '#53cafa', opacity: 0.07, hsl: [197, 94, 65]},
+  turn: {color: '#f6ba5c', opacity: 0.18, hsl: [37, 90, 66]},
+  hole: {color: '#b89cff', opacity: 0.18},
+  header: {color: '#5eead4', opacity: 0.14},
+};
 const PATH_LANE_COLORS = ['#53cafa', '#7ddba9', '#f6ba5c', '#f393cd', '#b89cff'];
 const PATH_SHARED_COLOR = '#c8d6e5';
 // Lanes the user switched off (parallel channels only); shared header/hole lines always show.
@@ -4500,7 +4540,6 @@ function refreshPathPressureViews() {
 // uses 700 x 260 (scaled with the panel); the enlarged dialog passes its pixel size so the
 // text stays at page size. Hovering shows s, the band and each line's pressure at that s.
 function renderPathPressureChart(svg, data, width, height) {
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   const tip = svg.parentElement?.querySelector('.chart-tip');
   if (tip) tip.hidden = true;
   const g = data.geometry;
@@ -4508,9 +4547,20 @@ function renderPathPressureChart(svg, data, width, height) {
   const allPts = series.flatMap((s) => s.points);
   if (!allPts.length) {
     svg.replaceChildren();
+    setChartPublication(svg, null);
     return;
   }
-  const x0 = 70, x1 = width - 20, y0 = 20, y1 = height - 48;
+  // The cached centerline path carries every lane. Legacy bands carry only the first lane.
+  const bands = data.bands ?? [];
+  const shared = bands.filter((band) => band.kind === 'hole' || band.kind === 'header');
+  const useTracks = g.lanes > 1 && data.path?.some((seg) => seg.lane != null);
+  const tracks = useTracks ? series.filter((ser) => ser.lane != null).map((ser) => ({
+    lane: ser.lane, label: ser.label, color: pathLineColor(ser.lane),
+    segments: data.path.filter((seg) => seg.lane === ser.lane),
+  })) : [];
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  const x0 = 70, x1 = width - (useTracks ? 70 : 20), y0 = 20, y1 = height - 48;
+  const laneHeight = (y1 - y0) / Math.max(1, tracks.length);
   const sMax = Math.max(g.total_length_mm || 0, ...allPts.map((p) => p.s_mm), 1e-6);
   let pMin = Math.min(...allPts.map((p) => p.p_pa));
   let pMax = Math.max(...allPts.map((p) => p.p_pa));
@@ -4519,22 +4569,47 @@ function renderPathPressureChart(svg, data, width, height) {
   pMin -= pad; pMax += pad;
   const xOf = (s) => x0 + (x1 - x0) * (s / sMax);
   const yOf = (p) => y1 - (y1 - y0) * ((p - pMin) / (pMax - pMin));
+  chartPublication(svg, shownRun, 'path-pressure', 'Path Distance', 'mm', 'Pressure', 'Pa',
+    series.filter(item => item.points.length).map(item => ({name: item.label || 'Pressure',
+      points: item.points.map(point => [point.s_mm, point.p_pa])})),
+    {xDomain: [0, sMax], panel: {yDomain: [pMin, pMax]}});
 
   const frag = document.createDocumentFragment();
-  const bandFills = {
-    straight: 'rgba(83, 202, 250, 0.07)',
-    turn: 'rgba(246, 186, 92, 0.18)',
-    hole: 'rgba(184, 156, 255, 0.18)',
-    header: 'rgba(94, 234, 212, 0.14)',
-  };
-  for (const band of data.bands || []) {
-    const bx0 = xOf(band.s_start_mm), bx1 = xOf(band.s_end_mm);
-    if (bx1 <= bx0) continue;
-    frag.append(svgNode('rect', {
-      x: bx0, y: y0, width: bx1 - bx0, height: y1 - y0,
-      fill: bandFills[band.kind] || 'transparent',
-    }));
+  function paintBands(parent, segments, y, bandHeight, lane = null) {
+    for (const segment of segments) {
+      const style = PATH_BAND_STYLES[segment.kind];
+      const left = xOf(segment.s_start_mm), right = xOf(segment.s_end_mm);
+      if (!style || !(right > left)) continue;
+      let fill = style.color;
+      let opacity = style.opacity;
+      if (lane != null && tracks.length > 1 && style.hsl) {
+        const [hue, saturation, lightness] = style.hsl;
+        const saturationFactor = 1 - 0.52 * lane / (g.lanes - 1);
+        fill = `hsl(${hue}, ${saturation * saturationFactor}%, ${lightness}%)`;
+        opacity += 0.04;
+      }
+      parent.append(svgNode('rect', {x: left, y, width: right - left, height: bandHeight,
+        fill, 'fill-opacity': opacity, 'data-kind': segment.kind,
+        'data-start-mm': segment.s_start_mm, 'data-end-mm': segment.s_end_mm}));
+    }
   }
+  if (useTracks) {
+    const common = svgNode('g', {'data-path-lane': 'shared', 'aria-label': '공통 유로 구간'});
+    paintBands(common, shared, y0, y1 - y0);
+    frag.append(common);
+  } else {
+    paintBands(frag, bands, y0, y1 - y0);
+  }
+  tracks.forEach(({lane, label, color, segments}, index) => {
+    const top = y0 + laneHeight * index;
+    const row = svgNode('g', {'data-path-lane': lane, 'aria-label': label + ' 유로 구간'});
+    paintBands(row, segments, top, laneHeight, lane);
+    if (index > 0) row.append(svgNode('line', {x1: x0, x2: x1, y1: top, y2: top,
+      stroke: 'currentColor', opacity: 0.24, 'stroke-dasharray': '3 4'}));
+    row.append(svgNode('text', {x: x1 + 8, y: top + laneHeight / 2, fill: color,
+      'dominant-baseline': 'middle', 'font-size': Math.min(12, laneHeight * 0.78)}, label));
+    frag.append(row);
+  });
   const yTicks = niceTicks(pMin, pMax, Math.max(5, Math.round((y1 - y0) / 60))).filter((v) => v >= pMin && v <= pMax);
   for (const v of yTicks) {
     const yy = yOf(v);
@@ -4553,13 +4628,12 @@ function renderPathPressureChart(svg, data, width, height) {
     );
   }
   frag.append(
-    svgNode('text', {x: x0, y: height - 12, fill: 'currentColor'}, 'Path Distance s (유로 경로 거리, mm)'),
+    svgNode('text', {x: (x0 + x1) / 2, y: height - 12, fill: 'currentColor', 'text-anchor': 'middle'}, 'Path Distance s (유로 경로 거리, mm)'),
     svgNode('text', {x: 16, y: (y0 + y1) / 2, fill: 'currentColor', 'text-anchor': 'middle',
       transform: `rotate(-90 16 ${(y0 + y1) / 2})`}, 'Pressure (Pa)'),
   );
 
   const drawn = [];
-  const legendItems = [];
   for (const ser of series) {
     if (!ser.points.length) continue;
     const color = pathLineColor(ser.lane);
@@ -4570,13 +4644,7 @@ function renderPathPressureChart(svg, data, width, height) {
       'stroke-dasharray': ser.lane == null ? '4 2' : 'none',
     }));
     drawn.push({ser, color});
-    if (g.lanes > 1 && ser.lane != null) legendItems.push([ser.label, color]);
   }
-  legendItems.forEach(([label, color], idx) => {
-    frag.append(svgNode('text', {
-      x: x1 - (legendItems.length - 1 - idx) * 62, y: height - 12, fill: color, 'text-anchor': 'end',
-    }, label));
-  });
 
   // Hover guide: a vertical line, one dot per line at the nearest bin, and the small tip box.
   const guide = svgNode('g', {visibility: 'hidden', 'pointer-events': 'none'});
@@ -4616,9 +4684,8 @@ function renderPathPressureChart(svg, data, width, height) {
       hide();
       return;
     }
-    const sAt = shown[0].point.s_mm;
-    guideLine.setAttribute('x1', xOf(sAt));
-    guideLine.setAttribute('x2', xOf(sAt));
+    guideLine.setAttribute('x1', xOf(s));
+    guideLine.setAttribute('x2', xOf(s));
     hits.forEach((hit, idx) => {
       const visible = shown.includes(hit);
       dots[idx].setAttribute('visibility', visible ? 'visible' : 'hidden');
@@ -4630,14 +4697,20 @@ function renderPathPressureChart(svg, data, width, height) {
     guide.setAttribute('visibility', 'visible');
     syncPathOverlay(shown);
     if (!tip) return;
-    const band = (data.bands || []).find((item) => sAt >= item.s_start_mm && sAt <= item.s_end_mm);
     const head = document.createElement('strong');
-    head.textContent = `s = ${formatDisplayNumber(sAt)} mm${band ? ' · ' + (PATH_BAND_NAMES[band.kind] || band.kind) : ''}`;
+    head.textContent = `s = ${formatDisplayNumber(s)} mm`;
     const lines = shown.map(({ser, color, point}) => {
       const line = document.createElement('span');
       const swatch = document.createElement('i');
       swatch.style.background = color;
-      line.append(swatch, `${shown.length > 1 || g.lanes > 1 ? (ser.label || '공통') + ' ' : 'p '}${formatDisplayNumber(point.p_pa)} Pa`);
+      const candidates = !useTracks ? bands : (ser.lane == null
+        ? shared.filter((band) => band.role === (ser.id === 'shared-in' ? 'inlet' : 'outlet'))
+        : tracks.find((track) => track.lane === ser.lane)?.segments ?? []);
+      const band = candidates.find((item) => s >= item.s_start_mm && s < item.s_end_mm)
+        ?? candidates.find((item) => s === item.s_end_mm);
+      const segment = band ? ' · ' + PATH_BAND_NAMES[band.kind] : '';
+      const name = g.lanes > 1 ? ser.label || '공통' : 'p';
+      line.append(swatch, `${name}${segment} · ${formatDisplayNumber(point.p_pa)} Pa`);
       return line;
     });
     tip.replaceChildren(head, ...lines);
@@ -4663,7 +4736,37 @@ function openPathPressureDialog() {
 let pathPressureKey = '';
 let pathPressureAbort = null;
 
+function showChannelDistribution(data) {
+  const panel = byId('parallel-channel-results');
+  const values = data?.channel_distribution;
+  const error = data?.channel_distribution_error;
+  panel.hidden = !values && !error;
+  const rows = byId('parallel-flow-rows');
+  rows.replaceChildren();
+  byId('parallel-flow-table').hidden = !values;
+  const note = byId('parallel-flow-note');
+  if (!values) {
+    note.textContent = error || '';
+    return;
+  }
+  let label = values.layout.toUpperCase() + '형 · 단면 X = ' + format(values.section_x_mm, 'mm')
+    + ' · 중앙 단면 유량 합 ' + format(values.total_ml_min, 'mL/min')
+    + ' · 유량 변동계수(CV) ' + format(values.cv_percent, '%');
+  if (Number.isFinite(values.inlet_error_percent)) {
+    label += ' · 입구 대비 적분 오차 ' + format(values.inlet_error_percent, '%');
+    if (values.inlet_error_percent > 5) label += ' · 메쉬와 단면 적분 오차를 확인하세요.';
+  }
+  note.textContent = label;
+  for (const channel of values.channels) {
+    const row = rows.insertRow();
+    for (const value of [channel.lane, format(channel.y_mm), format(channel.flow_ml_min), format(channel.share_percent)]) {
+      row.insertCell().textContent = value;
+    }
+  }
+}
+
 function drawPathPressure(data) {
+  showChannelDistribution(data);
   const svg = byId('path-pressure-chart');
   const body = byId('path-pressure-body');
   const meta = byId('path-pressure-meta');
@@ -4760,6 +4863,7 @@ async function updatePathPressure(run) {
   byId('path-pressure-body').hidden = true;
   byId('path-pressure-meta').textContent = '';
   byId('path-pressure-note').textContent = '경로 압력 분포 계산 중…';
+  showChannelDistribution(null);
   pathPressureData = null;
   syncPathOverlay();
   const controller = new AbortController();
@@ -4787,6 +4891,7 @@ try {
     captureName: 'Fluid-Domain',
     captureDetails: () => ({
       title: 'Fluid Domain (유체 체적)',
+      project: projectName(documentState),
       lines: [projectName(documentState) || 'CAD 프로젝트', formatVolume(cadVolume)],
     }),
     onPick: (face) => { if (face) setPort(activePort, face.ref); },
@@ -4906,6 +5011,10 @@ function applyUiCommand(cmd) {
   if (cmd.color_range_mode != null) {
     const el = byId('color-range-mode');
     if (el) { el.value = cmd.color_range_mode; fire(el, 'change'); }
+  }
+  if (cmd.color_range_min != null || cmd.color_range_max != null) {
+    const expEl = byId('color-range-exp');
+    if (expEl) expEl.value = cmd.color_range_exp != null ? String(cmd.color_range_exp) : '0';
   }
   if (cmd.color_range_min != null) {
     const el = byId('color-range-min');

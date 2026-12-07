@@ -121,6 +121,27 @@ class CadIntegrationTest(unittest.TestCase):
         # Total path: 2 holes (2.5) + inlet+outlet header sum (11.0) + lane (26.3) = 39.8 mm.
         self.assertAlmostEqual(cnl["total_length_mm"], 2 * 1.25 + 11.0 + 26.3, places=6)
 
+    def test_parallel_manifold_volume_ports_and_cfd_metadata(self):
+        import cad_model
+        import cad_serpentine
+
+        values = {"type": "serpentine", "width": 10, "length": 10, "channel": 1, "rib": 1,
+                  "depth": 1, "extension": 2, "parallel": 3, "port": "hole", "headerWidth": 1.5}
+        for layout, expected_outlet_y in (("u", 7), ("z", 3)):
+            with self.subTest(layout=layout):
+                op = {**values, "manifold": layout}
+                doc = {**document(op), "domainSerpentine": "body-1-1"}
+                result = cad_model.flow_domain(doc)
+                self.assertAlmostEqual(result["domain"]["volume"], 36 + math.pi, places=5)
+                self.assertEqual(cad_model.serpentine_setup(doc)["manifold"], layout)
+                faces = {face["ref"]: face for face in result["domain"]["faces"]}
+                ports = [faces[result["preferredPorts"][role]["ref"]]["center_mm"] for role in ("inlet", "outlet")]
+                self.assertEqual([[round(v, 6) for v in row] for row in ports], [[0.75, 7, -2], [9.25, expected_outlet_y, -2]])
+                centerline = cad_serpentine.centerline(op)
+                self.assertEqual(sum(segment["kind"] == "straight" for segment in centerline["segments"]), 3)
+        with self.assertRaisesRegex(ValueError, "두 개 이상"):
+            cad_serpentine.parallel_layout({**values, "manifold": "z", "parallel": 1})
+
     def test_serpentine_staggered_headers(self):
         import cad_serpentine
 

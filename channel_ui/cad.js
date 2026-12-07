@@ -198,6 +198,7 @@ function isPullCut(operation) {
 }
 
 function featureTitle(operation) {
+  if (operation.type === 'serpentine' && operation.manifold) return '평행 유로 · ' + operation.manifold.toUpperCase() + '형';
   if (operation.type === 'serpentine') return operation.turn === 'curved' ? '사행 유로 · 곡률 턴' : '사행 유로 · 직각 턴';
   if (operation.type === 'import') return operation.name || 'STEP 솔리드';
   if (operation.type === 'move') return '부품 이동';
@@ -2188,23 +2189,43 @@ function serpentineInput() {
   const radius = controls.namedItem('radius').valueAsNumber;
   const port = controls.namedItem('port').value;
   const portDiameter = controls.namedItem('portDiameter').valueAsNumber;
+  const manifold = controls.namedItem('manifold').value;
+  const headerWidth = controls.namedItem('headerWidth').valueAsNumber;
   // headerLayout: parallel through-hole plates use the staggered headers of the lab CNL plate drawing
   // (cad_serpentine.header_layout); operations saved before 2026-12-04 lack it and keep the full headers.
   return {type: 'serpentine', ...operation, turn: controls.namedItem('turn').value, radius: Number.isFinite(radius) ? radius : null,
-    port, portDiameter: port === 'hole' && Number.isFinite(portDiameter) ? portDiameter : null, headerLayout: 'staggered'};
+    port, portDiameter: port === 'hole' && Number.isFinite(portDiameter) ? portDiameter : null,
+    ...(manifold ? {manifold, headerWidth: Number.isFinite(headerWidth) ? headerWidth : null} : {headerLayout: 'staggered'})};
 }
 
 function showSerpentineCount() {
-  const {length, channel, rib, parallel, turn, port} = serpentineInput();
-  const curved = turn === 'curved';
+  const {length, channel, rib, parallel, turn, port, manifold, headerWidth} = serpentineInput();
+  const curved = !manifold && turn === 'curved';
+  const fields = byId('serpentine-form').elements;
+  fields.namedItem('parallel').min = manifold ? '2' : '1';
+  fields.namedItem('headerWidth').placeholder = channel > 0 ? formatNumber(channel) : '';
+  byId('parallel-header-width').hidden = byId('parallel-header-note').hidden = !manifold;
+  byId('serpentine-turn-field').hidden = Boolean(manifold);
   const hole = port === 'hole';
-  byId('serpentine-hole-field').hidden = byId('serpentine-hole-note').hidden = !hole;
+  byId('serpentine-hole-field').hidden = !hole;
+  byId('serpentine-hole-note').hidden = !hole;
+  byId('serpentine-hole-note').textContent = manifold
+    ? '관통 구멍은 각 매니폴드 끝의 바닥에서 아래로 뚫립니다. 지름을 비워 두면 채널 폭과 매니폴드 폭 중 작은 값을 사용합니다.'
+    : '관통 구멍은 유로 대각선 양 끝(병렬이면 헤더 끝)의 바닥에서 아래로 뚫리고, 구멍 끝면이 입구·출구가 됩니다. 지름을 비워 두면 채널 폭과 같습니다.';
   byId('serpentine-extension-label').textContent = hole ? 'Hole Length (관통 구멍 길이, mm)' : 'Port Extension (입·출구 연장, mm)';
   byId('serpentine-radius-field').hidden = byId('serpentine-radius-note').hidden = !curved;
   const radius = byId('serpentine-form').elements.namedItem('radius');
   radius.placeholder = channel > 0 && rib > 0 ? formatNumber((channel + rib) / 2) : '';
   // Blank hole diameter = channel width (cad_serpentine.channel_dimensions).
-  byId('serpentine-form').elements.namedItem('portDiameter').placeholder = channel > 0 ? formatNumber(channel) : '';
+  const diameter = manifold && headerWidth > 0 ? Math.min(headerWidth, channel) : channel;
+  fields.namedItem('portDiameter').placeholder = diameter > 0 ? formatNumber(diameter) : '';
+  if (manifold) {
+    const fits = Number.isInteger(parallel) && parallel >= 2 && channel > 0 && rib > 0
+      && parallel * channel + (parallel - 1) * rib <= length + 1e-9;
+    byId('serpentine-count').textContent = fits ? '직선 채널 ' + parallel + '개 · ' + manifold.toUpperCase() + '형'
+      : '직선 채널 2개 이상이 활성면적에 들어오도록 채널 수와 폭을 확인하세요.';
+    return;
+  }
   // Match cad_serpentine.channel_dimensions, including the odd row count for opposite common headers.
   let rows = 0;
   if (length > 0 && channel > 0 && rib > 0 && Number.isInteger(parallel) && parallel > 0) {
@@ -2223,6 +2244,8 @@ function openSerpentine(index = null) {
   serpentineIndex = index;
   const operation = index === null ? serpentineDefaults : documentState.operations[index];
   const form = byId('serpentine-form');
+  form.elements.namedItem('manifold').value = operation.manifold || '';
+  form.elements.namedItem('headerWidth').value = operation.headerWidth ?? '';
   for (const key of Object.keys(serpentineDefaults)) {
     const input = form.elements.namedItem(key);
     if (input) input.value = operation[key] ?? serpentineDefaults[key] ?? '';
@@ -2682,7 +2705,11 @@ byId('clear-domain').onclick = () => changeDocument({...documentState, domainPor
 byId('project-name').onchange = event => changeDocument({...documentState,projectName:event.target.value.trim()});
 byId('serpentine-tool').onclick = () => openSerpentine();
 byId('serpentine-cancel').onclick = closeSerpentine;
-byId('serpentine-form').oninput = showSerpentineCount;
+byId('serpentine-form').oninput = (event) => {
+  const count = byId('serpentine-form').elements.namedItem('parallel');
+  if (event.target.name === 'manifold' && event.target.value && count.valueAsNumber === 1) count.value = '3';
+  showSerpentineCount();
+};
 byId('serpentine-form').onsubmit = applySerpentine;
 byId('new-project').onclick = () => {
   closeSerpentine();
@@ -2891,7 +2918,8 @@ async function initialize() {
   try {
     viewport = createViewport(byId('cad-canvas'), {
       captureName: 'CAD', captureEmpty: true,
-      captureDetails: () => ({title: '3D CAD', lines: [documentState.projectName?.trim() || 'CAD 프로젝트']}),
+      captureDetails: () => ({title: '3D CAD', project: documentState.projectName?.trim(),
+        lines: [documentState.projectName?.trim() || 'CAD 프로젝트']}),
       onPick, onSketch, onDepthChange, onDepthCancel, onDepthCommit,
       onSketchCreate, onSketchEdit, previewSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany,
       onSketchToolPick, onDomainComponentPick: selectDomainSubtractComponent, onFillet,

@@ -2,6 +2,7 @@
 
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -408,6 +409,58 @@ def _read_cell_centers_mm(case, time_dir, cells, mesh):
     return centers
 
 
+def parallel_distribution(case, setup, summary):
+    operation = setup.get("serpentine") or {}
+    if operation.get("manifold") not in ("u", "z"):
+        return None
+    width, channel, depth, _, _, pitch, centers, layout, _ = cad_serpentine.parallel_layout(operation)
+    return _parallel_distribution(case, summary["time_directory"], setup["rho"], summary["cells"],
+                                  width / 2, channel, depth, pitch, centers, layout, summary.get("inlet_phi_m3_s"))
+
+
+@lru_cache(maxsize=48)
+def _parallel_distribution(case, instant, rho, cells, x, channel, depth, pitch, centers, layout, inlet_phi):
+    mesh = flow_contours.load(case, instant, rho, cells)
+    section = flow_contours.section_samples(mesh, "ux", 0, x)
+    if section.truncated:
+        raise ValueError("평행 유로 단면이 표본 한도를 초과했습니다.")
+    return integrate_parallel_section(section.items, x, channel, depth, pitch, centers, layout, inlet_phi)
+
+
+def integrate_parallel_section(items, x, channel, depth, pitch, centers, layout, inlet_phi):
+    flows = [0.0] * len(centers)
+    areas = [0.0] * len(centers)
+    for polygon, ux in items:
+        yz = [(point[1], point[2]) for _, point in polygon]
+        piece = flow_contours.clip_height(flow_contours.clip_height(yz, 0, True), depth, False)
+        if len(piece) < 3:
+            continue
+        ys = [point[0] for point in piece]
+        lane = round(((min(ys) + max(ys)) / 2 - centers[0]) / pitch)
+        if not 0 <= lane < len(centers):
+            continue
+        # Keep the generated branch footprint, including when a mesh extends past a CAD wall.
+        zy = [(z, y) for y, z in piece]
+        zy = flow_contours.clip_height(zy, centers[lane] - channel / 2, True)
+        zy = flow_contours.clip_height(zy, centers[lane] + channel / 2, False)
+        area = abs(sum(a*d - b*c for (a, b), (c, d) in zip(zy, zy[1:] + zy[:1]))) / 2
+        areas[lane] += area
+        flows[lane] += ux * area * 60  # (m/s) × (mm²) × 60 = mL/min
+    if min(areas) <= 0:
+        raise ValueError("일부 직선 채널의 메쉬 단면을 찾지 못했습니다.")
+    total = sum(flows)
+    mean = total / len(flows)
+    inlet = abs(inlet_phi) * 6e7 if inlet_phi is not None else None
+    cv = 100 * math.sqrt(sum((q - mean) ** 2 for q in flows) / len(flows)) / abs(mean) if mean else None
+    return {
+        "layout": layout, "section_x_mm": x, "total_ml_min": total, "cv_percent": cv,
+        "inlet_error_percent": 100 * abs(total - inlet) / inlet if inlet else None,
+        "channels": [{"lane": i + 1, "y_mm": y, "area_mm2": area,
+                      "flow_ml_min": q, "share_percent": 100 * q / total if total else None}
+                     for i, (y, area, q) in enumerate(zip(centers, areas, flows))],
+    }
+
+
 def compute_for_run(run_dir, run):
     """Compute or load cached path-pressure JSON for one completed FlowForm run."""
     setup = run.get("setup") or {}
@@ -466,6 +519,11 @@ def compute_for_run(run_dir, run):
         p_inlet_pa=summary.get("inlet_pressure_pa"),
         p_outlet_pa=summary.get("outlet_pressure_pa"),
     )
+    if serpentine.get("manifold") in ("u", "z"):
+        try:
+            result["channel_distribution"] = parallel_distribution(case, setup, summary)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            result["channel_distribution_error"] = str(error)
     tmp = cache_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     tmp.replace(cache_path)

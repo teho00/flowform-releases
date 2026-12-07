@@ -442,6 +442,19 @@ class RuntimeSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "입구·출구와 다른"):
             flow_setup.parse({**base, "moving_ground_refs": ["face-out"]})
 
+    def test_parallel_distribution_integrates_signed_normal_velocity(self):
+        import path_pressure
+
+        def section(y):
+            return [(None, (5, a, b)) for a, b in ((y - .5, 0), (y + .5, 0), (y + .5, 1), (y - .5, 1))]
+
+        items = [(section(3), 1.0), (section(5), 2.0), (section(7), 3.0)]
+        result = path_pressure.integrate_parallel_section(items, 5, 1, 1, 2, (3, 5, 7), "z", -6e-6)
+        self.assertEqual([channel["flow_ml_min"] for channel in result["channels"]], [60, 120, 180])
+        self.assertAlmostEqual(result["cv_percent"], (2 / 3) ** .5 * 50)
+        self.assertAlmostEqual(result["inlet_error_percent"], 0)
+        self.assertAlmostEqual(sum(channel["share_percent"] for channel in result["channels"]), 100)
+
     def test_path_pressure_synthetic_decomposition(self):
         import cad_serpentine
         import path_pressure

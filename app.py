@@ -77,6 +77,7 @@ STATIC = {
     "/contour-playback.js": ("contour-playback.js", "text/javascript; charset=utf-8"),
     "/contour-webm.js": ("contour-webm.js", "text/javascript; charset=utf-8"),
     "/time-history.js": ("time-history.js", "text/javascript; charset=utf-8"),
+    "/publication-export.js": ("publication-export.js", "text/javascript; charset=utf-8"),
     "/run-estimate.js": ("run-estimate.js", "text/javascript; charset=utf-8"),
     "/fluid-properties.js": ("fluid-properties.js", "text/javascript; charset=utf-8"),
     "/app-shell.js": ("app-shell.js", "text/javascript; charset=utf-8"),
@@ -941,6 +942,10 @@ class FlowRuns(Runs):
             else:
                 flow = None
             speed = flow / (60 * area) if flow is not None and area else None
+            try:
+                flow_distribution = path_pressure.parallel_distribution(case, setup, summary)
+            except (OSError, KeyError, ValueError, TypeError):
+                flow_distribution = None
             reynolds = flow_setup.reynolds(dict(setup, mode="steady", inlet_speed_m_s=speed)) if speed else None
             rows.append({
                 "id": run_id, "label": run.get("label") or "", "project_name": setup.get("project_name") or "",
@@ -955,6 +960,8 @@ class FlowRuns(Runs):
                 "flow_ml_min": flow, "mean_speed_m_s": speed,
                 "re": reynolds and reynolds["re"], "regime": reynolds and reynolds["regime"],
                 "mesh_method": mesh.get("method"), "mesh_mm": setup["mesh_mm"], "cells": summary["cells"],
+                "manifold": (setup.get("serpentine") or {}).get("manifold"),
+                "channel_flow_cv_percent": flow_distribution and flow_distribution["cv_percent"],
                 "pressure_drop_pa": summary["pressure_drop_pa"], "max_speed_m_s": summary["max_speed_m_s"],
                 "flux_imbalance_percent": summary.get("flux_imbalance_percent"),
                 "converged": summary.get("steady_converged"),

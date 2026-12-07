@@ -1,3 +1,4 @@
+import {clearPublicationDownload, downloadPublication, publicationName} from '/publication-export.js';
 const RAD = Math.PI / 180;
 const FULL_TURN = 2 * Math.PI;
 const SNAP_DISTANCE = 10;
@@ -610,7 +611,7 @@ export const DOMAIN_COMPONENT_PALETTE = [
 export function createViewport(canvas, {
   onPick, onSketch, onChange, onDepthChange, onDepthCommit, onDepthCancel, onSnapChange,
   onSketchCreate, onSketchEdit, onSketchMove, onSketchPull, onSketchSelect, onSketchSelectMany, onFillet, onDirectPreview, onDirectCommit, onDimensionPick,
-  onSketchToolPick, onDomainComponentPick, previewSketchEdit, inspectMesh = false, captureFrames = false, allowSectionPick = false, captureName, captureEmpty = false, captureDetails,
+  onSketchToolPick, onDomainComponentPick, previewSketchEdit, inspectMesh = false, captureFrames = false, allowSectionPick = false, captureName, captureEmpty = false, captureDetails, publicationModel,
 } = {}) {
   const gl = canvas.getContext('webgl', {alpha: true, antialias: true, preserveDrawingBuffer: captureFrames});
   if (!gl) throw new Error('이 브라우저에서 WebGL 3D 뷰포트를 열 수 없습니다.');
@@ -864,11 +865,11 @@ export function createViewport(canvas, {
     gl.uniform2fv(uniforms.Pan, shift);
   }
 
-  function paint(buffer, first, count, mode, color, bias = 0, colorBuffer = null) {
-    const lit = mode === gl.TRIANGLES;
+  function paint(buffer, first, count, mode, color, bias = 0, colorBuffer = null, unlit = false) {
+    const triangles = mode === gl.TRIANGLES;
     gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.vertexAttribPointer(position, 3, gl.FLOAT, false, lit ? 24 : 0, 0);
-    if (lit) {
+    gl.vertexAttribPointer(position, 3, gl.FLOAT, false, triangles ? 24 : 0, 0);
+    if (triangles) {
       gl.enableVertexAttribArray(normal);
       gl.vertexAttribPointer(normal, 3, gl.FLOAT, false, 24, 12);
     } else {
@@ -883,7 +884,7 @@ export function createViewport(canvas, {
       if (vcolor >= 0) gl.disableVertexAttribArray(vcolor);
       gl.uniform1i(uniforms.VertexColor, 0);
     }
-    gl.uniform1i(uniforms.Lit, lit);
+    gl.uniform1i(uniforms.Lit, triangles && !unlit);
     gl.uniform4fv(uniforms.Color, color);
     gl.uniform1f(uniforms.Bias, bias);
     gl.drawArrays(mode, first, count);
@@ -934,18 +935,18 @@ export function createViewport(canvas, {
     if (xmin <= 0 && xmax >= 0) lines([...worldPoint(plane, [0, ymin * step]), ...worldPoint(plane, [0, ymax * step])], [0.35, 0.68, 0.51, 0.67], 0.0002);
   }
 
-  function drawShape(layer, ghost = false) {
-    const shape = shapes[layer];
+  function drawShape(layer, ghost = false, publication = false, shape = shapes[layer]) {
     if (!shape) return;
     if (inspectMesh) {
       for (const face of shape.mesh.faces) {
         gl.depthMask(face.color[3] >= 0.99);
-        paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, face.color, face.bias ?? 0, face.colors ? shape.colors : null);
+        paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, face.color, face.bias ?? 0,
+          face.colors ? shape.colors : null, publication && (face.colors || typeof face.id === 'number' || String(face.id).startsWith('vec-')));
       }
       gl.depthMask(true);
       const picked = shape.ranges.get(selection);
-      if (picked) paint(shape.faces, ...picked, gl.TRIANGLES, [1, 0.74, 0.39, 0.9], -0.00012);
-      paint(shape.edges, 0, shape.edgeCount, gl.LINES, [0.05, 0.12, 0.19, 0.92], -0.00028);
+      if (picked && !publication) paint(shape.faces, ...picked, gl.TRIANGLES, [1, 0.74, 0.39, 0.9], -0.00012);
+      paint(shape.edges, 0, shape.edgeCount, gl.LINES, publication ? [0.17, 0.19, 0.22, 0.92] : [0.05, 0.12, 0.19, 0.92], -0.00028);
       return;
     }
     const domain = layer === 'domain';
@@ -959,7 +960,7 @@ export function createViewport(canvas, {
     } else {
       paint(shape.faces, 0, shape.faceCount, gl.TRIANGLES, baseColor);
     }
-    if (layer === 'part' && bodySelection) {
+    if (!publication && layer === 'part' && bodySelection) {
       for (const face of shape.mesh.faces) {
         if (face.body_id === bodySelection) {
           paint(shape.faces, ...shape.ranges.get(face.id), gl.TRIANGLES, [0.34, 0.86, 0.95, 0.24], -0.00008);
@@ -967,7 +968,7 @@ export function createViewport(canvas, {
       }
     }
     const active = layer === (focus === 'domain' ? 'domain' : 'part');
-    if (active) {
+    if (active && !publication) {
       const hoverRange = shape.ranges.get(hovered);
       const selectedRange = shape.ranges.get(selection);
       if (hoverRange) paint(shape.faces, ...hoverRange, gl.TRIANGLES, [0.60, 0.85, 1, 0.86], -0.00012);
@@ -978,7 +979,8 @@ export function createViewport(canvas, {
       }
     }
     if (shape.edgeCount) {
-      paint(shape.edges, 0, shape.edgeCount, gl.LINES, [0.07, 0.14, 0.22, ghost ? 0.42 : 0.92], -0.00045);
+      paint(shape.edges, 0, shape.edgeCount, gl.LINES,
+        publication ? [0.17, 0.19, 0.22, ghost ? 0.42 : 0.92] : [0.07, 0.14, 0.22, ghost ? 0.42 : 0.92], -0.00045);
     }
     gl.depthMask(true);
   }
@@ -3286,12 +3288,161 @@ export function createViewport(canvas, {
     return true;
   }
 
-  function paintCaptureLabels(context, width, bottom, details, lines) {
+  function publicationScene(view, width, height, model) {
+    const framebuffer = gl.createFramebuffer();
+    const color = gl.createTexture();
+    const depth = gl.createRenderbuffer();
+    let replacement;
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      gl.bindTexture(gl.TEXTURE_2D, color);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, color, 0);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, width, height);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) return null;
+
+      if (model?.domain) replacement = uploadMesh(gl, model.domain);
+      gl.clearColor(1, 1, 1, 1);
+      gl.viewport(0, 0, width, height);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      applyCamera(view);
+      gl.uniform4f(uniforms.Section, 0, 0, 0, 0);
+      if (wireframeCount && wireframeOpacity > 0.001) {
+        gl.depthMask(false);
+        paint(wireframeBuffer, 0, wireframeCount, gl.LINES, [0.20, 0.23, 0.27, wireframeOpacity]);
+        gl.depthMask(true);
+      }
+      if (sectionAxis >= 0) gl.uniform4f(uniforms.Section, +(sectionAxis === 0), +(sectionAxis === 1), +(sectionAxis === 2), sectionAt);
+      if (focus !== 'part') drawShape('domain', false, true, replacement ?? shapes.domain);
+      if (focus !== 'domain') drawShape('part', sectionAxis >= 0 || (focus === 'both' && !!shapes.domain), true);
+      gl.uniform4f(uniforms.Section, 0, 0, 0, 0);
+      if (sectionAxis >= 0) {
+        if (focus !== 'domain') lines(outlines.part || [], [0.17, 0.19, 0.22, 1], -0.0005);
+        if (focus !== 'part') lines(outlines.domain || [], [0.17, 0.19, 0.22, 1], -0.0007);
+      } else if (!inspectMesh) {
+        if (activeSketch()) drawWorkspace();
+        else drawSketch();
+      }
+      const pixels = new Uint8Array(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return pixels;
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      gl.clearColor(0, 0, 0, 0);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.depthMask(true);
+      gl.uniform4f(uniforms.Section, 0, 0, 0, 0);
+      gl.deleteFramebuffer(framebuffer);
+      gl.deleteTexture(color);
+      gl.deleteRenderbuffer(depth);
+      if (replacement) {
+        disposeShape(replacement);
+        if (replacement.colors) gl.deleteBuffer(replacement.colors);
+      }
+      schedule();
+    }
+  }
+
+  function paintPublicationColorbars(context, legends, sceneWidth, height, top) {
+    legends.forEach((legend, index) => {
+      const x = sceneWidth + 12 + index * 110;
+      const barTop = top + 31, barHeight = Math.max(24, height - top - 70);
+      const bottom = barTop + barHeight;
+      const span = legend.high - legend.low;
+      context.textAlign = 'left';
+      context.fillStyle = '#111';
+      context.font = '600 12px Arial, sans-serif';
+      context.fillText(legend.publicationTitle || legend.title, x, barTop - 13, 100);
+      const gradient = context.createLinearGradient(0, bottom, 0, barTop);
+      legend.colors.forEach((color, i) => gradient.addColorStop(i / (legend.colors.length - 1), color));
+      context.fillStyle = legend.flat || gradient;
+      context.fillRect(x, barTop, 14, barHeight);
+      context.strokeStyle = '#222';
+      context.lineWidth = 0.75;
+      context.strokeRect(x, barTop, 14, barHeight);
+      context.fillStyle = '#111';
+      context.font = '12px Arial, sans-serif';
+      const tick = (value, fraction, prefix = '') => {
+        const y = bottom - fraction * barHeight;
+        context.beginPath();
+        context.moveTo(x + 14, y);
+        context.lineTo(x + 19, y);
+        context.stroke();
+        context.fillText(prefix + formatDisplayNumber(value), x + 23, y, 72);
+      };
+      if (span > 0 && Number.isFinite(span)) {
+        tick(legend.low, 0, legend.min.startsWith('≤') ? '≤ ' : '');
+        const step = niceStep(span / 5);
+        const first = Math.ceil(legend.low / step);
+        for (let i = 0; i < 6; i++) {
+          const value = (first + i) * step;
+          const fraction = (value - legend.low) / span;
+          if (fraction <= 0.07 || fraction >= 0.93) continue;
+          tick(value, fraction);
+        }
+        tick(legend.high, 1, legend.max.startsWith('≥') ? '≥ ' : '');
+      } else tick(legend.low, 0.5);
+    });
+  }
+
+  async function savePublication(view, details, requestedScale, palette, includeDetails, save) {
+    if (gl.isContextLost()) throw new Error('3D 보기를 다시 열고 캡처해 주세요.');
+    const model = palette === 'viridis' ? publicationModel?.(palette) : null;
+    const conditions = includeDetails ? (details.lines ?? []).filter(Boolean) : [];
+    if (includeDetails && sectionAxis >= 0) conditions.push('단면 ' + 'XYZ'[sectionAxis] + ' = ' + captureLength(sectionAt));
+    const header = includeDetails ? 38 + conditions.length * 19 : 0;
+    const legends = details.legends ?? [];
+    const totalWidth = view.width + 110 * legends.length;
+    const totalHeight = view.height + header + 40;
+    const sizeLimit = Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), gl.getParameter(gl.MAX_TEXTURE_SIZE), 16384);
+    const [maxX, maxY] = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+    let factor = Math.min(requestedScale, sizeLimit / Math.max(totalWidth, totalHeight),
+      maxX / view.width, maxY / view.height, Math.sqrt(32_000_000 / (totalWidth * totalHeight)));
+    let pixels, width, height;
+    // A driver can refuse an allocation even below its advertised dimensions.
+    for (let i = 0; i < 4 && factor > 0.1; i++) {
+      width = Math.max(1, Math.floor(view.width * factor));
+      height = Math.max(1, Math.floor(view.height * factor));
+      pixels = publicationScene(view, width, height, model);
+      if (pixels) break;
+      factor *= 0.75;
+    }
+    if (!pixels) throw new Error('그래픽 메모리가 부족합니다. 배율을 낮춰 다시 시도하세요.');
+    const output = document.createElement('canvas');
+    output.width = Math.floor(totalWidth * factor);
+    output.height = Math.floor(totalHeight * factor);
+    const context = output.getContext('2d', {alpha: false});
+    if (!context) throw new Error('PNG 파일을 만들 수 없습니다.');
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, output.width, output.height);
+    const image = context.createImageData(width, height);
+    for (let y = 0; y < height; y++) {
+      const source = (height - y - 1) * width * 4;
+      image.data.set(pixels.subarray(source, source + width * 4), y * width * 4);
+    }
+    context.putImageData(image, 0, Math.round(header * factor));
+    context.scale(factor, factor);
+    paintCaptureLabels(context, view.width, header + view.height, {...details, legends: [],
+      inletDirection: includeDetails ? details.inletDirection : null}, conditions, {publication: true, showHeader: includeDetails});
+    paintPublicationColorbars(context, legends, view.width, totalHeight, header);
+    const blob = await new Promise(resolve => output.toBlob(resolve, 'image/png'));
+    if (!blob) throw new Error('PNG 파일을 만들 수 없습니다.');
+    downloadPublication(blob, publicationName(details.project, details.subject || captureName, details.id, 'png'), save);
+    return factor < requestedScale - 0.005
+      ? requestedScale + '×에서 ' + formatDisplayNumber(factor) + '×로 줄여 저장했습니다.'
+      : output.width + ' × ' + output.height + ' px PNG를 저장합니다.';
+  }
+
+  function paintCaptureLabels(context, width, bottom, details, lines, {publication = false, showHeader = true} = {}) {
     const margin = 14;
     const contentWidth = width - 2 * margin;
     context.textAlign = 'left';
     context.textBaseline = 'middle';
-    context.fillStyle = '#eef5fc';
+    context.fillStyle = publication ? '#111' : '#eef5fc';
     context.font = '600 16px system-ui, sans-serif';
     const view = camera();
     const direction = details.inletDirection;
@@ -3300,11 +3451,11 @@ export function createViewport(canvas, {
     const projected = Math.hypot(dx, dy);
     const showInlet = direction && projected > 0 && projected >= 0.25 * Math.hypot(...direction);
     const titleWidth = contentWidth - (showInlet ? 103 : 0);
-    context.fillText(details.title || captureName, margin, 20, titleWidth);
+    if (showHeader) context.fillText(details.title || captureName, margin, 20, titleWidth);
     context.font = '13px system-ui, sans-serif';
-    context.fillStyle = '#bfd1df';
+    context.fillStyle = publication ? '#111' : '#bfd1df';
     lines.forEach((line, index) => context.fillText(line, margin, 42 + 19 * index, titleWidth));
-    if (showInlet) paintCaptureInlet(context, width - 61, 25, Math.atan2(dy, dx));
+    if (showInlet) paintCaptureInlet(context, width - 61, 25, Math.atan2(dy, dx), publication);
     const legends = details.legends ?? [];
     legends.forEach((legend, index) => {
       const top = bottom + 57 * index;
@@ -3350,7 +3501,7 @@ export function createViewport(canvas, {
     // Orthographic scale is measured in the plane of the screen.
     const length = distance / mmPerPixel;
     const y = bottom + 57 * legends.length + 16;
-    context.strokeStyle = '#d8e7f4';
+    context.strokeStyle = publication ? '#111' : '#d8e7f4';
     context.lineWidth = 1.5;
     context.beginPath();
     context.moveTo(margin, y - 4);
@@ -3358,16 +3509,16 @@ export function createViewport(canvas, {
     context.lineTo(margin + length, y);
     context.lineTo(margin + length, y - 4);
     context.stroke();
-    context.fillStyle = '#eef5fc';
+    context.fillStyle = publication ? '#111' : '#eef5fc';
     context.textAlign = 'left';
     context.fillText(captureLength(distance), margin + length + 8, y, Math.max(18, contentWidth - length - 8));
   }
 
-  function paintCaptureInlet(context, x, y, angle) {
+  function paintCaptureInlet(context, x, y, angle, publication) {
     context.save();
     context.translate(x, y);
     context.rotate(angle);
-    context.strokeStyle = '#eef5fc';
+    context.strokeStyle = publication ? '#111' : '#eef5fc';
     context.lineWidth = 2;
     context.beginPath();
     context.moveTo(-17, 0);
@@ -3379,7 +3530,7 @@ export function createViewport(canvas, {
     context.restore();
     context.font = '12px system-ui, sans-serif';
     context.textAlign = 'center';
-    context.fillStyle = '#eef5fc';
+    context.fillStyle = publication ? '#111' : '#eef5fc';
     context.fillText('입구 유동 방향', x, y + 23);
   }
 
@@ -3393,7 +3544,24 @@ export function createViewport(canvas, {
     button.title = '현재 뷰포트를 PNG로 저장';
     const status = document.createElement('span');
     status.setAttribute('role', 'status');
-    controls.append(button, status);
+    const options = document.createElement('details');
+    options.className = 'publication-options';
+    options.innerHTML = '<summary>Publication (논문용)</summary><div>' +
+      '<label><input type="checkbox"> 논문용 캡처</label>' +
+      '<label>Scale (배율)<select><option>1×</option><option>2×</option><option selected>3×</option><option>4×</option></select></label>' +
+      (publicationModel ? '<label>Color Map (컬러맵)<select><option value="rainbow">Rainbow</option><option value="viridis">Viridis</option></select></label>' : '') +
+      '<label><input type="checkbox"> 조건·입구 방향 표시</label></div>';
+    const [usePublication, includeDetails] = options.querySelectorAll('input');
+    const [resolution, palette] = options.querySelectorAll('select');
+    usePublication.addEventListener('change', () => {
+      button.textContent = usePublication.checked ? '논문용 PNG' : 'PNG 캡처';
+      options.dataset.enabled = String(usePublication.checked);
+    });
+    const save = document.createElement('a');
+    save.className = 'publication-download';
+    save.hidden = true;
+    save.textContent = 'PNG 파일 저장';
+    controls.append(button, options, save, status);
     canvas.after(controls);
     let statusTimer, saving = false;
     syncCaptureButton = () => {
@@ -3405,11 +3573,18 @@ export function createViewport(canvas, {
       saving = true;
       syncCaptureButton();
       status.textContent = '';
+      clearPublicationDownload(save);
       try {
         const viewport = canvas.getBoundingClientRect();
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         if (!viewport.width || !viewport.height) throw new Error('뷰포트가 표시된 상태에서 캡처해 주세요.');
-        const details = captureDetails?.() ?? {};
+        const details = captureDetails?.(usePublication.checked ? palette?.value : undefined) ?? {};
+        if (usePublication.checked) {
+          options.open = false;
+          status.textContent = await savePublication(camera(), details, Number.parseInt(resolution.value, 10),
+            palette?.value, includeDetails.checked, save);
+          return;
+        }
         const lines = (details.lines ?? []).filter(Boolean);
         if (sectionAxis >= 0) lines.push('단면 ' + 'XYZ'[sectionAxis] + ' = ' + captureLength(sectionAt));
         const header = 38 + lines.length * 19;

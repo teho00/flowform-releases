@@ -740,6 +740,12 @@
                             <span id="color-range-inputs" hidden>
                               <label>최소 <input type="number" id="color-range-min" step="any" inputmode="decimal"></label>
                               <label>최대 <input type="number" id="color-range-max" step="any" inputmode="decimal"></label>
+                              <span class="color-range-exp-group" aria-label="10의 거듭제곱 지수">
+                                <span class="color-range-exp-base">×10</span>
+                                <button type="button" id="color-range-exp-down" class="exp-step-btn" title="지수 1 감소" aria-label="지수 1 감소">▼</button>
+                                <input type="number" id="color-range-exp" step="1" min="-15" max="15" value="0" aria-label="10의 지수">
+                                <button type="button" id="color-range-exp-up" class="exp-step-btn" title="지수 1 증가" aria-label="지수 1 증가">▲</button>
+                              </span>
                               <span id="color-range-unit" class="subtle"></span>
                             </span>
                           </div>
@@ -763,7 +769,7 @@
                       <div id="contour-legend" class="contour-legend" aria-labelledby="contour-legend-label" hidden>
                         <span id="contour-legend-label" class="sr-only"></span>
                         <span id="contour-min"></span>
-                        <div id="contour-colors" class="contour-colors" aria-hidden="true"></div>
+                        <div class="contour-scale"><div id="contour-colors" class="contour-colors" aria-hidden="true"></div><div id="contour-ticks" class="contour-ticks" aria-hidden="true"></div></div>
                         <span id="contour-max"></span>
                       </div>
                       <div id="playback" class="contour-playback" hidden>
@@ -827,6 +833,13 @@
                     <button type="button" class="secondary-button" id="path-pressure-expand" title="그래프를 큰 창으로 엽니다">Enlarge (크게 보기)</button>
                   </div>
                   <p id="path-pressure-note" class="subtle" role="status"></p>
+                  <div id="parallel-channel-results" hidden>
+                    <h4>Channel Flow Distribution (채널별 유량)</h4>
+                    <p id="parallel-flow-note" class="subtle"></p>
+                    <table id="parallel-flow-table"><thead><tr>
+                      <th>채널</th><th>중심 Y (mm)</th><th>유량 (mL/min)</th><th>분배율 (%)</th>
+                    </tr></thead><tbody id="parallel-flow-rows"></tbody></table>
+                  </div>
                   <div id="path-pressure-body" hidden>
                     <div class="path-band-legend" aria-label="유로 구간 구분">
                       <span><i class="band-swatch straight" aria-hidden="true"></i>직선</span>

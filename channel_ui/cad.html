@@ -35,7 +35,7 @@
       <button type="button" id="new-sketch-face" title="먼저 3D 솔리드에서 평면 면을 선택하세요">선택면 스케치</button>
       <button type="button" id="finish-sketch" class="minor" title="3D 모델링으로 돌아가기 (D)" aria-keyshortcuts="D" hidden>3D 모델링으로 돌아가기</button>
       <button type="button" id="activate-pull" title="3D 돌출·절삭 및 면 편집 (P)" aria-keyshortcuts="P">Pull (당기기)</button>
-      <button type="button" id="serpentine-tool" aria-controls="serpentine-form" aria-expanded="false">Serpentine Channel (사행 유로)</button>
+      <button type="button" id="serpentine-tool" aria-controls="serpentine-form" aria-expanded="false">Channel Generator (유로 생성)</button>
     </div>
     <div class="tool-group" aria-label="스케치 도구">
       <span class="ribbon-label">Sketch Tools (스케치 도구)</span>
@@ -176,15 +176,22 @@
     <aside class="pane inspector" aria-labelledby="sketch-inspector-heading">
       <div class="pane-heading"><h2 id="sketch-inspector-heading">스케치와 직접 편집</h2><span class="secondary">mm</span></div>
       <form class="pane-section sketch-inspector" id="serpentine-form" aria-labelledby="serpentine-heading" novalidate hidden>
-        <h2 id="serpentine-heading">Serpentine Channel (사행 유로)</h2>
+        <h2 id="serpentine-heading">Channel Generator (유로 생성)</h2>
         <div class="field-grid">
+          <label class="field"><span>Layout (유로 배치)</span><select name="manifold">
+            <option value="">Serpentine (사행)</option>
+            <option value="u">Parallel · U (평행 · 입출구 같은 쪽)</option>
+            <option value="z">Parallel · Z (평행 · 입출구 반대쪽)</option>
+          </select></label>
+          <label class="field" id="parallel-header-width" hidden><span>Header Width (매니폴드 폭, mm)</span>
+            <input type="number" name="headerWidth" step="any" aria-describedby="parallel-header-note"></label>
           <label class="field"><span>Width (활성면적 가로, mm)</span><input type="number" name="width" step="any" required></label>
           <label class="field"><span>Length (활성면적 세로, mm)</span><input type="number" name="length" step="any" required></label>
           <label class="field"><span>Channel Width (채널 폭, mm)</span><input type="number" name="channel" step="any" required></label>
           <label class="field"><span>Rib Width (리브 폭, mm)</span><input type="number" name="rib" step="any" required></label>
           <label class="field"><span>Depth (깊이, mm)</span><input type="number" name="depth" step="any" required></label>
           <label class="field"><span>Parallel Channels (병렬 채널 수)</span><input type="number" name="parallel" min="1" step="1" required></label>
-          <label class="field"><span>Turn (턴 형식)</span><select name="turn">
+          <label class="field" id="serpentine-turn-field"><span>Turn (턴 형식)</span><select name="turn">
             <option value="square">Right Angle (직각)</option><option value="curved">Curved (곡률)</option>
           </select></label>
           <label class="field"><span>Ports (입·출구 형식)</span><select name="port">
@@ -196,6 +203,7 @@
           <label class="field" id="serpentine-radius-field" hidden><span>Centerline Radius (중심선 반경 R, mm)</span>
             <input type="number" name="radius" step="any" aria-describedby="serpentine-radius-note"></label>
         </div>
+        <p class="secondary" id="parallel-header-note" hidden>직선 채널은 활성면적 안에 배치됩니다. 매니폴드 폭을 비우면 채널 폭을 사용합니다.</p>
         <p class="secondary" id="serpentine-radius-note" hidden>비워 두면 피치의 절반으로 계산합니다.</p>
         <p class="secondary" id="serpentine-hole-note" hidden>관통 구멍은 유로 대각선 양 끝(병렬이면 헤더 끝)의 바닥에서 아래로 뚫리고, 구멍 끝면이 입구·출구가 됩니다. 지름을 비워 두면 채널 폭과 같아 헤더 끝이 채널 폭 그대로 둥글게 끝납니다.</p>
         <p class="secondary" id="serpentine-count" role="status"></p>
