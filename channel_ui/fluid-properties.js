@@ -18,20 +18,32 @@
 // - Mixture density: ideal-gas mixture; mixture viscosity: Wilke (1950,
 //   J. Chem. Phys. 18, 517).
 const R = 8.314462618;  // J/(mol·K)
+const FARADAY = 96485.33212;  // C/mol
+const STD_PRESSURE_KPA = 101.325;
 const H2O_MOLAR_G = 18.01528;
+const H2O_GAMMA = 1.33;
 const H2O_TC_K = 647.096;
 const H2O_PC_KPA = 22064.0;
+export const MACH_INCOMPRESSIBLE_LIMIT = 0.3;
+
+const PEMFC_REACTANTS = {
+  humidified_oxygen: {n: 4, yReact: 1.0, label: 'O₂'},
+  oxygen: {n: 4, yReact: 1.0, label: 'O₂'},
+  humidified_hydrogen: {n: 2, yReact: 1.0, label: 'H₂'},
+  hydrogen: {n: 2, yReact: 1.0, label: 'H₂'},
+  air: {n: 4, yReact: 0.21, label: 'Air (O₂ 21%)'},
+};
 
 export const FLUIDS = {
-  air: {name: 'Air (공기)', gas: {molar_g: 28.966, mu0: 1.716e-5, t0: 273.15, sutherland: 110.4}, range: [-50, 500]},
+  air: {name: 'Air (공기)', gas: {molar_g: 28.966, gamma: 1.4, mu0: 1.716e-5, t0: 273.15, sutherland: 110.4}, range: [-50, 500]},
   water: {name: 'Water (물)', liquid: 'water', range: [0, 100]},
-  hydrogen: {name: 'Hydrogen (수소)', gas: {molar_g: 2.016, mu0: 8.411e-6, t0: 273.15, sutherland: 97}, range: [-50, 500]},
-  oxygen: {name: 'Oxygen (산소)', gas: {molar_g: 31.999, mu0: 1.919e-5, t0: 273.15, sutherland: 139}, range: [-50, 500]},
+  hydrogen: {name: 'Hydrogen (수소)', gas: {molar_g: 2.016, gamma: 1.405, mu0: 8.411e-6, t0: 273.15, sutherland: 97}, range: [-50, 500]},
+  oxygen: {name: 'Oxygen (산소)', gas: {molar_g: 31.999, gamma: 1.395, mu0: 1.919e-5, t0: 273.15, sutherland: 139}, range: [-50, 500]},
   humidified_hydrogen: {name: 'Humidified H₂ (가습 수소)', humidified: 'hydrogen', range: [0.01, 200]},
   humidified_oxygen: {name: 'Humidified O₂ (가습 산소)', humidified: 'oxygen', range: [0.01, 200]},
-  nitrogen: {name: 'Nitrogen (질소)', gas: {molar_g: 28.013, mu0: 1.663e-5, t0: 273.15, sutherland: 107}, range: [-50, 500]},
-  helium: {name: 'Helium (헬륨)', gas: {molar_g: 4.0026, mu0: 1.87e-5, t0: 273.15, sutherland: 79.4}, range: [-50, 500]},
-  carbon_dioxide: {name: 'Carbon Dioxide (이산화탄소)', gas: {molar_g: 44.01, mu0: 1.37e-5, t0: 273.15, sutherland: 222}, range: [-50, 500]},
+  nitrogen: {name: 'Nitrogen (질소)', gas: {molar_g: 28.013, gamma: 1.4, mu0: 1.663e-5, t0: 273.15, sutherland: 107}, range: [-50, 500]},
+  helium: {name: 'Helium (헬륨)', gas: {molar_g: 4.0026, gamma: 1.667, mu0: 1.87e-5, t0: 273.15, sutherland: 79.4}, range: [-50, 500]},
+  carbon_dioxide: {name: 'Carbon Dioxide (이산화탄소)', gas: {molar_g: 44.01, gamma: 1.29, mu0: 1.37e-5, t0: 273.15, sutherland: 222}, range: [-50, 500]},
 };
 export const CUSTOM_FLUID = {key: 'custom', name: '직접 입력'};
 export const CONDENSATION_WARNING = '가습기 이슬점이 셀 온도보다 높아 일부 수증기가 응축됩니다. 단상 해석이라 액체 물은 계산하지 않고 셀 온도 포화(상대습도 100 %)로 봅니다.';
@@ -66,16 +78,93 @@ function wilkeViscosity(x1, mu1, m1, x2, mu2, m2) {
   return (x1 * mu1) / (x1 + x2 * phi12) + (x2 * mu2) / (x2 + x1 * phi21);
 }
 
-/** Convert dry-gas flow input to actual humidified flow rate when basis === 'dry'. */
-export function actualFlowRate(flowValue, vaporFraction, basis = 'dry') {
+export function gasThermalFactor(temperatureC = 20, pressureKpa = STD_PRESSURE_KPA, refTempC = null) {
+  if (refTempC !== 0 && refTempC !== 20 && refTempC !== 25) return 1;
+  if (!Number.isFinite(temperatureC) || temperatureC <= -273.15 || !(pressureKpa > 0)) return 1;
+  return ((temperatureC + 273.15) / (refTempC + 273.15)) * (STD_PRESSURE_KPA / pressureKpa);
+}
+
+/** Convert dry-gas / standard-state flow input to actual cell-condition volumetric flow rate. */
+export function actualFlowRate(flowValue, vaporFraction, basis = 'dry', temperatureC = 20, pressureKpa = STD_PRESSURE_KPA, refTempC = null) {
   if (!Number.isFinite(flowValue) || flowValue < 0) return NaN;
-  if (basis !== 'dry' || !(vaporFraction > 0)) return flowValue;
+  const dryCell = flowValue * gasThermalFactor(temperatureC, pressureKpa, refTempC);
+  if (basis !== 'dry' || !(vaporFraction > 0)) return dryCell;
   if (vaporFraction >= 1) return NaN;
-  return flowValue / (1 - vaporFraction);
+  return dryCell / (1 - vaporFraction);
 }
 
 export function isHumidifiedFluid(key) {
   return Boolean(FLUIDS[key]?.humidified);
+}
+
+export function isGasFluid(key) {
+  return Boolean(FLUIDS[key]?.gas || FLUIDS[key]?.humidified);
+}
+
+export function isPemfcFluid(key) {
+  return Boolean(PEMFC_REACTANTS[key]);
+}
+
+// Same rule as flow_setup.pemfc_stoichiometry on the server.
+export function pemfcStoichiometry({
+  fluidKey, actualMlMin, temperatureC = 20, pressureKpa = STD_PRESSURE_KPA,
+  vaporFraction = 0, refTempC = null, basis = 'dry', activeAreaCm2 = 1, currentDensityACm2 = 1,
+}) {
+  const react = PEMFC_REACTANTS[fluidKey];
+  if (!react || !(activeAreaCm2 > 0) || !(currentDensityACm2 > 0) || !(pressureKpa > 0) || !(temperatureC > -273.15)) {
+    return null;
+  }
+  const xv = Math.max(0, Math.min(0.999999, Number.isFinite(vaporFraction) ? vaporFraction : 0));
+  const currentA = activeAreaCm2 * currentDensityACm2;
+  const nStoichMolS = currentA / (react.n * FARADAY * react.yReact);
+  const hasRef = refTempC === 0 || refTempC === 20 || refTempC === 25;
+  const refK = hasRef ? (refTempC + 273.15) : (temperatureC + 273.15);
+  const refPa = hasRef ? (STD_PRESSURE_KPA * 1000) : (pressureKpa * 1000);
+  const stoichMlMin = nStoichMolS * (R * refK / refPa) * 60e6;
+  const nDryActualMolS = Number.isFinite(actualMlMin) && actualMlMin >= 0
+    ? ((actualMlMin * 1e-6 / 60) * (pressureKpa * 1000) / (R * (temperatureC + 273.15))) * (1 - xv)
+    : NaN;
+  const lambda = Number.isFinite(nDryActualMolS) && nStoichMolS > 0 ? nDryActualMolS / nStoichMolS : null;
+  const utilizationPercent = lambda > 0 ? 100 / lambda : null;
+  const requiredInputMlMin = (targetLambda) => {
+    if (!(targetLambda > 0)) return NaN;
+    const div = basis === 'actual' && xv > 0 ? (1 - xv) : 1;
+    return (targetLambda * stoichMlMin) / div;
+  };
+  return {
+    lambda,
+    utilizationPercent,
+    stoichMlMin,
+    currentA,
+    reactantLabel: react.label,
+    dryFraction: 1 - xv,
+    requiredInputMlMin,
+  };
+}
+
+/** Speed of sound in m/s (flow_setup.speed_of_sound uses the same rule). */
+export function speedOfSound(key, temperatureC = 20, vaporFraction = 0) {
+  const fluid = FLUIDS[key];
+  const t = temperatureC ?? 20;
+  if (!fluid || !Number.isFinite(t) || t <= -273.15) return null;
+  const kelvin = t + 273.15;
+  if (fluid.liquid === 'water') {
+    if (t < -5 || t > 105) return null;
+    return 1402.4 + 5.037 * t - 0.05809 * t ** 2 + 3.342e-4 * t ** 3;
+  }
+  if (fluid.gas) {
+    return Math.sqrt((fluid.gas.gamma * R * kelvin) / (fluid.gas.molar_g / 1000));
+  }
+  if (fluid.humidified) {
+    const base = FLUIDS[fluid.humidified].gas;
+    const xv = Math.max(0, Math.min(0.999999, Number.isFinite(vaporFraction) ? vaporFraction : 0));
+    const x1 = 1 - xv;
+    const molarMix = x1 * base.molar_g + xv * H2O_MOLAR_G;
+    const gammaMix = (x1 * base.gamma / (base.gamma - 1) + xv * H2O_GAMMA / (H2O_GAMMA - 1))
+      / (x1 / (base.gamma - 1) + xv / (H2O_GAMMA - 1));
+    return Math.sqrt((gammaMix * R * kelvin) / (molarMix / 1000));
+  }
+  return null;
 }
 
 /** {rho, mu, nu, basis, warning, vaporFraction, relativeHumidity, condensed} at T (°C), P (kPa), optional T_hum (°C). */
@@ -113,6 +202,7 @@ export function fluidProperties(key, temperatureC, pressureKpa, humidifierTempC 
       rho,
       mu,
       nu: mu / rho,
+      speedOfSound: speedOfSound(key, temperatureC, vaporFraction),
       vaporFraction,
       relativeHumidity,
       condensed,
@@ -127,6 +217,7 @@ export function fluidProperties(key, temperatureC, pressureKpa, humidifierTempC 
     const mu = mu0 * (kelvin / t0) ** 1.5 * (t0 + sutherland) / (kelvin + sutherland);
     return {
       rho, mu, nu: mu / rho,
+      speedOfSound: speedOfSound(key, temperatureC),
       basis: '이상기체 밀도(pM/RT)와 Sutherland 점도식', warning: rangeWarning,
     };
   }
@@ -135,6 +226,7 @@ export function fluidProperties(key, temperatureC, pressureKpa, humidifierTempC 
   const mu = 2.414e-5 * 10 ** (247.8 / (kelvin - 140));
   return {
     rho, mu, nu: mu / rho,
+    speedOfSound: speedOfSound(key, temperatureC),
     basis: '물 밀도(Tanaka 2001)와 Vogel 점도식 · 압력 영향 무시', warning: rangeWarning,
   };
 }

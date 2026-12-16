@@ -461,6 +461,146 @@ class DesktopFallbackTest(unittest.TestCase):
                     "cad_document": {"version": 2, "operations": []}}).encode("utf-8"))
                 self.assertEqual(bad_status, 400)
 
+    def test_channel_ui_js_modules_registered_and_valid(self):
+        import re
+        import app
+        ui_dir = Path(app.__file__).resolve().parent / "channel_ui"
+        js_files = sorted(ui_dir.glob("*.js"))
+        self.assertTrue(js_files)
+        exports_by_route = {}
+        export_decl_re = re.compile(
+            r"^\s*export\s+(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+            re.MULTILINE,
+        )
+        export_list_re = re.compile(
+            r"^\s*export\s*\{([^}]*)\}(?:\s*from\s*['\"](/[^'\"]+\.js)['\"])?",
+            re.MULTILINE | re.DOTALL,
+        )
+        import_re = re.compile(
+            r"^\s*import\s*\{([^}]*)\}\s*from\s*['\"](/[^'\"]+\.js)['\"]",
+            re.MULTILINE | re.DOTALL,
+        )
+
+        def exported_names(path):
+            text = path.read_text(encoding="utf-8")
+            names = set(export_decl_re.findall(text))
+            for block, _source in export_list_re.findall(text):
+                for item in block.split(","):
+                    part = item.strip()
+                    if not part:
+                        continue
+                    names.add(part.split(" as ")[-1].strip())
+            return names
+
+        for path in js_files:
+            route = "/" + path.name
+            self.assertIn(route, app.STATIC, f"{path.name} is missing from app.STATIC")
+            exports_by_route[route] = exported_names(path)
+
+        for path in js_files:
+            text = path.read_text(encoding="utf-8")
+            for block, target in import_re.findall(text) + export_list_re.findall(text):
+                if not target:
+                    continue
+                self.assertIn(target, app.STATIC, f"{path.name} references unregistered module {target}")
+                self.assertIn(target, exports_by_route, f"{path.name} references missing file {target}")
+                for item in block.split(","):
+                    part = item.strip()
+                    if not part:
+                        continue
+                    orig = part.split(" as ")[0].strip()
+                    self.assertIn(
+                        orig,
+                        exports_by_route[target],
+                        f"{path.name} imports '{orig}' from {target}, which does not export it",
+                    )
+
+    def test_flow_sweep_queues_runs_and_compare_fields(self):
+        import app
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_id = "aaaaaaaaaaaa"
+            run_dir = root / "flow" / source_id
+            case_dir = run_dir / "case"
+            (case_dir / "0").mkdir(parents=True)
+            (case_dir / "constant" / "polyMesh").mkdir(parents=True)
+            (case_dir / "domain.msh").write_text("$MeshFormat\n4.1 0 8\n$EndMeshFormat\n", encoding="utf-8")
+            (case_dir / "mesh.json").write_text(json.dumps({
+                "method": "snappy-hex", "cells": 1000, "volume_mm3": 25.0,
+                "inlet_area_mm2": 0.25,
+            }), encoding="utf-8")
+            (case_dir / "results.json").write_text(json.dumps({
+                "mode": "steady", "time_directory": "100", "cells": 1000,
+                "pressure_drop_pa": 1200.0, "max_speed_m_s": 8.0,
+                "steady_converged": True, "inlet_phi_m3_s": -1e-6,
+            }), encoding="utf-8")
+            (case_dir / "profile.csv").write_text("x_m,y_m,z_m,speed_m_s\n0,0,0,4.0\n", encoding="utf-8")
+            (run_dir / "run.json").write_text(json.dumps({
+                "id": source_id, "label": "테스트 사행",
+                "mesh_only": False, "status": "complete", "stage": "complete",
+                "created_at": "2026-12-07T00:00:00+00:00",
+                "setup": {
+                    "project_name": "테스트 사행", "mode": "steady", "flow_model": "laminar",
+                    "fluid": "air", "rho": 1.2, "mu": 1.8e-5,
+                    "inlet_speed_m_s": 4.0, "outlet_mode": "ambient", "outlet_pressure_pa": 0.0,
+                    "mesh_method": "snappy-hex", "mesh_mm": 0.1,
+                    "inlet": {"area_mm2": 0.25, "center_mm": [0, 0, 0], "normal": [1, 0, 0]},
+                    "serpentine": {"channel": 0.525, "turn": "curved", "radius": 0.55},
+                },
+            }), encoding="utf-8")
+            httpd = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+            app.configure_runs(httpd, root, demo=True)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            server = f"http://127.0.0.1:{httpd.server_port}"
+            try:
+                with (
+                    mock.patch.object(app.flow_setup, "environment", return_value={"solver_ready": True, "solver_problems": []}),
+                    mock.patch.object(httpd.flow_runs, "execute"),
+                ):
+                    status, res = get_json(server, f"/api/flow/runs/{source_id}/solve", data=json.dumps({
+                        "fluid": "air", "rho": 1.2, "mu": 1.8e-5, "mode": "steady",
+                        "inlet_speed_m_s": 4.0, "outlet_mode": "ambient", "outlet_pressure_pa": 0.0,
+                        "flow_sweep_speeds_m_s": [4.0, 2.0, 6.0],
+                        "flow_sweep_labels": ["4 m/s", "2 m/s", "6 m/s"],
+                    }).encode("utf-8"))
+                    self.assertEqual(status, 202)
+                    self.assertEqual(len(res["ids"]), 3)
+                    queued = [get_json(server, f"/api/flow/runs/{rid}")[1] for rid in res["ids"]]
+                    self.assertEqual([r["setup"]["inlet_speed_m_s"] for r in queued], [2.0, 4.0, 6.0])
+                    self.assertEqual([r["label"] for r in queued], ["테스트 사행 · 2 m/s", "테스트 사행 · 4 m/s", "테스트 사행 · 6 m/s"])
+                    self.assertTrue(all(r["setup"]["flow_sweep_group"] == res["sweep_group"] for r in queued))
+
+                    bad_status, _ = get_json(server, f"/api/flow/runs/{source_id}/solve", data=json.dumps({
+                        "fluid": "air", "rho": 1.2, "mu": 1.8e-5, "mode": "transient",
+                        "end_time_s": 0.1, "inlet_speed_m_s": 4.0,
+                        "outlet_mode": "ambient", "outlet_pressure_pa": 0.0,
+                        "flow_sweep_speeds_m_s": [2.0, 4.0],
+                    }).encode("utf-8"))
+                    self.assertEqual(bad_status, 400)
+
+                    with mock.patch.object(app.cfd_case, "read_results", return_value=({
+                        "mode": "steady", "time_directory": "100", "cells": 1000,
+                        "pressure_drop_pa": 1200.0, "max_speed_m_s": 8.0,
+                        "steady_converged": True, "inlet_phi_m3_s": -1e-6,
+                    }, [])):
+                        detail_status, detail_res = get_json(server, f"/api/flow/runs/{source_id}")
+                        cmp_status, cmp_res = get_json(server, f"/api/flow/compare?ids={source_id}")
+                self.assertEqual(detail_status, 200)
+                self.assertEqual(detail_res["mach"]["basis"], "max_speed")
+                self.assertAlmostEqual(detail_res["mach"]["mach"], 8.0 / detail_res["mach"]["speed_of_sound_m_s"])
+                self.assertFalse(detail_res["mach"]["compressible"])
+                self.assertEqual(cmp_status, 200)
+                row = cmp_res["rows"][0]
+                self.assertAlmostEqual(row["channel_width_mm"], 0.525)
+                self.assertAlmostEqual(row["turn_radius_mm"], 0.55)
+                self.assertAlmostEqual(row["max_mach"], detail_res["mach"]["mach"])
+                self.assertFalse(row["compressible_warning"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,57 @@ COMMANDS = ("gmshToFoam", "checkMesh", "foamRun", "foamPostProcess",
 PARALLEL_MIN_CELLS = 20_000
 # Probe points of a transient run (cfd_case.PROBES), flow.js probePoints.
 PROBE_LIMIT = 8
+GAS_CONSTANT = 8.314462618
+FARADAY_CONSTANT = 96485.33212
+STD_PRESSURE_KPA = 101.325
+PEMFC_REACTANTS = {
+    "humidified_oxygen": (4, 1.0),
+    "oxygen": (4, 1.0),
+    "humidified_hydrogen": (2, 1.0),
+    "hydrogen": (2, 1.0),
+    "air": (4, 0.21),
+}
+
+
+def pemfc_stoichiometry(
+    fluid_key,
+    actual_ml_min,
+    temperature_c=20.0,
+    pressure_kpa=STD_PRESSURE_KPA,
+    vapor_fraction=0.0,
+    ref_temp_c=None,
+    active_area_cm2=1.0,
+    current_density_a_cm2=1.0,
+):
+    """Same rule as channel_ui/fluid-properties.js pemfcStoichiometry."""
+    react = PEMFC_REACTANTS.get(fluid_key)
+    if (
+        react is None
+        or not (active_area_cm2 > 0)
+        or not (current_density_a_cm2 > 0)
+        or not (pressure_kpa > 0)
+        or not (temperature_c > -273.15)
+    ):
+        return None
+    n_elec, y_react = react
+    xv = max(0.0, min(0.999999, vapor_fraction if math.isfinite(vapor_fraction) else 0.0))
+    current_a = active_area_cm2 * current_density_a_cm2
+    n_stoich_mol_s = current_a / (n_elec * FARADAY_CONSTANT * y_react)
+    has_ref = ref_temp_c in (0, 20, 25)
+    ref_k = (ref_temp_c + 273.15) if has_ref else (temperature_c + 273.15)
+    ref_pa = (STD_PRESSURE_KPA * 1000.0) if has_ref else (pressure_kpa * 1000.0)
+    stoich_ml_min = n_stoich_mol_s * (GAS_CONSTANT * ref_k / ref_pa) * 60e6
+    if not (math.isfinite(actual_ml_min) and actual_ml_min >= 0):
+        return None
+    n_dry_actual_mol_s = ((actual_ml_min * 1e-6 / 60.0) * (pressure_kpa * 1000.0) / (GAS_CONSTANT * (temperature_c + 273.15))) * (1.0 - xv)
+    stoich = n_dry_actual_mol_s / n_stoich_mol_s if n_stoich_mol_s > 0 else None
+    utilization = (100.0 / stoich) if stoich and stoich > 0 else None
+    return {
+        "stoichiometry": stoich,
+        "utilization_percent": utilization,
+        "stoich_ml_min": stoich_ml_min,
+        "current_a": current_a,
+    }
 
 
 def probes_outside(points, bounds):
@@ -481,6 +532,15 @@ def parse_conditions(body):
         if body["inlet_flow_basis"] not in ("dry", "actual"):
             raise ValueError("유량 기준은 건조 가스 기준 또는 입력 그대로를 선택하세요.")
         setup["inlet_flow_basis"] = body["inlet_flow_basis"]
+    if "inlet_flow_ref_c" in body and body["inlet_flow_ref_c"] not in (None, ""):
+        ref_c = body["inlet_flow_ref_c"]
+        if type(ref_c) not in (int, float) or ref_c not in (0, 20, 25):
+            raise ValueError("표준상태 기준 온도는 0, 20 또는 25 °C 중에서 선택하세요.")
+        setup["inlet_flow_ref_c"] = int(ref_c)
+    if body.get("pemfc_active_area_cm2") is not None or body.get("pemfc_current_density_a_cm2") is not None:
+        area_cm2 = number(body, "pemfc_active_area_cm2", "활성면적 (cm²)", minimum=1e-6)
+        j_a_cm2 = number(body, "pemfc_current_density_a_cm2", "전류밀도 (A/cm²)", minimum=1e-6)
+        setup["pemfc"] = {"active_area_cm2": area_cm2, "current_density_a_cm2": j_a_cm2}
     if "inlet_kind" in body or "inlet_unit" in body:
         kind, unit = body.get("inlet_kind"), body.get("inlet_unit")
         units = {"speed": ("m/s", "km/h", "cm/s", "mm/s"), "flow": ("mL/min", "L/min", "mL/s", "m³/s")}
@@ -703,7 +763,7 @@ GDL_DEFAULTS = {"thickness_mm": 0.2, "permeability_in_plane_m2": 1e-11,
 # grading left −0.7 % for an impermeable GDL.
 GDL_GRADING = 10
 GDL_CELL_LIMIT = 300_000
-GDL_PATCHES = ("channelCouple", "gdlCouple", "gdlWalls")
+GDL_PATCHES = ("channelCouple", "gdlCouple", "gdlCatalyst", "gdlSides")
 
 
 def parse_gdl(value):
@@ -881,9 +941,27 @@ def apply_conditions(saved, changes):
         conditions["step_count"] = saved["requested_step_count"]
     setup = parse_conditions(conditions)
     transient_keys = ("live", "flow_schedule", "probe_points_mm", "save_start_s", "save_interval_s", "save_count", "step_count", "requested_step_count", "time_step_mode")
-    result = {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group")}, **setup, "mesh_only": False}
+    result = {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group", "flow_sweep_group")}, **setup, "mesh_only": False}
     check_gdl(result)
     return result
+
+
+FLOW_SWEEP_MIN, FLOW_SWEEP_MAX = 2, 12
+
+
+def parse_flow_sweep(values):
+    """Validate and sort inlet speeds (m/s) for a steady flow-sweep batch."""
+    if not isinstance(values, list) or not (FLOW_SWEEP_MIN <= len(values) <= FLOW_SWEEP_MAX):
+        raise ValueError(f"유량 묶음은 {FLOW_SWEEP_MIN}~{FLOW_SWEEP_MAX}개의 양수로 입력하세요.")
+    parsed = []
+    for raw in values:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+            raise ValueError("유량 묶음의 모든 값은 0보다 큰 유한한 숫자여야 합니다.")
+        value = float(raw)
+        if any(abs(value - seen) <= 1e-9 * max(1.0, value, seen) for seen in parsed):
+            raise ValueError("유량 묶음에 같은 값이 중복되어 있습니다. 서로 다른 값을 입력하세요.")
+        parsed.append(value)
+    return sorted(parsed)
 
 
 # Internal-flow transition range for the laminar model the app solves.
@@ -1034,3 +1112,77 @@ def reynolds(setup, rates_ml_min=()):
     return {"re": value, "hydraulic_diameter_mm": diameter, "diameter_basis": basis,
             "speed_m_s": peak, "regime": regime, "limits": [LAMINAR_RE, TURBULENT_RE],
             "flow_model": flow_model(setup), "recommended_model": recommended_flow_model(value)}
+
+
+# Speed of sound and Mach number (channel_ui/fluid-properties.js speedOfSound uses the same rule).
+GAS_CONSTANT = 8.314462618
+MACH_INCOMPRESSIBLE_LIMIT = 0.3
+# (molar_g, gamma) matching channel_ui/fluid-properties.js FLUIDS.
+GAS_THERMO = {
+    "air": (28.966, 1.4),
+    "hydrogen": (2.016, 1.405),
+    "oxygen": (31.999, 1.395),
+    "nitrogen": (28.013, 1.4),
+    "helium": (4.0026, 1.667),
+    "carbon_dioxide": (44.01, 1.29),
+}
+H2O_MOLAR_G = 18.01528
+H2O_GAMMA = 1.33
+HUMIDIFIED_BASE = {"humidified_hydrogen": "hydrogen", "humidified_oxygen": "oxygen"}
+
+
+def speed_of_sound(fluid, temperature_c=20.0, vapor_mole_fraction=0.0):
+    """Speed of sound (m/s) for preset fluids, or None when unknown (custom)."""
+    temp = 20.0 if temperature_c is None else temperature_c
+    if type(temp) not in (int, float) or not math.isfinite(temp) or temp <= -273.15:
+        return None
+    if fluid == "water":
+        if not -5 <= temp <= 105:
+            return None
+        return 1402.4 + 5.037 * temp - 0.05809 * temp ** 2 + 3.342e-4 * temp ** 3
+    if fluid in GAS_THERMO:
+        molar_g, gamma = GAS_THERMO[fluid]
+        return math.sqrt(gamma * GAS_CONSTANT * (temp + 273.15) / (molar_g / 1000.0))
+    if fluid in HUMIDIFIED_BASE:
+        m1, g1 = GAS_THERMO[HUMIDIFIED_BASE[fluid]]
+        xv = 0.0 if vapor_mole_fraction is None else max(0.0, min(0.999999, float(vapor_mole_fraction)))
+        x1 = 1.0 - xv
+        molar_mix = x1 * m1 + xv * H2O_MOLAR_G
+        gamma_mix = (x1 * g1 / (g1 - 1) + xv * H2O_GAMMA / (H2O_GAMMA - 1)) / (x1 / (g1 - 1) + xv / (H2O_GAMMA - 1))
+        return math.sqrt(gamma_mix * GAS_CONSTANT * (temp + 273.15) / (molar_mix / 1000.0))
+    return None
+
+
+def mach(setup, speed_m_s=None, rates_ml_min=()):
+    """Mach number at a solved max speed or at the largest requested inlet speed."""
+    sound_speed = speed_of_sound(setup.get("fluid"), setup.get("temperature_c"), setup.get("vapor_mole_fraction"))
+    if sound_speed is None or sound_speed <= 0:
+        return None
+    if speed_m_s is not None:
+        if type(speed_m_s) not in (int, float) or not math.isfinite(speed_m_s) or speed_m_s < 0:
+            return None
+        peak = float(speed_m_s)
+        basis = "max_speed"
+    else:
+        face = setup.get("inlet") or {}
+        area = face.get("area_mm2")
+        speed = setup.get("inlet_speed_m_s")
+        rates = list(rates_ml_min)
+        if setup.get("mode") == "transient":
+            rates += [row["ml_min"] for row in setup.get("flow_schedule", [])]
+        speeds = [float(speed)] if isinstance(speed, (int, float)) and math.isfinite(speed) else []
+        if isinstance(area, (int, float)) and area > 0:
+            speeds += [rate / (60 * area) for rate in rates if isinstance(rate, (int, float)) and math.isfinite(rate)]
+        if not speeds:
+            return None
+        peak = max(speeds)
+        basis = "inlet"
+    value = peak / sound_speed
+    return {
+        "mach": value,
+        "speed_m_s": peak,
+        "speed_of_sound_m_s": sound_speed,
+        "limit": MACH_INCOMPRESSIBLE_LIMIT,
+        "compressible": value >= MACH_INCOMPRESSIBLE_LIMIT,
+        "basis": basis,
+    }

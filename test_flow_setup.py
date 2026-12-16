@@ -512,3 +512,76 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(path[0]["s_start_mm"], 0.0)
         self.assertAlmostEqual(path[-1]["s_end_mm"], cl["total_length_mm"], places=3)
         self.assertTrue(all(len(seg["points_mm"]) >= 2 for seg in path))
+
+    def test_parse_flow_sweep(self):
+        self.assertEqual(flow_setup.parse_flow_sweep([6.0, 2.0, 4.0]), [2.0, 4.0, 6.0])
+        for bad in ([1.0], list(range(1, 14)), [1.0, 0.0], [1.0, -2.0], [1.0, 1.0], [True, 2.0]):
+            with self.assertRaises(ValueError):
+                flow_setup.parse_flow_sweep(bad)
+        saved = {
+            "mode": "steady", "fluid": "air", "rho": 1.2, "mu": 1.8e-5,
+            "inlet_speed_m_s": 2.0, "outlet_mode": "ambient", "outlet_pressure_pa": 0.0,
+            "flow_sweep_group": "abc123", "refinement_group": "ref123",
+        }
+        single = flow_setup.apply_conditions(saved, {"inlet_speed_m_s": 3.0})
+        self.assertNotIn("flow_sweep_group", single)
+        self.assertNotIn("refinement_group", single)
+
+    def test_speed_of_sound_and_mach_number(self):
+        self.assertAlmostEqual(flow_setup.speed_of_sound("air", 20.0), 343.2, delta=0.3)
+        self.assertAlmostEqual(flow_setup.speed_of_sound("hydrogen", 20.0), 1304.0, delta=3.0)
+        self.assertAlmostEqual(flow_setup.speed_of_sound("water", 20.0), 1482.3, delta=0.5)
+        self.assertIsNone(flow_setup.speed_of_sound("custom", 20.0))
+        humid = flow_setup.speed_of_sound("humidified_oxygen", 80.0, 0.467)
+        dry_o2 = flow_setup.speed_of_sound("oxygen", 80.0)
+        self.assertIsNotNone(humid)
+        self.assertGreater(humid, dry_o2)
+
+        setup = {
+            "mode": "transient", "fluid": "air", "temperature_c": 20.0,
+            "inlet_speed_m_s": 10.0, "inlet": {"area_mm2": 1.0},
+            "flow_schedule": [{"time_s": 0.1, "ml_min": 7200.0}],  # 7200 / 60 = 120 m/s
+        }
+        inlet_ma = flow_setup.mach(setup)
+        self.assertEqual(inlet_ma["basis"], "inlet")
+        self.assertAlmostEqual(inlet_ma["speed_m_s"], 120.0)
+        self.assertTrue(inlet_ma["compressible"])
+        self.assertGreaterEqual(inlet_ma["mach"], 0.3)
+
+        solved_ma = flow_setup.mach(setup, speed_m_s=15.0)
+        self.assertEqual(solved_ma["basis"], "max_speed")
+        self.assertFalse(solved_ma["compressible"])
+        self.assertLess(solved_ma["mach"], 0.3)
+        self.assertIsNone(flow_setup.mach({"fluid": "custom", "inlet_speed_m_s": 10.0}))
+
+    def test_pemfc_stoichiometry_and_standard_flow_ref(self):
+        # 200 sccm (0 C, dry) + 80 C cell + RH 100% (x_v = 47.4 / 101.325 = 0.4678)
+        xv = 47.4 / 101.325
+        actual_ml_min = (200.0 * (353.15 / 273.15)) / (1.0 - xv)
+        o2 = flow_setup.pemfc_stoichiometry(
+            "humidified_oxygen", actual_ml_min, temperature_c=80.0, pressure_kpa=101.325,
+            vapor_fraction=xv, ref_temp_c=0, active_area_cm2=1.0, current_density_a_cm2=1.0,
+        )
+        self.assertIsNotNone(o2)
+        self.assertAlmostEqual(o2["stoich_ml_min"], 3.48, delta=0.05)
+        self.assertAlmostEqual(o2["stoichiometry"], 57.4, delta=0.4)
+        self.assertAlmostEqual(o2["utilization_percent"], 1.74, delta=0.05)
+
+        h2 = flow_setup.pemfc_stoichiometry(
+            "humidified_hydrogen", actual_ml_min, temperature_c=80.0, pressure_kpa=101.325,
+            vapor_fraction=xv, ref_temp_c=0, active_area_cm2=1.0, current_density_a_cm2=1.0,
+        )
+        self.assertAlmostEqual(h2["stoichiometry"], o2["stoichiometry"] / 2, delta=0.1)
+
+        base = {
+            "document": {"version": 1, "operations": [{"type": "serpentine"}]},
+            "inlet_ref": "face-in", "outlet_ref": "face-out", "mesh_method": "hex-sweep",
+            "mesh_mm": 0.5, "mode": "steady", "fluid": "humidified_oxygen",
+            "rho": 0.88, "mu": 1.84e-5, "inlet_speed_m_s": 1.0, "outlet_pressure_pa": 0.0,
+            "inlet_flow_ref_c": 0, "pemfc_active_area_cm2": 1.0, "pemfc_current_density_a_cm2": 2.0,
+        }
+        setup, _ = flow_setup.parse(base)
+        self.assertEqual(setup["inlet_flow_ref_c"], 0)
+        self.assertEqual(setup["pemfc"], {"active_area_cm2": 1.0, "current_density_a_cm2": 2.0})
+        with self.assertRaisesRegex(ValueError, "표준상태 기준 온도"):
+            flow_setup.parse({**base, "inlet_flow_ref_c": 15})

@@ -1,4 +1,19 @@
 import {clearPublicationDownload, downloadPublication, publicationName} from '/publication-export.js';
+import {
+  captureLength, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume,
+  gridSpacing, niceStep, roundToIncrement, sectionEntry, shortRunId, snapIncrement, SNAP_INCREMENT_PX,
+} from '/ui-format.js';
+import {
+  arcPoint, arcThrough, closestCurvePoint, collectIntersections, curveEnds, drawable,
+  footprint, footprintsOverlap, nearestSegment, outwardTangent, preciseEntity, precisionDimensions,
+  resizeSketch, roundMm, sketchDimensions, sketchEntity, sketchOutline, tangentArc, translatedSketch,
+  triangleOverlap,
+} from '/cad-sketch-geom.js';
+import {paintCaptureLabels, paintPublicationColorbars} from '/cad-capture.js';
+export {
+  captureLength, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume,
+  niceStep, roundToIncrement, sectionEntry, shortRunId, snapIncrement,
+};
 const RAD = Math.PI / 180;
 const FULL_TURN = 2 * Math.PI;
 const SNAP_DISTANCE = 10;
@@ -59,389 +74,7 @@ const cross = (a, b) => [
 const sketchNormal = (plane) => cross(plane.x, plane.y);
 const worldPoint = (plane, [u, v]) => plane.origin.map((value, axis) => value + u * plane.x[axis] + v * plane.y[axis]);
 const XY = {origin: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0]};
-const DISPLAY = new Intl.NumberFormat('ko-KR', {maximumSignificantDigits: 3});
-const COUNTS = new Intl.NumberFormat('ko-KR', {maximumFractionDigits: 0});
-
-export function formatDisplayNumber(value) {
-  if (!Number.isFinite(value)) return '—';
-  if (value === 0) return '0';
-  if (Math.abs(value) >= 0.001) return DISPLAY.format(value);
-  const [mantissa, exponent] = value.toExponential(2).split('e');
-  const power = Number(exponent);
-  return `${Number(mantissa)}e${power < 0 ? '-' : '+'}${String(Math.abs(power)).padStart(2, '0')}`;
-}
-
-export function captureLength(value) {
-  const magnitude = Math.abs(value);
-  const [factor, unit] = magnitude >= 1000 ? [1000, 'm']
-    : magnitude >= 10 ? [10, 'cm']
-      : magnitude >= 1 || magnitude === 0 ? [1, 'mm']
-        : magnitude >= 0.001 ? [0.001, 'µm'] : [0.000001, 'nm'];
-  return formatDisplayNumber(value / factor) + ' ' + unit;
-}
-
-export const formatCount = value => Number.isFinite(value) ? COUNTS.format(value) : '—';
-
-// Section slider (0..max fraction of the model extent) with a mm entry in place of
-// the read-only position label. A typed value is kept exactly until the slider
-// moves or the axis/extent changes; apply() redraws after an entry is committed.
-// CAD (cad.js), fluid domain and mesh (flow.js) and contour (contour-view.js) use it.
-function niceSectionStep(span) {
-  if (!Number.isFinite(span) || span <= 0) return 0.01;
-  const raw = span / 50;
-  const mag = 10 ** Math.floor(Math.log10(raw));
-  const norm = raw / mag;
-  const nice = norm < 1.5 ? 1 : norm < 3.5 ? 2 : norm < 7.5 ? 5 : 10;
-  return Number((nice * mag).toPrecision(2));
-}
-
-export function sectionEntry(slider, holder, apply) {
-  holder.replaceChildren();
-  holder.classList.add('section-entry');
-  const name = document.createElement('span');
-  const input = Object.assign(document.createElement('input'), {type: 'number', step: 'any'});
-  input.setAttribute('aria-label', (slider.getAttribute('aria-label') ?? '단면 위치') + ' (mm)');
-  holder.append(name, input, document.createTextNode(' mm'));
-  let typed = null;  // {value, fraction, slider, key}
-  let range = null;  // {axis, low, high}
-  const key = () => range && range.axis + ':' + range.low + ':' + range.high;
-  const valid = () => typed && typed.slider === slider.value && typed.key === key();
-  const fraction = () => valid() ? typed.fraction : slider.valueAsNumber / Number(slider.max);
-  const coordinate = () => valid() ? typed.value : range.low + fraction() * (range.high - range.low);
-  const tidy = value => Math.abs(value) < 1e-9 ? 0 : value;
-  let label = '';
-  let stepSize = 0.01;
-  function commitValue(value) {
-    if (!range || !Number.isFinite(value)) { if (range) show(range.axis, range.low, range.high); return; }
-    const clamped = Math.min(range.high, Math.max(range.low, tidy(value)));
-    const span = range.high - range.low;
-    const exact = span > 0 ? (clamped - range.low) / span : 0.5;
-    slider.value = String(Math.round(exact * Number(slider.max)));
-    typed = {value: clamped, text: String(Number(clamped.toPrecision(6))), fraction: exact, slider: slider.value, key: key()};
-    input.value = typed.text;
-    apply();
-  }
-  function show(axis, low, high) {
-    range = {axis, low, high};
-    stepSize = niceSectionStep(high - low);
-    const value = tidy(coordinate());
-    label = axis + ' = ' + formatDisplayNumber(value) + ' mm';
-    name.textContent = axis + ' =';
-    input.min = String(Number(low.toPrecision(6)));
-    input.max = String(Number(high.toPrecision(6)));
-    input.step = String(stepSize);
-    input.title = formatDisplayNumber(tidy(low)) + ' ~ ' + formatDisplayNumber(tidy(high)) + ' mm (증감 ' + formatDisplayNumber(stepSize) + ' mm)';
-    if (document.activeElement !== input) input.value = valid() ? typed.text : String(Number(value.toPrecision(4)));
-    slider.setAttribute('aria-valuetext', label);
-    return label;
-  }
-  input.addEventListener('change', () => commitValue(input.valueAsNumber));
-  input.addEventListener('keydown', event => {
-    if (event.key === 'Escape' && range) { input.blur(); show(range.axis, range.low, range.high); }
-    else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && range) {
-      event.preventDefault();
-      const current = Number.isFinite(input.valueAsNumber) ? input.valueAsNumber : coordinate();
-      commitValue(current + (event.key === 'ArrowUp' ? stepSize : -stepSize));
-    }
-    event.stopPropagation();  // keep CAD shortcuts (Esc, H, digits) out of the field
-  });
-  return {fraction, show, label: () => label};
-}
-
-export function formatArea(mm2) {
-  if (!Number.isFinite(mm2)) return '—';
-  const magnitude = Math.abs(mm2);
-  if (magnitude === 0) return '0 mm²';
-  if (magnitude >= 1e6) return `${formatDisplayNumber(mm2 / 1e6)} m²`;
-  if (magnitude >= 1e4) return `${formatDisplayNumber(mm2 / 100)} cm²`;
-  if (magnitude >= 0.01) return `${formatDisplayNumber(mm2)} mm²`;
-  return `${formatDisplayNumber(mm2 * 1e6)} µm²`;
-}
-
-export function formatVolume(mm3) {
-  if (!Number.isFinite(mm3)) return '—';
-  const magnitude = Math.abs(mm3);
-  if (magnitude === 0) return '0 mm³';
-  if (magnitude >= 1e9) return `${formatDisplayNumber(mm3 / 1e9)} m³`;
-  if (magnitude >= 1e6) return `${formatDisplayNumber(mm3 / 1e6)} L`;
-  if (magnitude >= 1e4) return `${formatDisplayNumber(mm3 / 1e3)} cm³`;
-  if (magnitude >= 0.001) return `${formatDisplayNumber(mm3)} mm³`;
-  return `${formatDisplayNumber(mm3 * 1e9)} µm³`;
-}
-
-export function formatFlowRate(mlMin) {
-  if (!Number.isFinite(mlMin)) return '—';
-  const magnitude = Math.abs(mlMin);
-  if (magnitude === 0) return '0 mL/min';
-  if (magnitude >= 6e6) return `${formatDisplayNumber(mlMin / 6e7)} m³/s`;
-  if (magnitude >= 1e3) return `${formatDisplayNumber(mlMin / 1e3)} L/min`;
-  if (magnitude >= 0.01) return `${formatDisplayNumber(mlMin)} mL/min`;
-  return `${formatDisplayNumber(mlMin * 1e3)} µL/min`;
-}
-function roundMm(value) {
-  const rounded = Math.round(value * 1000) / 1000;
-  return rounded === 0 ? 0 : rounded;
-}
-
-const positiveAngle = (angle) => ((angle % FULL_TURN) + FULL_TURN) % FULL_TURN;
-const polarPoint = (x, y, radius, angle) => [x + radius * Math.cos(angle), y + radius * Math.sin(angle)];
-
-function arcPoint(arc, t) {
-  const angle = arc.startAngle + t * arc.sweep;
-  return [arc.x + (arc.radius ?? arc.rx) * Math.cos(angle), arc.y + (arc.radius ?? arc.ry) * Math.sin(angle)];
-}
-
-function arcThrough(start, through, end) {
-  const [a, b] = subtract(through, start), [c, d] = subtract(end, start);
-  const divisor = 2 * (a * d - b * c);
-  if (Math.abs(divisor) <= 1e-9 * Math.hypot(a, b) * Math.hypot(c, d)) return null;
-  const first = a * a + b * b, second = c * c + d * d;
-  const offset = [(d * first - b * second) / divisor, (a * second - c * first) / divisor];
-  const [x, y] = offset.map((value, axis) => start[axis] + value);
-  const startAngle = Math.atan2(-offset[1], -offset[0]);
-  const toThrough = positiveAngle(Math.atan2(through[1] - y, through[0] - x) - startAngle);
-  const toEnd = positiveAngle(Math.atan2(end[1] - y, end[0] - x) - startAngle);
-  return {kind: 'arc', x, y, radius: Math.hypot(...offset), startAngle,
-    sweep: toThrough < toEnd ? toEnd : toEnd - FULL_TURN};
-}
-
-function tangentArc(start, direction, end) {
-  const delta = subtract(end, start), normal = [-direction[1], direction[0]];
-  const height = delta[0] * normal[0] + delta[1] * normal[1];
-  if (Math.abs(height) < 1e-8) return null;
-  const distance = (delta[0] ** 2 + delta[1] ** 2) / (2 * height);
-  const [x, y] = start.map((value, axis) => value + distance * normal[axis]);
-  const startAngle = Math.atan2(start[1] - y, start[0] - x);
-  const endAngle = Math.atan2(end[1] - y, end[0] - x);
-  const sense = Math.sign(distance);
-  return {kind: 'arc', x, y, radius: Math.abs(distance), startAngle,
-    sweep: sense * positiveAngle(sense * (endAngle - startAngle))};
-}
-
-function curveEnds(entity) {
-  if (entity.kind === 'line') return [[entity.x1, entity.y1], [entity.x2, entity.y2]];
-  if (OPEN_ARCS.has(entity.kind)) return [arcPoint(entity, 0), arcPoint(entity, 1)];
-  return [];
-}
-
-function outwardTangent(entity, endpoint) {
-  if (entity.kind === 'line') {
-    const ends = curveEnds(entity);
-    return unit(subtract(ends[endpoint], ends[1 - endpoint]));
-  }
-  const angle = entity.startAngle + endpoint * entity.sweep;
-  const sense = Math.sign(entity.sweep) * (endpoint ? 1 : -1);
-  return [-sense * Math.sin(angle), sense * Math.cos(angle)];
-}
-
-function sketchOutline(entity) {
-  const {kind, x, y, x1, y1, x2, y2, width, length, radius, rx, ry} = entity;
-  if (kind === 'point') return [[x, y]];
-  if (kind === 'line') return [[x1, y1], [x2, y2]];
-  if (kind === 'rectangle') return [[x, y], [x + width, y], [x + width, y + length], [x, y + length]];
-  if (OPEN_ARCS.has(kind)) {
-    const divisions = Math.max(4, Math.ceil(64 * Math.abs(entity.sweep) / FULL_TURN));
-    return Array.from({length: divisions + 1}, (_, i) => arcPoint(entity, i / divisions));
-  }
-  return Array.from({length: 64}, (_, i) => {
-    const angle = i * Math.PI / 32;
-    return [x + Math.cos(angle) * (radius ?? rx), y + Math.sin(angle) * (radius ?? ry)];
-  });
-}
-
-function sketchEntity(kind, start, end) {
-  const [x, y] = start, [u, v] = end;
-  if (kind === 'point') return {kind, x: u, y: v};
-  if (kind === 'line') return {kind, x1: x, y1: y, x2: u, y2: v};
-  const width = Math.abs(x - u), length = Math.abs(y - v);
-  if (kind === 'rectangle') return {kind, x: Math.min(x, u), y: Math.min(y, v), width, length};
-  if (kind === 'circle') return {kind, x, y, radius: Math.hypot(width, length)};
-  return {kind, x, y, rx: width, ry: length};
-}
-
-function drawable(entity) {
-  if (!entity) return false;
-  const {kind, x1, y1, x2, y2, width, length, radius, rx, ry} = entity;
-  if (kind === 'point') return true;
-  if (kind === 'line') return Math.hypot(x2 - x1, y2 - y1) > 0;
-  if (kind === 'rectangle') return width > 0 && length > 0;
-  if (kind === 'circle') return radius > 0;
-  if (kind === 'arc') return radius >= 0.0001 && radius <= 1_000_000 &&
-    Math.abs(entity.sweep) >= 1e-8 && Math.abs(entity.sweep) < FULL_TURN - 1e-8;
-  return rx > 0 && ry > 0;
-}
-
-function sketchDimensions(entity) {
-  const {kind, x, y, x1, y1, x2, y2, width, length, radius, rx, ry} = entity;
-  const mm = formatDisplayNumber;
-  if (kind === 'point') return 'X ' + mm(x) + ' · Y ' + mm(y) + ' mm';
-  if (kind === 'line') return `길이 ${mm(Math.hypot(x2 - x1, y2 - y1))} mm · ${mm(Math.atan2(y2 - y1, x2 - x1) / RAD)}°`;
-  if (kind === 'rectangle') return mm(width) + ' × ' + mm(length) + ' mm';
-  if (kind === 'circle') return 'R ' + mm(radius) + ' mm';
-  if (kind === 'arc') return `R ${mm(radius)} mm · ${mm(Math.abs(entity.sweep) / RAD)}°`;
-  return 'Rx ' + mm(rx) + ' · Ry ' + mm(ry) + ' mm';
-}
-
-function precisionDimensions(entity) {
-  if (!entity) return [];
-  const {kind, x, y, x1, y1, x2, y2, width, length, radius, rx, ry} = entity;
-  const distance = (value) => ({value, min: 0.0001, max: 1_000_000});
-  if (kind === 'point') return [{label: 'X 위치 (mm)', value: x}, {label: 'Y 위치 (mm)', value: y}];
-  if (kind === 'line') return [
-    {label: '길이 (mm)', ...distance(Math.hypot(x2 - x1, y2 - y1))},
-    {label: '각도 (°)', value: Math.atan2(y2 - y1, x2 - x1) / RAD, angular: true},
-  ];
-  if (kind === 'rectangle') return [{label: '폭 (mm)', ...distance(width)}, {label: '높이 (mm)', ...distance(length)}];
-  if (kind === 'ellipse') return [{label: 'X 반지름 (mm)', ...distance(rx)}, {label: 'Y 반지름 (mm)', ...distance(ry)}];
-  if (kind === 'arc') return [
-    {label: '반지름 (mm)', ...distance(radius)},
-    {label: '중심각 (°)', value: Math.abs(entity.sweep) / RAD, min: 0.000001, max: 359.999999, angular: true},
-  ];
-  return [{label: '반지름 (mm)', ...distance(radius)}];
-}
-
-function preciseEntity(gesture, values) {
-  const {entity, start, point} = gesture;
-  const [first, second] = values;
-  if (entity.kind === 'point') return sketchEntity('point', start, values);
-  if (entity.kind === 'line') return sketchEntity('line', start, polarPoint(...start, first, second * RAD));
-  if (entity.kind === 'arc') {
-    const anchor = arcPoint(entity, 0);
-    const [x, y] = polarPoint(...anchor, -first, entity.startAngle);
-    return {...entity, x, y, radius: first, sweep: Math.sign(entity.sweep) * second * RAD};
-  }
-  if (entity.kind === 'circle') return {...entity, radius: first};
-  const next = values.map((value, axis) => start[axis] + (point[axis] < start[axis] ? -value : value));
-  const result = sketchEntity(entity.kind, start, next);
-  if (entity.kind === 'rectangle') return {...result, width: first, length: second};
-  return {...result, rx: first, ry: second};
-}
-
-function nearestSegment(point, a, b) {
-  const dx = b[0] - a[0], dy = b[1] - a[1];
-  const length2 = dx * dx + dy * dy;
-  const t = length2 > 0 ? clamp(((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / length2, 0, 1) : 0;
-  return {t, distance: Math.hypot(point[0] - (a[0] + t * dx), point[1] - (a[1] + t * dy))};
-}
-
-function closestCurvePoint(curve, point) {
-  if (curve.kind === 'line') {
-    const [a, b] = curveEnds(curve);
-    const {t} = nearestSegment(point, a, b);
-    return a.map((value, axis) => value + (b[axis] - value) * t);
-  }
-  if (curve.kind === 'circle' || curve.kind === 'ellipse' || OPEN_ARCS.has(curve.kind)) {
-    const {x, y, radius, startAngle, sweep} = curve;
-    const rx = radius ?? curve.rx, ry = radius ?? curve.ry;
-    const angle = Math.atan2((point[1] - y) / ry, (point[0] - x) / rx);
-    if (OPEN_ARCS.has(curve.kind)) {
-      const sense = Math.sign(sweep);
-      if (positiveAngle(sense * (angle - startAngle)) > Math.abs(sweep)) {
-        const [a, b] = curveEnds(curve);
-        return Math.hypot(...subtract(point, a)) < Math.hypot(...subtract(point, b)) ? a : b;
-      }
-    }
-    return [x + rx * Math.cos(angle), y + ry * Math.sin(angle)];
-  }
-  if (curve.kind === 'rectangle') {
-    const outline = sketchOutline(curve);
-    let best, distance = Infinity;
-    for (const [index, a] of outline.entries()) {
-      const b = outline[(index + 1) % outline.length];
-      const hit = nearestSegment(point, a, b);
-      if (hit.distance < distance) {
-        distance = hit.distance;
-        best = a.map((value, axis) => value + (b[axis] - value) * hit.t);
-      }
-    }
-    return best;
-  }
-  return null;
-}
-
-function collectIntersections(segments) {
-  const points = new Map();
-  for (const {entityId, curve} of segments ?? []) {
-    for (const point of curveEnds(curve)) {
-      const key = point.map((coordinate) => Math.round(coordinate / 1e-7)).join(',');
-      const match = points.get(key);
-      if (match) match.entities.add(entityId);
-      else points.set(key, {point, entities: new Set([entityId])});
-    }
-  }
-  return [...points.values()].filter(({entities}) => entities.size > 1);
-}
-
-function footprint(positions, plane) {
-  const triangles = [];
-  for (let i = 0; i < positions.length; i += 9) {
-    const points = [i, i + 3, i + 6].map((offset) => {
-      const relative = subtract(positions.slice(offset, offset + 3), plane.origin);
-      return [dot(relative, plane.x), dot(relative, plane.y)];
-    });
-    const [xs, ys] = [0, 1].map((axis) => points.map((point) => point[axis]));
-    const bounds = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-    if (bounds[2] > bounds[0] && bounds[3] > bounds[1]) triangles.push({points, bounds});
-  }
-  return triangles.sort((first, second) => first.bounds[0] - second.bounds[0]);
-}
-
-function triangleOverlap(a, b) {
-  for (const triangle of [a, b]) {
-    for (let i = 0; i < 3; i++) {
-      const p = triangle[i], q = triangle[(i + 1) % 3];
-      const [x, y] = [q[1] - p[1], p[0] - q[0]];
-      const limit = 1e-8 * Math.hypot(x, y);
-      const samples = (points) => points.map((point) => x * (point[0] - p[0]) + y * (point[1] - p[1]));
-      const first = samples(a), second = samples(b);
-      if (Math.min(Math.max(...first), Math.max(...second)) - Math.max(Math.min(...first), Math.min(...second)) <= limit) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-function footprintsOverlap(first, second) {
-  for (const a of first) {
-    for (const b of second) {
-      if (b.bounds[0] >= a.bounds[2]) break;
-      if (b.bounds[2] <= a.bounds[0] || b.bounds[3] <= a.bounds[1] || b.bounds[1] >= a.bounds[3]) continue;
-      if (triangleOverlap(a.points, b.points)) return true;
-    }
-  }
-  return false;
-}
-
-function resizeSketch(hit, start, next) {
-  const {entity, corner, side} = hit;
-  const {kind, x, y, x1, y1, x2, y2, width, length, rx, ry} = entity;
-  const [u, v] = next;
-  if (kind === 'point') return {...entity, x: u, y: v};
-  if (kind === 'line') {
-    if (corner === 0) return {...entity, x1: u, y1: v};
-    if (corner === 1) return {...entity, x2: u, y2: v};
-    const [du, dv] = [u - start[0], v - start[1]];
-    return {...entity, x1: x1 + du, y1: y1 + dv, x2: x2 + du, y2: y2 + dv};
-  }
-  if (kind === 'circle' || kind === 'arc') return {...entity, radius: Math.hypot(u - x, v - y)};
-  if (kind === 'ellipse' || kind === 'ellipseArc') return Math.abs((start[0] - x) / rx) >= Math.abs((start[1] - y) / ry)
-    ? {...entity, rx: Math.abs(u - x)} : {...entity, ry: Math.abs(v - y)};
-  const outline = sketchOutline(entity);
-  if (corner !== null) return {...entity, ...sketchEntity('rectangle', outline[(corner + 2) % 4], [u, v])};
-  const opposite = [x + width, y + length];
-  if (side === 0) return {...entity, ...sketchEntity('rectangle', [x, v], opposite)};
-  if (side === 1) return {...entity, ...sketchEntity('rectangle', [x, y], [u, opposite[1]])};
-  if (side === 2) return {...entity, ...sketchEntity('rectangle', [x, y], [opposite[0], v])};
-  return {...entity, ...sketchEntity('rectangle', [u, y], opposite)};
-}
-
-function translatedSketch(entity, [dx, dy]) {
-  if (entity.kind === 'line') {
-    return {...entity, x1: entity.x1 + dx, y1: entity.y1 + dy, x2: entity.x2 + dx, y2: entity.y2 + dy};
-  }
-  return {...entity, x: entity.x + dx, y: entity.y + dy};
-}
+const MAJOR_EVERY = 5;
 
 const VERTEX = `
 attribute vec3 aPosition;
@@ -507,8 +140,23 @@ function linkProgram(gl) {
   return program;
 }
 
-function uploadMesh(gl, mesh) {
-  if (!mesh?.faces.length) return null;
+export function parseBinaryPayload(buffer) {
+  const view = new DataView(buffer);
+  const metaLen = view.getUint32(0, true);
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, metaLen)));
+  const dataOffset = 4 + metaLen + ((-metaLen) & 3);
+  return {meta, buffer, dataOffset};
+}
+
+function uploadMesh(gl, mesh, reuse = null) {
+  if (!mesh?.faces.length) {
+    if (reuse) {
+      gl.deleteBuffer(reuse.faces);
+      if (reuse.colors) gl.deleteBuffer(reuse.colors);
+      gl.deleteBuffer(reuse.edges);
+    }
+    return null;
+  }
   const totalFloats = mesh.faces.reduce((count, face) => count + face.positions.length * 2, 0);
   const vertices = new Float32Array(totalFloats);
   const hasVertexColors = mesh.faces.some((face) => face.colors);
@@ -520,16 +168,32 @@ function uploadMesh(gl, mesh) {
     const firstVertex = offset / 6;
     ranges.set(face.id, [firstVertex, coordinates.length / 3]);
     if (colors && face.colors) colors.set(face.colors, firstVertex * 3);
+    const fn = face.flatNormal;
+    if (fn) {
+      const nx = fn[0], ny = fn[1], nz = fn[2];
+      for (let j = 0; j < coordinates.length; j += 3) {
+        vertices[offset] = coordinates[j];
+        vertices[offset + 1] = coordinates[j + 1];
+        vertices[offset + 2] = coordinates[j + 2];
+        vertices[offset + 3] = nx;
+        vertices[offset + 4] = ny;
+        vertices[offset + 5] = nz;
+        offset += 6;
+      }
+      continue;
+    }
     for (let i = 0; i < coordinates.length; i += 9) {
-      const ab = [coordinates[i + 3] - coordinates[i], coordinates[i + 4] - coordinates[i + 1], coordinates[i + 5] - coordinates[i + 2]];
-      const ac = [coordinates[i + 6] - coordinates[i], coordinates[i + 7] - coordinates[i + 1], coordinates[i + 8] - coordinates[i + 2]];
-      const normal = [
-        ab[1] * ac[2] - ab[2] * ac[1],
-        ab[2] * ac[0] - ab[0] * ac[2],
-        ab[0] * ac[1] - ab[1] * ac[0],
-      ];
-      const length = Math.hypot(normal[0], normal[1], normal[2]) || 1;
-      const nx = normal[0] / length, ny = normal[1] / length, nz = normal[2] / length;
+      const abx = coordinates[i + 3] - coordinates[i];
+      const aby = coordinates[i + 4] - coordinates[i + 1];
+      const abz = coordinates[i + 5] - coordinates[i + 2];
+      const acx = coordinates[i + 6] - coordinates[i];
+      const acy = coordinates[i + 7] - coordinates[i + 1];
+      const acz = coordinates[i + 8] - coordinates[i + 2];
+      const cx = aby * acz - abz * acy;
+      const cy = abz * acx - abx * acz;
+      const cz = abx * acy - aby * acx;
+      const length = Math.hypot(cx, cy, cz) || 1;
+      const nx = cx / length, ny = cy / length, nz = cz / length;
       for (let j = i; j < i + 9; j += 3) {
         vertices[offset] = coordinates[j];
         vertices[offset + 1] = coordinates[j + 1];
@@ -541,46 +205,29 @@ function uploadMesh(gl, mesh) {
       }
     }
   }
-  const edges = wireCoordinates(mesh);
-  function buffer(data) {
-    const result = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, result);
-    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
-    return result;
+  const edgeArray = mesh.edgePositions instanceof Float32Array
+    ? mesh.edgePositions
+    : new Float32Array(wireCoordinates(mesh));
+  const usage = reuse ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW;
+  function writeBuffer(existing, data) {
+    const target = existing || gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, target);
+    gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    return target;
+  }
+  let colorBuf = reuse?.colors || null;
+  if (colors) {
+    colorBuf = writeBuffer(colorBuf, colors);
+  } else if (colorBuf) {
+    gl.deleteBuffer(colorBuf);
+    colorBuf = null;
   }
   return {
     mesh, ranges,
-    faces: buffer(vertices), faceCount: vertices.length / 6,
-    colors: colors ? buffer(colors) : null,
-    edges: buffer(new Float32Array(edges)), edgeCount: edges.length / 3,
+    faces: writeBuffer(reuse?.faces || null, vertices), faceCount: vertices.length / 6,
+    colors: colorBuf,
+    edges: writeBuffer(reuse?.edges || null, edgeArray), edgeCount: edgeArray.length / 3,
   };
-}
-
-// Smallest 1-2-5 step (…, 0.5, 1, 2, 5, 10, …) at or above `target`.
-export function niceStep(target) {
-  const magnitude = 10 ** Math.floor(Math.log10(target));
-  const candidates = [1, 2, 5, 10];
-  return magnitude * candidates.find((factor) => target <= factor * magnitude * (1 + 1e-9));
-}
-
-function gridSpacing(scale) {
-  return niceStep(scale / 9);
-}
-
-// Drawing and dragging land on round values: the step is about
-// SNAP_INCREMENT_PX on screen, so zooming in gives finer increments.
-const SNAP_INCREMENT_PX = 8;
-const MAJOR_EVERY = 5;
-export function snapIncrement(pixelsPerMm) {
-  return pixelsPerMm > 0 ? niceStep(SNAP_INCREMENT_PX / pixelsPerMm) : 0;
-}
-
-export function roundToIncrement(value, increment) {
-  if (!(increment > 0)) return value;
-  // Rounding through the step's own decimals avoids 0.30000000000000004.
-  const decimals = Math.max(0, -Math.floor(Math.log10(increment)) + 1);
-  const rounded = Number((Math.round(value / increment) * increment).toFixed(decimals));
-  return rounded === 0 ? 0 : rounded;
 }
 
 function circularOutline(x, y, z, radius) {
@@ -3347,48 +2994,6 @@ export function createViewport(canvas, {
     }
   }
 
-  function paintPublicationColorbars(context, legends, sceneWidth, height, top) {
-    legends.forEach((legend, index) => {
-      const x = sceneWidth + 12 + index * 110;
-      const barTop = top + 31, barHeight = Math.max(24, height - top - 70);
-      const bottom = barTop + barHeight;
-      const span = legend.high - legend.low;
-      context.textAlign = 'left';
-      context.fillStyle = '#111';
-      context.font = '600 12px Arial, sans-serif';
-      context.fillText(legend.publicationTitle || legend.title, x, barTop - 13, 100);
-      const gradient = context.createLinearGradient(0, bottom, 0, barTop);
-      legend.colors.forEach((color, i) => gradient.addColorStop(i / (legend.colors.length - 1), color));
-      context.fillStyle = legend.flat || gradient;
-      context.fillRect(x, barTop, 14, barHeight);
-      context.strokeStyle = '#222';
-      context.lineWidth = 0.75;
-      context.strokeRect(x, barTop, 14, barHeight);
-      context.fillStyle = '#111';
-      context.font = '12px Arial, sans-serif';
-      const tick = (value, fraction, prefix = '') => {
-        const y = bottom - fraction * barHeight;
-        context.beginPath();
-        context.moveTo(x + 14, y);
-        context.lineTo(x + 19, y);
-        context.stroke();
-        context.fillText(prefix + formatDisplayNumber(value), x + 23, y, 72);
-      };
-      if (span > 0 && Number.isFinite(span)) {
-        tick(legend.low, 0, legend.min.startsWith('≤') ? '≤ ' : '');
-        const step = niceStep(span / 5);
-        const first = Math.ceil(legend.low / step);
-        for (let i = 0; i < 6; i++) {
-          const value = (first + i) * step;
-          const fraction = (value - legend.low) / span;
-          if (fraction <= 0.07 || fraction >= 0.93) continue;
-          tick(value, fraction);
-        }
-        tick(legend.high, 1, legend.max.startsWith('≥') ? '≥ ' : '');
-      } else tick(legend.low, 0.5);
-    });
-  }
-
   async function savePublication(view, details, requestedScale, palette, includeDetails, save) {
     if (gl.isContextLost()) throw new Error('3D 보기를 다시 열고 캡처해 주세요.');
     const model = palette === 'viridis' ? publicationModel?.(palette) : null;
@@ -3427,7 +3032,7 @@ export function createViewport(canvas, {
     context.putImageData(image, 0, Math.round(header * factor));
     context.scale(factor, factor);
     paintCaptureLabels(context, view.width, header + view.height, {...details, legends: [],
-      inletDirection: includeDetails ? details.inletDirection : null}, conditions, {publication: true, showHeader: includeDetails});
+      inletDirection: includeDetails ? details.inletDirection : null}, conditions, view, captureName, {publication: true, showHeader: includeDetails});
     paintPublicationColorbars(context, legends, view.width, totalHeight, header);
     const blob = await new Promise(resolve => output.toBlob(resolve, 'image/png'));
     if (!blob) throw new Error('PNG 파일을 만들 수 없습니다.');
@@ -3435,103 +3040,6 @@ export function createViewport(canvas, {
     return factor < requestedScale - 0.005
       ? requestedScale + '×에서 ' + formatDisplayNumber(factor) + '×로 줄여 저장했습니다.'
       : output.width + ' × ' + output.height + ' px PNG를 저장합니다.';
-  }
-
-  function paintCaptureLabels(context, width, bottom, details, lines, {publication = false, showHeader = true} = {}) {
-    const margin = 14;
-    const contentWidth = width - 2 * margin;
-    context.textAlign = 'left';
-    context.textBaseline = 'middle';
-    context.fillStyle = publication ? '#111' : '#eef5fc';
-    context.font = '600 16px system-ui, sans-serif';
-    const view = camera();
-    const direction = details.inletDirection;
-    const dx = direction ? dot(direction, view.right) : 0;
-    const dy = direction ? -dot(direction, view.up) : 0;
-    const projected = Math.hypot(dx, dy);
-    const showInlet = direction && projected > 0 && projected >= 0.25 * Math.hypot(...direction);
-    const titleWidth = contentWidth - (showInlet ? 103 : 0);
-    if (showHeader) context.fillText(details.title || captureName, margin, 20, titleWidth);
-    context.font = '13px system-ui, sans-serif';
-    context.fillStyle = publication ? '#111' : '#bfd1df';
-    lines.forEach((line, index) => context.fillText(line, margin, 42 + 19 * index, titleWidth));
-    if (showInlet) paintCaptureInlet(context, width - 61, 25, Math.atan2(dy, dx), publication);
-    const legends = details.legends ?? [];
-    legends.forEach((legend, index) => {
-      const top = bottom + 57 * index;
-      context.textAlign = 'left';
-      context.fillStyle = '#bfd1df';
-      context.fillText(legend.title, margin, top + 10, contentWidth);
-      const gradient = context.createLinearGradient(margin, 0, width - margin, 0);
-      legend.colors.forEach((color, stop) => gradient.addColorStop(stop / (legend.colors.length - 1), color));
-      context.fillStyle = legend.flat || gradient;
-      context.fillRect(margin, top + 21, contentWidth, 10);
-      context.fillStyle = '#eef5fc';
-      context.fillText(legend.min, margin, top + 44, contentWidth / 2);
-      context.textAlign = 'right';
-      context.fillText(legend.max, width - margin, top + 44, contentWidth / 2);
-      const span = legend.high - legend.low;
-      if (!Number.isFinite(span) || span <= 0) return;
-      const step = niceStep(span / (contentWidth < 400 ? 3 : 5));
-      if (!Number.isFinite(step) || step <= 0) return;
-      const first = Math.ceil(legend.low / step) * step;
-      const leftGap = context.measureText(legend.min).width + 6;
-      const rightLimit = contentWidth - context.measureText(legend.max).width - 6;
-      context.textAlign = 'center';
-      context.strokeStyle = '#d8e7f4';
-      context.lineWidth = 1;
-      for (let i = 0; i <= 5; i++) {
-        const value = first + i * step;
-        if (value >= legend.high) break;
-        const label = formatDisplayNumber(value);
-        const offset = (value - legend.low) / span * contentWidth;
-        const half = context.measureText(label).width / 2;
-        if (offset - half < leftGap || offset + half > rightLimit) continue;
-        const x = margin + offset;
-        context.beginPath();
-        context.moveTo(x, top + 31);
-        context.lineTo(x, top + 36);
-        context.stroke();
-        context.fillText(label, x, top + 44);
-      }
-    });
-
-    const mmPerPixel = 2 * view.span[0] / view.width;
-    const distance = niceStep(mmPerPixel * Math.min(96, contentWidth / 5));
-    // Orthographic scale is measured in the plane of the screen.
-    const length = distance / mmPerPixel;
-    const y = bottom + 57 * legends.length + 16;
-    context.strokeStyle = publication ? '#111' : '#d8e7f4';
-    context.lineWidth = 1.5;
-    context.beginPath();
-    context.moveTo(margin, y - 4);
-    context.lineTo(margin, y);
-    context.lineTo(margin + length, y);
-    context.lineTo(margin + length, y - 4);
-    context.stroke();
-    context.fillStyle = publication ? '#111' : '#eef5fc';
-    context.textAlign = 'left';
-    context.fillText(captureLength(distance), margin + length + 8, y, Math.max(18, contentWidth - length - 8));
-  }
-
-  function paintCaptureInlet(context, x, y, angle, publication) {
-    context.save();
-    context.translate(x, y);
-    context.rotate(angle);
-    context.strokeStyle = publication ? '#111' : '#eef5fc';
-    context.lineWidth = 2;
-    context.beginPath();
-    context.moveTo(-17, 0);
-    context.lineTo(17, 0);
-    context.moveTo(8, -6);
-    context.lineTo(17, 0);
-    context.lineTo(8, 6);
-    context.stroke();
-    context.restore();
-    context.font = '12px system-ui, sans-serif';
-    context.textAlign = 'center';
-    context.fillStyle = publication ? '#111' : '#eef5fc';
-    context.fillText('입구 유동 방향', x, y + 23);
   }
 
   let syncCaptureButton;
@@ -3609,7 +3117,7 @@ export function createViewport(canvas, {
           context.fillStyle = style.color;
           context.fillText(label.textContent, rect.x + rect.width / 2 - viewport.x, header + rect.y + rect.height / 2 - viewport.y);
         }
-        paintCaptureLabels(context, viewport.width, header + viewport.height, details, lines);
+        paintCaptureLabels(context, viewport.width, header + viewport.height, details, lines, camera(), captureName);
         const blob = await new Promise(resolve => output.toBlob(resolve, 'image/png'));
         if (!blob) throw new Error('PNG 파일을 만들 수 없습니다.');
         const link = document.createElement('a');
@@ -3632,6 +3140,17 @@ export function createViewport(canvas, {
   }
 
   return {
+    projectPoint(point) { return project(camera(), point); },
+    relativeCamera() {
+      return {basis, name, zoom:scale/fittedScale, offset:pan.map(v=>v/fittedScale),
+        shift:center.map((v,i)=>(v-modelCenter[i])/fittedScale)};
+    },
+    applyRelativeCamera(state) {
+      basis=state.basis; name=state.name; scale=fittedScale*state.zoom;
+      pan=state.offset.map(v=>v*fittedScale);
+      center=state.shift.map((v,i)=>modelCenter[i]+v*fittedScale);
+      schedule();
+    },
     fit, goToOrigin, setView, setPreview, setDomainSubtractPreview, viewSketchPlane, setSection, cancelInteraction, captureTo,
     setWireframeOpacity(alpha) {
       wireframeOpacity = clamp(Number(alpha), 0, 1);
@@ -3655,12 +3174,7 @@ export function createViewport(canvas, {
         }
       }
       for (const layer of ['part', 'domain']) {
-        if (shapes[layer]) {
-          gl.deleteBuffer(shapes[layer].faces);
-          if (shapes[layer].colors) gl.deleteBuffer(shapes[layer].colors);
-          gl.deleteBuffer(shapes[layer].edges);
-        }
-        shapes[layer] = uploadMesh(gl, model?.[layer]);
+        shapes[layer] = uploadMesh(gl, model?.[layer], shapes[layer]);
       }
       syncCaptureButton?.();
       if (!shapes[focus] && focus !== 'both') focus = shapes.part ? 'part' : shapes.domain ? 'domain' : 'part';

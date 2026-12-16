@@ -328,3 +328,5 @@ input[type="number"], select { min-width: 0; width: 100%; padding: 7px 6px; bord
   .view-actions button { min-height: 28px; }
   .viewport { min-height: 330px; }
 }
+
+#cad-save + #cad-status { margin-left: 0; }

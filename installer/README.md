@@ -1,6 +1,6 @@
 # FlowForm Windows 설치 파일과 업데이트 채널
 
-설치 파일은 Windows 10 (빌드 19041 이상) 또는 Windows 11 x64에서 사용자 단위로 설치합니다. Python, Open CASCADE, Gmsh와 Windows 앱 구성이 포함됩니다. WebView2가 없는 PC에서는 설치 프로그램이 Microsoft 부트스트래퍼를 실행합니다. CFD용 OpenFOAM v14는 시작 메뉴의 **FlowForm - OpenFOAM setup**에서 Ubuntu 24.04 WSL에 설치합니다. WSL이 없는 PC에서는 관리자 터미널에서 wsl --install --no-distribution을 실행하고 Windows가 요청하면 재시작합니다. NVIDIA GPU 압력 가속에는 해당 Ubuntu 환경에서 별도 cuDSS 모듈 빌드가 필요합니다. 설치판 데이터는 %LOCALAPPDATA%\FlowFormInstalled에 보관됩니다.
+설치 파일은 Windows 10 (빌드 19041 이상) 또는 Windows 11 x64에서 사용자 단위로 설치합니다. Python, Open CASCADE, Gmsh와 Windows 앱 구성이 포함됩니다. WebView2가 없는 PC에서는 설치 프로그램이 Microsoft 부트스트래퍼를 실행합니다. CFD용 OpenFOAM v14는 시작 메뉴의 **FlowForm - OpenFOAM setup**에서 Ubuntu 24.04 WSL에 설치합니다. 온라인 통합판은 아래 절차에 따라 WSL과 지원되는 GPU 압력 모듈을 준비합니다. 설치판 데이터는 %LOCALAPPDATA%\FlowFormInstalled에 보관됩니다.
 
 설치판의 CFD 상단 실행 환경 상태를 열면 **새로고침 아이콘**으로 메쉬·솔버를 다시 확인할 수 있습니다. OpenFOAM이나 지원되는 CUDA 압력 가속이 빠져 있으면 같은 창에서 설치 도우미를 실행할 수 있습니다. 내장 Gmsh가 빠졌으면 복구용 설치판을 다시 받으세요. 설치 중 WSL 배포판 설정이 바뀌면 FlowForm을 완전히 닫았다가 다시 열어 적용합니다.
 
@@ -10,9 +10,9 @@
 
 ## 공개 통합 설치 파일
 
-`FlowForm-0.10.0-Windows-x64-Setup.exe` 한 파일을 실행합니다. 설치 중 WebView2 또는 WSL2가 필요하면 Microsoft에서 받습니다. 필요한 Windows 구성 요소를 켜고 재시작한 경우 같은 계정으로 로그인하면 자동으로 이어집니다. 가상화가 활성화된 Windows 10(빌드 19041 이상) 또는 Windows 11 x64, 최초 설치 시 인터넷 연결을 사용합니다.
+`FlowForm-0.11.0-Windows-x64-Setup.exe` 한 파일을 실행합니다. 설치 중 WebView2 또는 WSL2가 필요하면 Microsoft에서 받습니다. 필요한 Windows 구성 요소를 켜고 재시작한 경우 같은 계정으로 로그인하면 자동으로 이어집니다. 가상화가 활성화된 Windows 10(빌드 19041 이상) 또는 Windows 11 x64, 최초 설치 시 인터넷 연결을 사용합니다.
 
-Canonical 공식 서버의 Ubuntu 24.04 이미지를 SHA-256으로 확인하고 별도 WSL2 배포판으로 가져옵니다. OpenFOAM Foundation의 공식 저장소에서 v14를 설치합니다. NVIDIA GPU가 감지되고 사용자가 NVIDIA 약관을 확인해 동의하면, 설치 도우미가 고정된 NVIDIA 패키지를 PyPI에서 받고 SHA-256을 확인해 OpenFOAM 압력 모듈을 설치 PC에서 빌드합니다. GPU 검증이 성공하면 GPU 기본값으로 열고, 미설치·실패 시 CPU 계산과 결과 컨투어를 엽니다.
+Canonical 공식 서버의 Ubuntu 24.04 이미지를 SHA-256으로 확인하고 별도 WSL2 배포판으로 가져옵니다. OpenFOAM Foundation의 공식 저장소에서 v14를 설치합니다. NVIDIA GPU가 감지되고 사용자가 NVIDIA 약관을 확인해 동의하면, 설치 도우미가 고정된 NVIDIA 패키지를 PyPI에서 받고 SHA-256을 확인해 OpenFOAM 압력 모듈을 설치 PC에서 빌드합니다. 기본 계산 장치는 CPU입니다. GPU 검증이 성공하면 지원 조건에서 GPU 압력 계산을 선택할 수 있습니다.
 
 공개 통합판 빌드는 위 빌드 명령에 `-OnlineIntegrated`를 추가합니다. 설치 오류는 `%LOCALAPPDATA%\FlowFormInstalled\openfoam-integrated.log`에 기록됩니다. 시작 메뉴의 **FlowForm - OpenFOAM setup**으로 다시 시도할 수 있습니다.
 
@@ -32,7 +32,7 @@ Canonical 공식 서버의 Ubuntu 24.04 이미지를 SHA-256으로 확인하고 
 
 버전 형식은 `주.부.패치`입니다. 호환성을 깨는 변경은 주 버전, 주요 기능 추가와 작업공간 개편은 부 버전, 작은 수정은 패치 버전으로 구분합니다. 공개 버전은 중복 사용하지 않습니다.
 
-통합 설치판 버전은 `0.10.0`입니다. GitHub 태그는 `v0.10.0`, 설치 파일은 `FlowForm-0.10.0-Windows-x64-Setup.exe`, 소스 파일은 `FlowForm-0.10.0-Source.zip`입니다. 연구실용 오프라인 통합 설치 파일은 0.4.4에서 다시 빌드하지 않았습니다.
+통합 설치판 버전은 `0.11.0`입니다. GitHub 태그는 `v0.11.0`, 설치 파일은 `FlowForm-0.11.0-Windows-x64-Setup.exe`, 소스 파일은 `FlowForm-0.11.0-Source.zip`입니다. 연구실용 오프라인 통합 설치 파일은 0.4.4에서 다시 빌드하지 않았습니다.
 
 v0.4.3까지는 마지막 화면에서 OpenFOAM 설치 도우미(`setup-openfoam.ps1`)를 선택할 수 있습니다. 통합 설치판은 설치 도우미(`setup-integrated.ps1`)를 자동으로 실행합니다.
 

@@ -26,6 +26,7 @@ const DEFAULT_OVERHEAD = {
 // runs, steps are taken as this much slower than laminar ones.
 const TURBULENT_STEP_FACTOR = 1.4;
 const STEADY_TYPICAL_TURBULENT_ITERATIONS = 300;
+const TRANSIENT_RESTART_OVERHEAD_S = 2;
 const LONG_RUN_S = 3600;
 // Fewest cells across the inlet's short side before the laminar pressure drop
 // is flagged. Measured 2026-11-28 on a 2 × 1 mm × 30 mm air duct (Hex Dominant,
@@ -179,7 +180,9 @@ export function estimateRun(input) {
   meshSizeWarnings(input, cells, result.warnings);
 
   if (mode === 'steady') {
-    const learnedIterations = input.speedStats?.steady_iterations_by_mode?.[speedMode(mode, input.model)]
+    const gdlIterations = input.gdl && !turbulent ? input.speedStats?.steady_iterations_by_mode?.['steady:gdl'] : null;
+    const learnedIterations = gdlIterations
+      ?? input.speedStats?.steady_iterations_by_mode?.[speedMode(mode, input.model)]
       ?? (turbulent ? null : input.speedStats?.steady_iterations);
     const typical = learnedIterations ?? (turbulent ? STEADY_TYPICAL_TURBULENT_ITERATIONS : STEADY_TYPICAL_ITERATIONS);
     Object.assign(result, {
@@ -209,7 +212,8 @@ export function estimateRun(input) {
   }
   Object.assign(result, {deltaT, baseStep, courantStep, steps, limitedBy, courant,
     saves: input.saves, seconds: steps * step.seconds});
-  result.totalSeconds = result.seconds + overhead.seconds;
+  const restartSeconds = (input.restarts > 0 ? input.restarts * TRANSIENT_RESTART_OVERHEAD_S : 0);
+  result.totalSeconds = result.seconds + overhead.seconds + restartSeconds;
 
   if (courant !== null && courant > 1) {
     result.diverges = true;

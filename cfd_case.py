@@ -7,10 +7,16 @@ import math
 import re
 from pathlib import Path
 
+import numpy as np
+
+_PAREN_TRANS = str.maketrans("()", "  ")
+
 PATCHES = frozenset(("inlet", "outlet", "walls"))
 # Added for a GDL porous layer (flow_setup.GDL_PATCHES); the non-conformal
 # coupling also adds nonConformal* patches whose faces exist only at run time.
-GDL_PATCHES = frozenset(("channelCouple", "gdlCouple", "gdlWalls"))
+GDL_PATCHES = frozenset(("channelCouple", "gdlCouple", "gdlCatalyst", "gdlSides"))
+# Runs saved before 2026-12 have one gdlWalls patch instead of gdlCatalyst + gdlSides.
+GDL_PATCHES_READ = GDL_PATCHES | {"gdlWalls"}
 GDL_ZONE = "gdl"
 # surfaceFieldValue function objects of steady runs: name -> patch.
 PRESSURE_MONITORS = {"flowformInletPressure": "inlet", "flowformOutletPressure": "outlet"}
@@ -18,8 +24,6 @@ PRESSURE_MONITORS = {"flowformInletPressure": "inlet", "flowformOutletPressure":
 FLOW_MONITOR = "flowformInletFlow"
 PROBES = "flowformProbes"
 # Share of the last iterations over which the pressure drop's spread is reported.
-BAND_WINDOW = 0.1
-BAND_MIN_ITERATIONS = 50
 SETTLE_TOLERANCE = 1e-4
 PROFILE_FIELDS = ("x_m", "y_m", "z_m", "ux_m_s", "uy_m_s", "uz_m_s", "speed_m_s", "pressure_pa")
 PROFILE_LIMIT = 700
@@ -427,10 +431,11 @@ def write_gdl(case, setup):
     # The slab's channel side gets the thinnest layer.
     if sign > 0:
         couple, grading = "(0 3 2 1)", GDL_GRADING
-        others = "(4 5 6 7) (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5)"
+        catalyst = "(4 5 6 7)"
     else:
         couple, grading = "(4 5 6 7)", 1 / GDL_GRADING
-        others = "(0 3 2 1) (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5)"
+        catalyst = "(0 3 2 1)"
+    sides = "(0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5)"
     (case / "system" / "gdl").mkdir(parents=True, exist_ok=True)
     vertex_list = "\n    ".join(vertices)
     foam_file(case, "system/gdl", "blockMeshDict", "dictionary", f"""convertToMeters 0.001;
@@ -442,7 +447,8 @@ blocks ( hex (0 1 2 3 4 5 6 7) {GDL_ZONE} ({counts[u]} {counts[v]} {counts[axis]
 boundary
 (
     gdlCouple {{ type wall; faces ( {couple} ); }}
-    gdlWalls  {{ type wall; faces ( {others} ); }}
+    gdlCatalyst {{ type wall; faces ( {catalyst} ); }}
+    gdlSides  {{ type wall; faces ( {sides} ); }}
 );
 """)
     plane = block["plane"] / 1000
@@ -740,19 +746,14 @@ def step_responses(times, values, changes):
 
 
 def pressure_drop_stability(history):
-    """How settled the pressure drop is at the end of a steady run.
-
-    band: spread (max - min) over the last 10 % of iterations (at least 50),
-    as a percentage of the final value. settled: the first iteration after
-    which it stays within 1e-4 of the final value.
-    """
+    """Use up to 100 samples for display. Early stop requires the full window."""
     if len(history) < 2:
         return None, None
     steps = sorted(history)
     final = history[steps[-1]]
     if final == 0:
         return None, None
-    window = steps[-max(BAND_MIN_ITERATIONS, math.ceil(BAND_WINDOW * len(steps))):]
+    window = steps[-EARLY_STOP_WINDOW:]
     band = 100 * (max(history[s] for s in window) - min(history[s] for s in window)) / abs(final)
     settled = steps[-1]
     for step in reversed(steps):
@@ -760,6 +761,58 @@ def pressure_drop_stability(history):
             break
         settled = step
     return band, settled
+
+
+EARLY_STOP_MIN_ITERATIONS = 150
+EARLY_STOP_WINDOW = 100
+EARLY_STOP_RESIDUAL_WINDOW = 20
+EARLY_STOP_DP_BAND_PERCENT = 0.01
+EARLY_STOP_LIMITS = {"p": 1e-4, "Ux": 1e-5, "Uy": 1e-5, "Uz": 1e-5, "k": 1e-4, "omega": 1e-4}
+
+
+def should_early_stop(recent_residuals, dp_history, model="laminar"):
+    """Return early-convergence info when steady ΔP and recent residuals are settled."""
+    if len(dp_history) < EARLY_STOP_MIN_ITERATIONS:
+        return None
+    steps = sorted(dp_history)
+    last_step = steps[-1]
+    if last_step < EARLY_STOP_MIN_ITERATIONS:
+        return None
+    window = steps[-EARLY_STOP_WINDOW:]
+    if window[0] != last_step - EARLY_STOP_WINDOW + 1 or any(
+            not math.isfinite(dp_history[i]) for i in window):
+        return None
+    band, _ = pressure_drop_stability(dp_history)
+    if band is None or not math.isfinite(band) or band > EARLY_STOP_DP_BAND_PERCENT:
+        return None
+    tail = recent_residuals[-EARLY_STOP_RESIDUAL_WINDOW:]
+    if len(tail) != EARLY_STOP_RESIDUAL_WINDOW:
+        return None
+    required = ("p", "Ux", "Uy", "Uz") + (("k", "omega") if model == "kOmegaSST" else ())
+    for row in tail:
+        for field in required:
+            value = row.get(field)
+            if not isinstance(value, (int, float)) or not 0 <= value <= EARLY_STOP_LIMITS[field]:
+                return None
+    return {
+        "iteration": last_step,
+        "band_percent": band,
+        "p_residual": max(row["p"] for row in tail),
+    }
+
+
+def effective_steady_iterations(steps, converged=None, band_percent=None, settled_iteration=None, max_iterations=2000):
+    """Effective iterations for steady runtime learning (excludes stalled/oscillating 2,000-step noise)."""
+    if type(steps) is not int or steps <= 0:
+        return None
+    if steps < max_iterations:
+        return steps
+    if (band_percent is not None and band_percent <= EARLY_STOP_DP_BAND_PERCENT
+            and settled_iteration is not None):
+        return min(max_iterations, max(EARLY_STOP_MIN_ITERATIONS, int(settled_iteration) + EARLY_STOP_WINDOW))
+    if converged is True:
+        return steps
+    return None
 
 
 SNAPPY_MESH = "snappyMesh"  # Untouched copy of the snappyHexMesh polyMesh, reused by later runs.
@@ -1083,7 +1136,7 @@ def boundary_patches(path):
     if any(not patches.get(name, (0, 0))[1] for name in ("inlet", "outlet")) or not has_wall:
         raise ValueError("메쉬에서 입구, 출구 또는 벽 패치를 찾을 수 없습니다.")
     extra = {name for name in set(patches) - PATCHES - {"defaultFaces", "slip", "freestream", "movingGround", "body"}
-             if name not in GDL_PATCHES and not name.startswith("nonConformal")}
+             if name not in GDL_PATCHES_READ and not name.startswith("nonConformal")}
     if extra or patches.get("defaultFaces", (0, 0))[1]:
         raise ValueError("입구, 출구, 벽 이외에 할당되지 않은 메쉬 경계가 있습니다.")
     return patches
@@ -1134,22 +1187,47 @@ def set_wall_type(case):
         temporary.replace(path)
 
 
-def labels(path):
+def labels_array(path):
     count, opening, values = mesh_list(path)
     if opening == "{":
-        parsed = [int(values.strip())] * count
-    else:
-        parsed = list(map(int, values.split()))
-    if len(parsed) != count or (parsed and min(parsed) < 0):
+        value = int(values.strip())
+        if value < 0:
+            raise ValueError(f"{path.name} 메쉬 번호 목록이 올바르지 않습니다.")
+        return np.full(count, value, dtype=np.int32)
+    stripped = values.strip()
+    try:
+        parsed = list(map(int, stripped.split())) if stripped else []
+    except ValueError as error:
+        raise ValueError(f"{path.name} 메쉬 번호 목록이 올바르지 않습니다.") from error
+    arr = np.asarray(parsed, dtype=np.int64)
+    if arr.size != count or (arr.size and arr.min() < 0):
         raise ValueError(f"{path.name} 메쉬 번호 목록이 올바르지 않습니다.")
-    return parsed
+    return arr.astype(np.int32)
+
+
+def labels(path):
+    return labels_array(path).tolist()
+
+
+def vector_rows_array(text, count):
+    if count == 0:
+        if text.strip():
+            raise ValueError("OpenFOAM 좌표 또는 속도 벡터를 읽을 수 없습니다.")
+        return np.empty((0, 3), dtype=np.float64)
+    if text.count("(") != count or text.count(")") != count:
+        raise ValueError("OpenFOAM 좌표 또는 속도 벡터를 읽을 수 없습니다.")
+    try:
+        parsed = list(map(float, text.translate(_PAREN_TRANS).split()))
+    except ValueError as error:
+        raise ValueError("OpenFOAM 좌표 또는 속도 벡터를 읽을 수 없습니다.") from error
+    arr = np.asarray(parsed, dtype=np.float64)
+    if arr.size != count * 3 or not np.isfinite(arr).all():
+        raise ValueError("OpenFOAM 좌표 또는 속도 벡터를 읽을 수 없습니다.")
+    return arr.reshape(count, 3)
 
 
 def vector_rows(text, count):
-    values = [tuple(map(float, match[1].split())) for match in re.finditer(r"\(([^()]*)\)", text)]
-    if len(values) != count or any(len(row) != 3 or not all(map(math.isfinite, row)) for row in values):
-        raise ValueError("OpenFOAM 좌표 또는 속도 벡터를 읽을 수 없습니다.")
-    return values
+    return list(map(tuple, vector_rows_array(text, count).tolist()))
 
 
 def field_values(text, keyword, kind, count):
@@ -1168,7 +1246,10 @@ def field_values(text, keyword, kind, count):
         if block and int(block[1]) == count:
             if size == 3:
                 return vector_rows(block[2], count)
-            rows = list(map(float, block[2].split()))
+            try:
+                rows = list(map(float, block[2].split()))
+            except ValueError:
+                rows = []
             if len(rows) == count and all(map(math.isfinite, rows)):
                 return rows
     raise ValueError(f"{keyword} 필드에 유효한 {count}개 값이 없습니다.")
@@ -1200,26 +1281,56 @@ def face_area(points, ids):
     return 0.5 * math.hypot(*(math.fsum(axis) for axis in zip(*cross_products)))
 
 
-def mesh_points(mesh):
+def mesh_points_array(mesh):
     count, opening, rows = mesh_list(mesh / "points")
     if opening != "(":
         raise ValueError("OpenFOAM 메쉬 점 목록을 읽을 수 없습니다.")
-    return vector_rows(rows, count)
+    return vector_rows_array(rows, count)
 
 
-def mesh_faces(mesh, owner_count, point_count):
+def mesh_points(mesh):
+    return list(map(tuple, mesh_points_array(mesh).tolist()))
+
+
+def mesh_faces_csr(mesh, owner_count, point_count):
     count, opening, text = mesh_list(mesh / "faces")
     if opening != "(" or count != owner_count:
         raise ValueError("메쉬 면과 소유 셀 목록의 길이가 일치하지 않습니다.")
-    parsed = 0
-    for face in FACE.finditer(text):
-        ids = tuple(map(int, face[2].split()))
-        if len(ids) < 3 or len(ids) != int(face[1]) or max(ids) >= point_count:
-            raise ValueError("메쉬 면의 점 목록이 올바르지 않습니다.")
-        parsed += 1
-        yield ids
-    if parsed != count:
+    if count == 0:
+        return np.zeros(1, dtype=np.int32), np.empty(0, dtype=np.int32)
+    marked = text.replace("(", " -1 ").replace(")", " ")
+    try:
+        parsed = list(map(int, marked.split()))
+    except ValueError as error:
+        raise ValueError("OpenFOAM 메쉬 면 목록을 읽을 수 없습니다.") from error
+    arr = np.asarray(parsed, dtype=np.int64)
+    markers = np.flatnonzero(arr == -1)
+    if markers.size != count or markers[0] != 1:
         raise ValueError("OpenFOAM 메쉬 면 목록을 읽을 수 없습니다.")
+    lengths = arr[markers - 1]
+    if (lengths < 3).any():
+        raise ValueError("메쉬 면의 점 목록이 올바르지 않습니다.")
+    if count > 1 and not (markers[1:] - markers[:-1] - 2 == lengths[:-1]).all():
+        raise ValueError("메쉬 면의 점 목록이 올바르지 않습니다.")
+    if arr.size - 1 - markers[-1] != lengths[-1]:
+        raise ValueError("메쉬 면의 점 목록이 올바르지 않습니다.")
+    keep = np.ones(arr.size, dtype=bool)
+    keep[markers] = False
+    keep[markers - 1] = False
+    nodes_arr = arr[keep]
+    if nodes_arr.size and (nodes_arr.min() < 0 or nodes_arr.max() >= point_count):
+        raise ValueError("메쉬 면의 점 목록이 올바르지 않습니다.")
+    face_ptr = np.zeros(count + 1, dtype=np.int32)
+    np.cumsum(lengths, out=face_ptr[1:])
+    return face_ptr, nodes_arr.astype(np.int32)
+
+
+def mesh_faces(mesh, owner_count, point_count):
+    face_ptr, face_nodes = mesh_faces_csr(mesh, owner_count, point_count)
+    nodes_list = face_nodes.tolist()
+    ptr_list = face_ptr.tolist()
+    for i in range(len(ptr_list) - 1):
+        yield tuple(nodes_list[ptr_list[i]:ptr_list[i + 1]])
 
 
 def mesh_geometry(case):
@@ -1592,7 +1703,27 @@ def analyse(case, setup):
         "steady_converged": converged,
     }
     if setup["mode"] == "steady":
-        band, settled = pressure_drop_stability(pressure_drop_history(case, rho))
+        history = pressure_drop_history(case, rho)
+        early_file = case / "early_converged.json"
+        manual = (case.parent / "finish.request").exists()
+        summary["stop_reason"] = ("사용자 조기 종료" if manual else "OpenFOAM 수렴" if converged
+                                  else "최대 반복 도달" if float(time.name) >= 2000 else "종료 사유 미확인")
+        if early_file.is_file() and not manual:
+            try:
+                info = json.loads(early_file.read_text(encoding="utf-8"))
+                step = int(info["iteration"])
+                decision = {i: v for i, v in history.items() if i <= step}
+                hit = should_early_stop(info["residuals"], decision, setup.get("flow_model"))
+                if hit and hit["iteration"] == step:
+                    history = decision
+                    summary.update(steady_converged=True, steady_early_converged=True,
+                                   early_stop_iteration=step, stop_reason="자동 조기 수렴")
+                elif not converged:
+                    summary["stop_reason"] = "자동 종료 판정 불가"
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                if not converged:
+                    summary["stop_reason"] = "자동 종료 판정 불가"
+        band, settled = pressure_drop_stability(history)
         summary["pressure_drop_band_percent"] = band
         summary["pressure_drop_settled_iteration"] = settled
     if setup.get("gdl"):

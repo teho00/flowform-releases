@@ -11,7 +11,17 @@ import numpy as np
 
 import cfd_case
 from cfd_mesh import MAX_CELLS
-from mesh_preview import PreviewSample, SECTION_LIMIT, cell_section_index, cut_polygon
+from mesh_preview import (
+    DRAFT_SECTION_LIMIT,
+    PreviewSample,
+    SECTION_LIMIT,
+    build_polymesh_section_index,
+    cell_section_index,
+    cut_polygon,
+    load_shared_polymesh,
+    pack_binary_payload,
+    slice_polymesh_fast,
+)
 
 
 @dataclass(frozen=True)
@@ -122,14 +132,21 @@ def timeline(case, rho, cells, area):
 
 @dataclass(eq=False)  # Hashed by identity: one object per cached mesh (section_layout key).
 class MeshGeometry:
-    points: list
+    _points: object
     bounds: list
-    faces: list
-    owners: list
-    neighbours: list
+    _faces: object
+    _owners: object
+    _neighbours: object
     patches: dict
     cells: int
     section_index: object = None
+    fast_index: object = None
+    shared: object = None
+
+    points = property(lambda self: self.shared.points_list() if self.shared is not None else self._points)
+    faces = property(lambda self: self.shared.faces_list() if self.shared is not None else self._faces)
+    owners = property(lambda self: self.shared.owners_list() if self.shared is not None else self._owners)
+    neighbours = property(lambda self: self.shared.neighbours_list() if self.shared is not None else self._neighbours)
 
 
 @dataclass
@@ -138,6 +155,8 @@ class SolvedMesh:
     time: object
     rho: float
     loaded: dict = field(default_factory=dict)
+    ranges: dict = field(default_factory=dict)
+    internal_f32: dict = field(default_factory=dict)
 
     # The mesh is shared by every saved time of a run; only the fields differ.
     points = property(lambda self: self.geometry.points)
@@ -329,28 +348,20 @@ def geometry(case):
     shape = mesh_geometry(mesh, tuple(file_stamp(mesh / name) for name in MESH_FILES))
     if shape is not _last_geometry:
         section_layout.cache_clear()  # Its entries hold the previous mesh.
+        section_layout_fast.cache_clear()
         _last_geometry = shape
     return shape
 
 
 @lru_cache(maxsize=1)
 def mesh_geometry(mesh, stamp):
-    """Read and check one polyMesh; stamp makes a rewritten mesh a new entry."""
-    owners, neighbours = (cfd_case.labels(mesh / name) for name in ("owner", "neighbour"))
-    cells = 1 + max(max(owners, default=-1), max(neighbours, default=-1))
-    if not 0 < cells <= MAX_CELLS or len(neighbours) >= len(owners):
-        raise ValueError("저장 결과와 OpenFOAM 메쉬의 셀 수가 일치하지 않습니다.")
-    points = [tuple(coordinate * 1000 for coordinate in point) for point in cfd_case.mesh_points(mesh)]
-    bounds = [min(axis) for axis in zip(*points)] + [max(axis) for axis in zip(*points)]
-    if len(bounds) != 6 or any(not math.isfinite(value) for value in bounds):
-        raise ValueError("OpenFOAM 메쉬 범위를 읽을 수 없습니다.")
-    faces = list(cfd_case.mesh_faces(mesh, len(owners), len(points)))
-    patches = cfd_case.boundary_patches(mesh / "boundary")
-    coverage = sorted((start, start + size) for start, size in patches.values() if size)
-    if (not coverage or coverage[0][0] != len(neighbours) or coverage[-1][1] != len(owners)
-            or any(first[1] != second[0] for first, second in zip(coverage, coverage[1:]))):
-        raise ValueError("OpenFOAM 외곽 메쉬 면이 경계 패치와 일치하지 않습니다.")
-    return MeshGeometry(points, bounds, faces, owners, neighbours, patches, cells)
+    """Read and check one polyMesh; shares cached arrays with mesh_preview."""
+    shared = load_shared_polymesh(str(mesh), stamp)
+    return MeshGeometry(
+        None, shared.bounds, None, None, None,
+        shared.patches, shared.cells,
+        fast_index=shared.section_index, shared=shared,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -442,6 +453,46 @@ def section_layout(mesh, axis, position):
     return samples
 
 
+@lru_cache(maxsize=64)
+def section_layout_fast(mesh, axis, position, limit=SECTION_LIMIT):
+    if mesh.fast_index is None:
+        mesh.fast_index = build_polymesh_section_index(
+            mesh.points, mesh.faces, mesh.owners, mesh.neighbours, mesh.cells
+        )
+    delta = mesh.bounds[axis + 3] - mesh.bounds[axis]
+    epsilon = max(delta * 1e-12, math.ulp(position) * 8)
+    return slice_polymesh_fast(mesh.fast_index, axis, position, epsilon, limit)
+
+
+def field_values_f32(mesh, field):
+    """Cached float32 internal field array per SolvedMesh to avoid per-slice conversion."""
+    cached = mesh.internal_f32.get(field)
+    if cached is None:
+        cached = np.asarray(field_data(mesh, field)[0], dtype=np.float32)
+        mesh.internal_f32[field] = cached
+    return cached
+
+
+def field_range(mesh, field):
+    """Cached (low, high, lowest, highest, clipped) for one field of a SolvedMesh."""
+    cached = mesh.ranges.get(field)
+    if cached is not None:
+        return cached
+    internal, boundary = field_data(mesh, field)
+    scale = [internal, *(values for name, values in boundary.items() if name not in INTERFACE_PATCHES)]
+    lowest, highest = min(map(min, scale)), max(map(max, scale))
+    low, high, clipped = lowest, highest, False
+    if FIELDS[field] is not None and FIELDS[field].percentile_scale and len(internal) >= 100:
+        ordered = sorted(internal)
+        low, high = ordered[len(ordered) // 100], ordered[-1 - len(ordered) // 100]
+        clipped = low < high and (low > lowest or high < highest)
+        if not clipped:
+            low, high = lowest, highest
+    result = (low, high, lowest, highest, clipped)
+    mesh.ranges[field] = result
+    return result
+
+
 def clip_height(polygon, z, above):
     result = []
     for start, end in zip(polygon[-1:]+polygon[:-1], polygon):
@@ -479,34 +530,25 @@ VECTOR_DENSITIES = {"coarse": 600, "medium": 1500, "fine": 3000}
 def section_vectors(mesh, axis_index, position, density="medium"):
     """Spatially uniform velocity vector samples on one section plane."""
     target = VECTOR_DENSITIES[density]
-    layout = section_layout(mesh.geometry, axis_index, position)
-    if not layout.items:
+    layout = section_layout_fast(mesh.geometry, axis_index, position)
+    n_polys = int(layout.cell_ids.size)
+    if n_polys == 0:
         return {"origins_mm": [], "velocities_m_s": [], "spacing_mm": 0.0,
                 "p98_speed_m_s": 0.0, "max_speed_m_s": 0.0, "count": 0}
     u_ax, v_ax = [i for i in range(3) if i != axis_index]
-    centroids = []
-    u_lo = v_lo = math.inf
-    u_hi = v_hi = -math.inf
-    for polygon, cell in layout.items:
-        n = len(polygon)
-        if not n:
-            continue
-        cx = sum(pt[0] for _, pt in polygon) / n
-        cy = sum(pt[1] for _, pt in polygon) / n
-        cz = sum(pt[2] for _, pt in polygon) / n
-        pt = (cx, cy, cz)
-        cu, cv = pt[u_ax], pt[v_ax]
-        if cu < u_lo: u_lo = cu
-        if cu > u_hi: u_hi = cu
-        if cv < v_lo: v_lo = cv
-        if cv > v_hi: v_hi = cv
-        centroids.append((pt, cell))
+    pts = layout.points_f32[layout.poly_indices]
+    starts = layout.poly_offsets[:-1].astype(np.intp)
+    lens = (layout.poly_offsets[1:] - layout.poly_offsets[:-1]).astype(np.float64)
+    centroids_arr = np.add.reduceat(pts.astype(np.float64), starts, axis=0) / lens[:, None]
+    u_coords = centroids_arr[:, u_ax]
+    v_coords = centroids_arr[:, v_ax]
+    u_lo, u_hi = float(u_coords.min()), float(u_coords.max())
+    v_lo, v_hi = float(v_coords.min()), float(v_coords.max())
     span_u = max(u_hi - u_lo, 1e-6)
     span_v = max(v_hi - v_lo, 1e-6)
     step = math.sqrt((span_u * span_v) / max(target, 1))
     buckets = {}
-    for pt, cell in centroids:
-        cu, cv = pt[u_ax], pt[v_ax]
+    for pt, cu, cv, cell in zip(centroids_arr.tolist(), u_coords.tolist(), v_coords.tolist(), layout.cell_ids.tolist()):
         bu = int((cu - u_lo) // step)
         bv = int((cv - v_lo) // step)
         key = (bu, bv)
@@ -551,37 +593,76 @@ def preview(mesh, field, axis=None, fraction=0.5, vector_density=None):
     index = None
     if axis is None:
         samples = surface_samples(mesh, field)
+        points, indices, polygons, values = [], {}, [], []
+        for polygon, value in samples.items:
+            ids = []
+            for key, point in polygon:
+                if key not in indices:
+                    indices[key] = len(points)
+                    points.append(point)
+                ids.append(indices[key])
+            polygons.append(ids)
+            values.append(value)
+        count = samples.count
+        truncated = samples.truncated
     else:
         index = "xyz".index(axis)
-        low, high = mesh.bounds[index], mesh.bounds[index + 3]
-        position = low + fraction * (high - low)
-        samples = section_samples(mesh, field, index, position)
-    points, indices, polygons, values = [], {}, [], []
-    for polygon, value in samples.items:
-        ids = []
-        for key, point in polygon:
-            if key not in indices:
-                indices[key] = len(points)
-                points.append(point)
-            ids.append(indices[key])
-        polygons.append(ids)
-        values.append(value)
-    internal, boundary = field_data(mesh, field)
-    scale = [internal, *(values for name, values in boundary.items() if name not in INTERFACE_PATCHES)]
-    lowest, highest = min(map(min, scale)), max(map(max, scale))
-    low, high, clipped = lowest, highest, False
-    if FIELDS[field] is not None and FIELDS[field].percentile_scale and len(internal) >= 100:
-        ordered = sorted(internal)
-        low, high = ordered[len(ordered) // 100], ordered[-1 - len(ordered) // 100]
-        clipped = low < high and (low > lowest or high < highest)
-        if not clipped:
-            low, high = lowest, highest
+        low_b, high_b = mesh.bounds[index], mesh.bounds[index + 3]
+        position = low_b + fraction * (high_b - low_b)
+        layout = section_layout_fast(mesh.geometry, index, position)
+        points = layout.points_f32.tolist()
+        flat_idx = layout.poly_indices.tolist()
+        offsets = layout.poly_offsets.tolist()
+        polygons = [flat_idx[offsets[i]:offsets[i + 1]] for i in range(len(offsets) - 1)]
+        internal = field_data(mesh, field)[0]
+        values = [internal[cell] for cell in layout.cell_ids.tolist()]
+        count = layout.count
+        truncated = layout.truncated
+    low, high, lowest, highest, clipped = field_range(mesh, field)
     result = {
         "bounds_mm": mesh.bounds, "points_mm": points, "polygons": polygons, "values": values,
         "minimum": low, "maximum": high, "unit": UNITS[field],
         "clipped": clipped, "range_minimum": lowest, "range_maximum": highest,
-        "position_mm": position, "count": samples.count, "truncated": samples.truncated,
+        "position_mm": position, "count": count, "truncated": truncated,
     }
     if index is not None and vector_density is not None:
         result["vectors"] = section_vectors(mesh, index, position, vector_density)
     return result
+
+
+def preview_binary(mesh, field, axis, fraction=0.5, vector_density=None, extra_meta=None, limits_override=None, draft=False):
+    """Binary slice payload for planar contours (zero-copy TypedArrays on the client)."""
+    if axis is None or axis not in ("x", "y", "z"):
+        raise ValueError("단면 축은 X, Y 또는 Z입니다.")
+    if FIELDS[field] is not None and FIELDS[field].surface_only:
+        raise ValueError("벽 전단응력은 전체 표면 보기에서만 볼 수 있습니다.")
+    index = "xyz".index(axis)
+    low_b, high_b = mesh.bounds[index], mesh.bounds[index + 3]
+    position = low_b + fraction * (high_b - low_b)
+    limit = DRAFT_SECTION_LIMIT if draft else SECTION_LIMIT
+    layout = section_layout_fast(mesh.geometry, index, position, limit)
+    internal_f32 = field_values_f32(mesh, field)
+    values_f32 = internal_f32[layout.cell_ids] if layout.cell_ids.size else np.empty(0, dtype=np.float32)
+    low, high, lowest, highest, clipped = field_range(mesh, field)
+    if limits_override is not None:
+        low, high = limits_override
+    meta = {
+        "bounds_mm": mesh.bounds,
+        "minimum": low,
+        "maximum": high,
+        "unit": UNITS[field],
+        "clipped": clipped,
+        "range_minimum": lowest,
+        "range_maximum": highest,
+        "position_mm": position,
+        "count": layout.count,
+        "truncated": layout.truncated,
+        "n_points": int(layout.points_f32.shape[0]),
+        "n_polys": int(layout.cell_ids.size),
+        "n_poly_indices": int(layout.poly_indices.size),
+    }
+    if extra_meta:
+        meta.update(extra_meta)
+    if vector_density is not None:
+        meta["vectors"] = section_vectors(mesh, index, position, vector_density)
+    return pack_binary_payload(meta, [layout.points_f32, layout.poly_offsets, layout.poly_indices, values_f32])

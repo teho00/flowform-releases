@@ -652,6 +652,35 @@ class SavedMeshFlowTest(unittest.TestCase):
                          [("bbbbbbbbbbbb", "cpu", 1), ("aaaaaaaaaaaa", "gpu-pressure", 1), ("cccccccccccc", "cpu", 6)])
         self.assertEqual([row["pressure_drop_band_percent"] for row in data["rows"]], [None, None, 0.5])
 
+    def test_queue_recovery_order_metadata_and_cancel(self):
+        with TemporaryDirectory() as root:
+            path = Path(root)
+            store = app.FlowRuns(path, False)
+            store.manage({"action": "pause"})
+            ids = [store.start({"mesh_only": True}, b"step")["id"] for _ in range(3)]
+            store.manage({"action": "order", "ids": ids[::-1]})
+            store.manage({"action": "note", "ids": ids[:1], "text": "sample"})
+            store.manage({"action": "star", "ids": ids[:1], "value": True})
+            store.pool.shutdown()
+            restored = app.FlowRuns(path, False)
+            self.assertTrue(restored.paused)
+            self.assertEqual(restored.pending, ids[::-1])
+            self.assertTrue(restored.get(ids[0])["star"])
+            self.assertEqual(restored.get(ids[0])["note"], "sample")
+            restored.manage({"action": "cancel", "ids": [ids[1]]})
+            with self.assertRaises(ValueError):
+                restored.manage({"action": "order", "ids": ids})
+            seen = []
+            restored.execute = lambda r: seen.append(r["id"])
+            restored.manage({"action": "resume"})
+            restored.pool.shutdown()
+            self.assertEqual(seen, [ids[2], ids[0]])
+            self.assertEqual(restored.get(ids[1])["status"], "stopped")
+
+    def test_steady_log_step_with_optional_seconds(self):
+        for line in ("Time = 150s", "Time = 150", "Time = 150 s"):
+            self.assertEqual(app.STEADY_TIME.match(line)[1], "150")
+
     def test_solver_speed_is_learned_from_finished_runs(self):
         log = self.runs_dir / "log.foamRun"
         # Two solver processes: ClockTime restarts at zero in the second.
@@ -713,6 +742,38 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertIsNone(app.overhead_key({}, None))
         fit = app.fit_overhead([(10_000, 9, 1), (50_000, 13, 1), (100_000, 18, 1)])
         self.assertAlmostEqual(fit["per_cell_s"] * 100_000 + fit["intercept_s"], 18, delta=0.5)
+
+        # Outlier filtering in fit_solver_speed (>= 4 points) and steady:gdl / 2000-step correction.
+        clean_fit = app.fit_solver_speed([
+            (10_000, 0.01, 10), (20_000, 0.02, 20), (40_000, 0.04, 40), (80_000, 0.08, 80),
+            (50_000, 5.0, 50),  # 100x outlier
+        ])
+        self.assertAlmostEqual(clean_fit["per_cell_s"], 1e-6, delta=1e-8)
+        self.assertEqual(clean_fit["runs"], 4)
+
+        gdl_case = self.runs_dir / "flow" / "eeeeeeeeeeee" / "case"
+        (gdl_case / "analysis").mkdir(parents=True)
+        (gdl_case / "mesh.json").write_text(json.dumps({"cells": 100_000, "method": "snappy-hex"}), encoding="utf-8")
+        (gdl_case / "log.foamRun").write_text(
+            "".join("ExecutionTime = 1 s  ClockTime = 1 s\n" for _ in range(2000)),
+            encoding="utf-8",
+        )
+        (gdl_case / "analysis" / "summary.json").write_text(json.dumps({
+            "steady_converged": False, "pressure_drop_band_percent": 0.0001, "pressure_drop_settled_iteration": 60,
+        }), encoding="utf-8")
+        (gdl_case.parent / "run.json").write_text(json.dumps({
+            "id": "eeeeeeeeeeee",
+            "setup": {"mode": "steady", "compute_backend": "cpu", "gdl": {"thickness_mm": 0.2}},
+            "mesh_only": False, "status": "complete", "stage": "postprocess",
+            "created_at": "2026-12-14T00:00:00+00:00", "started_at": "2026-12-14T00:00:00+00:00",
+            "finished_at": "2026-12-14T00:01:00+00:00",
+            "solver_settings": {"profile": cfd_case.SOLVER_PROFILE},
+        }), encoding="utf-8")
+        with local_server(self.runs_dir, solver_available=True, capture=FakeSolver().capture) as url:
+            status2, env2 = get_json(url, "/api/flow/environment")
+        self.assertEqual(status2, 200)
+        self.assertEqual(env2["solver_speed"]["steady_iterations_by_mode"]["steady:gdl"], 160)
+        self.assertEqual(env2["solver_speed"]["steady_iterations"], 160)
 
     def test_storage_compacts_finished_runs_and_purges_deleted_ones(self):
         with local_server(self.runs_dir, solver_available=True, capture=FakeSolver().capture) as url:
@@ -870,6 +931,10 @@ class SavedMeshFlowTest(unittest.TestCase):
         own = app.FlowRuns.refinement_convergence(rows, {"setup": {"refinement_group": "old"}})
         self.assertEqual((own["group"], own["own_group"], own["ids"]), ("old", True, ["a1", "a2", "a3"]))
         self.assertTrue(own["all_converged"])
+        unknown = app.FlowRuns.refinement_convergence([dict(r, converged=None) for r in older], {"setup": {}})
+        self.assertFalse(unknown["all_converged"])
+        self.assertTrue(unknown["missing_convergence"])
+        self.assertNotEqual(app.FlowRuns.condition_key({}), app.FlowRuns.condition_key({"gdl": {"thickness_mm": 0.2}}))
         self.assertEqual(own["status"], "monotonic")
         latest = app.FlowRuns.refinement_convergence(rows, {"setup": {}})
         self.assertEqual((latest["group"], latest["own_group"], latest["all_converged"]), ("new", False, False))
@@ -885,6 +950,49 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertEqual(detail["status"], "failed")
         self.assertIn("사면체", detail["error"])
         self.assertEqual([step[2][0] for step in solver.steps], ["gmshToFoam", "checkMesh"])
+
+    def test_binary_mesh_and_contour_endpoints(self):
+        import json
+        import struct
+        from urllib.request import urlopen
+        import numpy as np
+
+        solver = FakeSolver()
+        with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
+            status, accepted = self.start(url)
+            self.assertEqual(status, 202)
+            detail = self.wait_for_run(url, accepted["id"])
+            self.assertEqual(detail["status"], "complete")
+            run_id = accepted["id"]
+
+            with urlopen(f"{url}/api/flow/runs/{run_id}/mesh-preview?axis=z&fraction=0.5&format=bin", timeout=5) as resp:
+                self.assertEqual(resp.headers.get_content_type(), "application/octet-stream")
+                raw = resp.read()
+            meta_len = struct.unpack("<I", raw[:4])[0]
+            meta = json.loads(raw[4:4 + meta_len].decode("utf-8"))
+            self.assertGreater(meta["section_cells"], 0)
+            self.assertEqual(meta["n_tri_indices"] % 3, 0)
+            self.assertEqual(meta["n_edge_indices"] % 2, 0)
+
+            with urlopen(f"{url}/api/flow/runs/{run_id}/contour?field=speed&axis=z&fraction=0.5&format=bin", timeout=5) as resp:
+                self.assertEqual(resp.headers.get_content_type(), "application/octet-stream")
+                craw = resp.read()
+            cmeta_len = struct.unpack("<I", craw[:4])[0]
+            cmeta = json.loads(craw[4:4 + cmeta_len].decode("utf-8"))
+            off = 4 + cmeta_len + ((-cmeta_len) % 4)
+            off += cmeta["n_points"] * 3 * 4
+            offsets = np.frombuffer(craw, dtype=np.uint32, count=cmeta["n_polys"] + 1, offset=off)
+            off += offsets.nbytes
+            off += cmeta["n_poly_indices"] * 4
+            values = np.frombuffer(craw, dtype=np.float32, count=cmeta["n_polys"], offset=off)
+            self.assertEqual(len(values), cmeta["n_polys"])
+            self.assertGreater(cmeta["count"], 0)
+            self.assertEqual(cmeta["unit"], "m/s")
+
+            with urlopen(f"{url}/api/flow/runs/{run_id}/mesh-preview?axis=z&fraction=0.5&format=bin&draft=1", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            with urlopen(f"{url}/api/flow/runs/{run_id}/contour?field=speed&axis=z&fraction=0.5&format=bin&draft=1", timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
 
 
 if __name__ == "__main__":

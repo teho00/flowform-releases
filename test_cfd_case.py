@@ -379,10 +379,48 @@ class CfdCaseTests(unittest.TestCase):
         history = cfd_case.pressure_drop_history(self.case, 2)
         self.assertEqual((len(history), history[1], history[101]), (101, 24, 20.004))
         band, settled = cfd_case.pressure_drop_stability(history)
-        # The last 50 iterations spread 0.001 kinematic units on 10.002; it stays within 1e-4 from step 4.
-        self.assertAlmostEqual(band, 100 * 0.002 / 20.004)
+        # The last 100 iterations start at step 2.
+        self.assertAlmostEqual(band, 100 * (22 - 20.002) / 20.004)
         self.assertEqual(settled, 4)
         self.assertEqual(cfd_case.pressure_drop_stability({}), (None, None))
+
+    def test_early_stop_and_effective_iterations(self):
+        import json
+        dp_hist = {i: 1000.0 + (0.01 if i < 60 else 0.0) for i in range(1, 160)}
+        settled_res = [{"p": 3e-5, "Ux": 1e-7, "Uy": 1e-7, "Uz": 1e-7} for _ in range(20)]
+        self.assertIsNone(cfd_case.should_early_stop(settled_res[:-1], dp_hist))
+        self.assertIsNone(cfd_case.should_early_stop(settled_res, {i: 1000.0 for i in range(1, 120)}))
+        self.assertIsNone(cfd_case.should_early_stop([*settled_res[:-1], {"p": 2e-4, "Ux": 1e-7}], dp_hist))
+        self.assertIsNone(cfd_case.should_early_stop([{"p": 0}] * 20, dp_hist))
+        self.assertIsNone(cfd_case.should_early_stop(settled_res, dp_hist, "kOmegaSST"))
+        self.assertIsNone(cfd_case.should_early_stop(settled_res, {**dp_hist, 159: float("nan")}))
+        long_run = {i: 100 if i <= 1100 else 101 for i in range(1, 1201)}
+        self.assertEqual(cfd_case.should_early_stop(settled_res, long_run)["band_percent"],
+                         cfd_case.pressure_drop_stability(long_run)[0])
+        hit = cfd_case.should_early_stop(settled_res, dp_hist)
+        self.assertEqual(hit["iteration"], 159)
+        self.assertLessEqual(hit["band_percent"], cfd_case.EARLY_STOP_DP_BAND_PERCENT)
+
+        self.assertEqual(cfd_case.effective_steady_iterations(120, True), 120)
+        self.assertEqual(cfd_case.effective_steady_iterations(2000, False, 0.0001, 57), 157)
+        self.assertIsNone(cfd_case.effective_steady_iterations(2000, False, 1.5, 1990))
+        self.assertEqual(cfd_case.effective_steady_iterations(2000, True), 2000)
+
+        self.fixture("161")
+        (self.case / "log.foamRun").write_text("Time = 161")
+        cfd_case.write_json(self.case / "early_converged.json", {"iteration": 160, "residuals": settled_res})
+        for name, values in (("flowformInletPressure", [500.0] * 160), ("flowformOutletPressure", [0.0] * 160)):
+            folder = self.case / "postProcessing" / name / "0"
+            folder.mkdir(parents=True)
+            (folder / "surfaceFieldValue.dat").write_text(
+                "# Time areaAverage(p)\n" + "".join(f"{i}\t{v}\n" for i, v in enumerate(values, 1)),
+                encoding="utf-8",
+            )
+        summary, _ = cfd_case.analyse(self.case, STEADY)
+        self.assertTrue(summary["steady_early_converged"])
+        self.assertEqual(summary["early_stop_iteration"], 160)
+        cfd_case.write_json(self.case / "early_converged.json", {"iteration": 160})
+        self.assertFalse(cfd_case.analyse(self.case, STEADY)[0]["steady_converged"])
 
     def test_gdl_slab_couples_to_the_channel_opening_plane(self):
         # Channel opening on z = 3 mm facing +z; openings span x 0..30, y 4..6.
@@ -397,13 +435,15 @@ class CfdCaseTests(unittest.TestCase):
         # 0.2 mm cells in plane (30 × 6 mm), 8 graded layers thinnest at the channel.
         self.assertIn("gdl (150 30 8) simpleGrading (1 1 10)", block)
         self.assertIn("gdlCouple { type wall; faces ( (0 3 2 1) ); }", block)
+        self.assertIn("gdlCatalyst { type wall; faces ( (4 5 6 7) ); }", block)
+        self.assertIn("gdlSides  { type wall; faces ( (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5) ); }", block)
         self.assertIn("box (-1000 -1000 0.002999999) (1000 1000 0.003000001)", self.stored("system/topoSetDict"))
         models = self.stored("constant/fvModels")
         self.assertIn("d (100000000000 100000000000 200000000000);", models)
         self.assertIn("e1 (1 0 0); e2 (0 1 0);", models)
         for name in ("U", "p"):
             self.assertIn('#includeEtc "caseDicts/setConstraintTypes"', self.stored(f"0/{name}"))
-            self.assertIn('"(channelCouple|gdlCouple|gdlWalls)"', self.stored(f"0/{name}"))
+            self.assertIn('"(channelCouple|gdlCatalyst|gdlCouple|gdlSides)"', self.stored(f"0/{name}"))
         # A GDL below a channel opening facing -y: slab on the low side, coupled on its top.
         side = {**gdl, "face": {**face, "normal": [0, -1, 0], "center_mm": [15, 1, 2],
                                 "plane_bounds_mm": [0, 1, 0, 30, 1, 4]}}

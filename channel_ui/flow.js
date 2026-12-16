@@ -1,9 +1,12 @@
-import {captureLength, createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep, sectionEntry} from '/cad-view.js';
-import {contourModel, createContourPanel} from '/contour-view.js';
+import {captureLength, createViewport, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume, niceStep, parseBinaryPayload, sectionEntry, shortRunId} from '/cad-view.js';
+import {contourModel, createContourPanel, pairedContours} from '/contour-view.js';
+import {encodeWebm, sweepPlan, webmAvailable} from '/contour-webm.js';
 import {createTimeHistory} from '/time-history.js';
 import {setChartPublication} from '/publication-export.js';
 import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
-import {CUSTOM_FLUID, FLUIDS as fluidModels, actualFlowRate, fluidProperties, isHumidifiedFluid} from '/fluid-properties.js';
+import {CUSTOM_FLUID, FLUIDS as fluidModels, MACH_INCOMPRESSIBLE_LIMIT, actualFlowRate, fluidProperties, gasThermalFactor, isGasFluid, isHumidifiedFluid, isPemfcFluid, pemfcStoichiometry} from '/fluid-properties.js';
+import {buildComparisonCsv, compareChange, compareNotes, convergenceCell} from '/flow-compare.js';
+import {niceTicks, PATH_BAND_NAMES, pathLineColor, renderDpQChart, renderPathPressureChart, svgNode} from '/flow-charts.js';
 
 const byId = (id) => document.getElementById(id);
 const stages = [...document.querySelectorAll('#flow-stages li')];
@@ -97,6 +100,27 @@ let meshRunId;
 let meshBounds;
 let previewAbort;
 let previewTimer;
+let meshSliceBusy = false;
+let meshSliceQueued = false;
+const meshSliceCache = new Map();
+let meshPreloadAbort = null;
+let lastMeshWireframe = null;
+const MESH_SLICE_MODE_KEY = 'flowform-slice-mode-v1';
+const MESH_PRELOAD_STEPS = 200;
+
+function readMeshSliceMode() {
+  try {
+    const mode = localStorage.getItem(MESH_SLICE_MODE_KEY);
+    return mode === 'fast' || mode === 'preload' ? mode : 'standard';
+  } catch {
+    return 'standard';
+  }
+}
+
+function writeMeshSliceMode(mode) {
+  try { localStorage.setItem(MESH_SLICE_MODE_KEY, mode); } catch {}
+  window.dispatchEvent(new CustomEvent('flowform:slice-mode', {detail: mode}));
+}
 let solveSource;
 const meshSurfaceCache = new Map();
 const orthogonalityFormat = new Intl.NumberFormat('ko-KR', {maximumSignificantDigits: 6});
@@ -466,16 +490,74 @@ async function openSolverSetup() {
 }
 
 function faceLabel(face) {
+  const normal=face.normal||[];
+  const axis=normal.findIndex(v=>Math.abs(v)>.99999);
+  const direction=axis>=0?(normal[axis]>0?'+':'−')+'XYZ'[axis]:normal.map(v=>format(v)).join(', ');
+  const size=rectangleSides(face)?.map(v=>format(v)).join(' × ');
   const point = face.center_mm.map((value) => format(Math.abs(value) < 1e-9 ? 0 : value)).join(', ');
-  return '면 ' + (face.id + 1) + ' · ' + formatArea(face.area_mm2) + ' · (' + point + ') mm';
+  return '면 ' + (face.id + 1) + ' · ' + (size?size+' mm · ':'') + formatArea(face.area_mm2) + ' · '+direction+' · (' + point + ') mm';
 }
 
+let highlightedPorts=[];
+function drawPortArrows(){
+  const canvas=byId('domain-canvas'), parent=canvas.parentElement;
+  if(!viewport || !canvas.clientWidth)return;
+  let overlay=byId('port-arrows');
+  if(!overlay){
+    overlay=document.createElement('canvas');overlay.id='port-arrows';
+    overlay.setAttribute('aria-hidden','true');parent.append(overlay);
+  }
+  overlay.width=canvas.clientWidth;overlay.height=canvas.clientHeight;
+  const ctx=overlay.getContext('2d');
+  for(const [role,select] of Object.entries(ports)){
+    const f=planarFaces.get(select.value);
+    if(!f?.normal)continue;
+    const [x,y]=viewport.projectPoint(f.center_mm);
+    const [u,v]=viewport.projectPoint(f.center_mm.map((p,i)=>p+f.normal[i]));
+    const len=Math.hypot(u-x,v-y), a=Math.atan2(v-y,u-x);
+    const enter=role==='inlet', color=enter?'#70baff':'#ffb56b';
+    ctx.save();ctx.translate(x,y);ctx.lineWidth=3;ctx.strokeStyle=color;ctx.fillStyle=color;
+    ctx.shadowColor='#071424';ctx.shadowBlur=3;
+    if(len<1e-6){
+      ctx.beginPath();ctx.arc(0,0,8,0,Math.PI*2);ctx.stroke();
+      ctx.font='bold 15px sans-serif';ctx.fillText(enter?'×':'•',-5,5);
+    }else{
+      ctx.rotate(a);
+      ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(44,0);ctx.stroke();
+      ctx.translate(enter?0:44,0);if(enter)ctx.rotate(Math.PI);
+      ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(-12,-6);ctx.lineTo(-12,6);ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+function reviewSetup(){
+  const box=byId('setup-review');box.hidden=!planarFaces.size;
+  if(box.hidden)return;
+  const text=id=>byId(id).selectedOptions[0]?.textContent||'—';
+  box.textContent=[text('fluid'),byId('temperature').value+' °C',text('flow-model'),
+    byId('inlet-value').value+' '+text('inlet-unit'),byId('inlet-equivalent').textContent,
+    text('mesh-method')+' '+byId('mesh-size').value+' mm',gdlEnabled()?'GDL '+byId('gdl-thickness').value+' mm':'GDL 없음',
+    text('compute-backend'), ...Object.entries(ports).map(([role,select])=>(role==='inlet'?'입구 ':'출구 ')+
+      (planarFaces.has(select.value)?'면 '+(planarFaces.get(select.value).id+1):'미지정'))].filter(Boolean).join(' · ');
+}
 function renderFaceOptions() {
+  const list=byId('face-list');
+  list.replaceChildren(...[...planarFaces.values()].map(face=>{
+    const item=workButton(faceLabel(face),()=>setPort(activePort,face.ref));
+    item.onmouseenter=item.onfocus=()=>viewport?.setFaceHighlights([...highlightedPorts,{id:face.id,color:[1,.93,.45,.95]}]);
+    item.onmouseleave=item.onblur=()=>viewport?.setFaceHighlights(highlightedPorts);
+    return item;
+  }));
   for (const select of [...Object.values(ports), byId('gdl-face')]) {
     const first = new Option('면 선택', '');
     first.disabled = true;
     select.replaceChildren(first, ...[...planarFaces.values()].map((face) => new Option(faceLabel(face), face.ref)));
     select.value = '';
+    select.onmouseover=e=>{
+      const face=planarFaces.get(e.target.value);
+      if(face)viewport?.setFaceHighlights([...highlightedPorts,{id:face.id,color:[1,.93,.45,.95]}]);
+    };
+    select.onmouseleave=()=>viewport?.setFaceHighlights(highlightedPorts);
   }
 }
 
@@ -586,39 +668,117 @@ function currentVaporFraction(prefix) {
   return Number.isFinite(props?.vaporFraction) ? props.vaporFraction : 0;
 }
 
+function currentFlowRefC(prefix) {
+  const raw = byId(prefix + 'inlet-flow-ref')?.value;
+  return raw === '0' || raw === '20' || raw === '25' ? Number(raw) : null;
+}
+
 function showHumidifiedControls(prefix) {
-  const humid = isHumidifiedFluid(byId(prefix + 'fluid')?.value);
+  const fluidKey = byId(prefix + 'fluid')?.value;
+  const humid = isHumidifiedFluid(fluidKey);
+  const gas = isGasFluid(fluidKey);
+  const isFlow = byId(prefix + 'inlet-condition')?.value === 'flow';
   const humField = byId(prefix + 'humidifier-field');
   const humInput = byId(prefix + 'humidifier-temperature');
   if (humField) humField.hidden = !humid;
   if (humInput) humInput.disabled = !humid;
   const basisField = byId(prefix + 'inlet-flow-basis-field');
-  if (basisField) basisField.hidden = !humid || byId(prefix + 'inlet-condition')?.value !== 'flow';
+  if (basisField) basisField.hidden = !humid || !isFlow;
+  const refField = byId(prefix + 'inlet-flow-ref-field');
+  if (refField) refField.hidden = !gas || !isFlow;
+  const stoichBox = byId(prefix + 'pemfc-stoich-box');
+  if (stoichBox) stoichBox.hidden = !isPemfcFluid(fluidKey);
+}
+
+function updatePemfcStoichiometry(prefix, area, speed) {
+  const note = byId(prefix + 'pemfc-stoich-note');
+  const fluidKey = byId(prefix + 'fluid')?.value;
+  if (!note) return;
+  if (!isPemfcFluid(fluidKey)) {
+    note.textContent = '';
+    delete note.dataset.tone;
+    return;
+  }
+  const tempC = byId(prefix + 'temperature')?.valueAsNumber;
+  const pressKpa = byId(prefix + 'reference-pressure')?.valueAsNumber;
+  const areaCm2 = byId(prefix + 'pemfc-area')?.valueAsNumber;
+  const jACm2 = byId(prefix + 'pemfc-current')?.valueAsNumber;
+  const refTempC = currentFlowRefC(prefix);
+  const basis = byId(prefix + 'inlet-flow-basis')?.value ?? 'dry';
+  const xv = isHumidifiedFluid(fluidKey) ? currentVaporFraction(prefix) : 0;
+  const actualMlMin = area > 0 && speed >= 0 ? speed * 60 * area : NaN;
+  const info = pemfcStoichiometry({
+    fluidKey,
+    actualMlMin,
+    temperatureC: tempC,
+    pressureKpa: pressKpa,
+    vaporFraction: xv,
+    refTempC,
+    basis,
+    activeAreaCm2: areaCm2,
+    currentDensityACm2: jACm2,
+  });
+  if (!info) {
+    note.textContent = '활성면적과 전류밀도에 0보다 큰 값을 입력하세요.';
+    delete note.dataset.tone;
+    return;
+  }
+  const unitLabel = refTempC !== null ? 'sccm' : 'mL/min';
+  const dryPct = format(info.dryFraction * 100, '%');
+  const gasMix = xv > 0 ? ` · ${info.reactantLabel} ${dryPct} / H₂O ${format(xv * 100, '%')}` : '';
+  if (info.lambda !== null) {
+    const low = info.lambda < 1;
+    note.textContent = `현재 λ = ${format(info.lambda)} · 소모율 ${format(info.utilizationPercent, '%')} · 이론 소비 ${format(info.stoichMlMin, unitLabel)} (${format(info.currentA, 'A')})${gasMix}`
+      + (low ? ' · 공급량 부족(λ < 1)' : '');
+    if (low) note.dataset.tone = 'warning'; else delete note.dataset.tone;
+  } else {
+    note.textContent = `이론 소비 ${format(info.stoichMlMin, unitLabel)} (${format(info.currentA, 'A')})${gasMix}`;
+    delete note.dataset.tone;
+  }
 }
 
 function updateInletEquivalent(prefix = '') {
   const area = prefix ? sourceInletArea(solveSource) : inletArea();
+  if(!prefix)requestAnimationFrame(reviewSetup);
   const speed = inletSpeed(prefix, area);
   const help = byId(prefix + 'inlet-equivalent');
   if (!help) return;
   help.hidden = !(area > 0 && speed >= 0);
   if (help.hidden) {
     help.textContent = '';
+    updatePemfcStoichiometry(prefix, area, speed);
     return;
   }
   if (byId(prefix + 'inlet-condition').value === 'flow') {
-    const humid = isHumidifiedFluid(byId(prefix + 'fluid')?.value);
+    const fluidKey = byId(prefix + 'fluid')?.value;
+    const humid = isHumidifiedFluid(fluidKey);
+    const gas = isGasFluid(fluidKey);
     const basis = byId(prefix + 'inlet-flow-basis')?.value ?? 'dry';
-    const x = currentVaporFraction(prefix);
+    const refTempC = gas ? currentFlowRefC(prefix) : null;
+    const tempC = byId(prefix + 'temperature')?.valueAsNumber;
+    const pressKpa = byId(prefix + 'reference-pressure')?.valueAsNumber;
+    const x = humid ? currentVaporFraction(prefix) : 0;
     const actualMlMin = speed * 60 * area;
-    const flowPrefix = humid && basis === 'dry' && x > 0
-      ? `실제 유량 ${formatFlowRate(actualMlMin)} (건조 ÷ (1 − ${format(x * 100, '%')})) · `
-      : humid ? `실제 유량 ${formatFlowRate(actualMlMin)} (입력 그대로) · ` : '';
+    const rawVal = byId(prefix + 'inlet-value').valueAsNumber;
+    const unit = byId(prefix + 'inlet-unit').value;
+    const parts = [];
+    if (refTempC !== null && Number.isFinite(rawVal) && rawVal >= 0) {
+      const cellDryMlMin = actualMlMin * (1 - x);
+      parts.push(`${format(rawVal * inletUnits.flow[unit])} sccm (${refTempC} °C) → 셀 조건 ${formatFlowRate(cellDryMlMin)}`);
+    }
+    if (humid) {
+      parts.push(basis === 'dry' && x > 0
+        ? `가습 총유량 ${formatFlowRate(actualMlMin)} (수증기 ${format(x * 100, '%')})`
+        : `가습 총유량 ${formatFlowRate(actualMlMin)} (입력 그대로)`);
+    }
+    const flowPrefix = parts.length ? parts.join(' → ') + ' · ' : '';
     help.textContent = flowPrefix + '입구 평균속도 ' + format(speed, 'm/s') + ' · ' + format(speed * 3.6, 'km/h');
+    updatePemfcStoichiometry(prefix, area, speed);
     return;
   }
   const altSpeed = byId(prefix + 'inlet-unit').value === 'km/h' ? format(speed, 'm/s') : format(speed * 3.6, 'km/h');
   help.textContent = '입구 체적 유량 ' + formatFlowRate(speed * 60 * area) + ' · ' + altSpeed;
+  updatePemfcStoichiometry(prefix, area, speed);
 }
 
 // Same rule as flow_setup.reynolds on the server.
@@ -674,6 +834,46 @@ function reynoldsWarns(info) {
 function showReynolds(id, info) {
   notice(id, reynoldsText(info));
   byId(id).dataset.tone = reynoldsWarns(info) ? 'warning' : '';
+}
+
+function machWarns(info) {
+  const ma = info?.mach ?? info?.max_mach;
+  return Boolean(info && Number.isFinite(ma) && ma >= MACH_INCOMPRESSIBLE_LIMIT);
+}
+
+function machText(info) {
+  if (!info || !Number.isFinite(info.mach)) return '';
+  const lead = info.basis === 'max_speed'
+    ? 'Maximum Mach (최대 마하수) ≈ ' + format(info.mach)
+    : 'Mach Number (입구 예상 마하수) ≈ ' + format(info.mach) + (info.peak ? ' (최대 유량 기준)' : '');
+  const sound = Number.isFinite(info.speed_of_sound_m_s) ? ' · 음속 ' + format(info.speed_of_sound_m_s, 'm/s') : '';
+  const state = machWarns(info)
+    ? ' · 비압축 가정 한계(Ma ≥ 0.3) 초과 · 현재 솔버는 비압축성이라 압축성 오차가 큽니다'
+    : ' · 비압축 가정 범위 (Ma < 0.3)';
+  return lead + sound + state;
+}
+
+function showMach(id, info) {
+  notice(id, machText(info));
+  byId(id).dataset.tone = machWarns(info) ? 'warning' : '';
+}
+
+function updateMach(prefix) {
+  const props = fluidProperties(byId(prefix + 'fluid').value,
+    byId(prefix + 'temperature').valueAsNumber, byId(prefix + 'reference-pressure').valueAsNumber,
+    byId(prefix + 'humidifier-temperature')?.valueAsNumber);
+  const sound = props?.speedOfSound;
+  const area = prefix ? sourceInletArea(solveSource) : inletArea();
+  const speed = inletSpeed(prefix, area);
+  const peak = Math.max(...scheduleRows(prefix).map(row => row.rate / (60 * area)));
+  const valid = Number.isFinite(sound) && sound > 0 && Number.isFinite(speed) && speed >= 0;
+  const maxSpeed = valid ? Math.max(speed, Number.isFinite(peak) ? peak : 0) : NaN;
+  showMach(prefix + 'mach-note', valid ? {
+    mach: maxSpeed / sound,
+    speed_of_sound_m_s: sound,
+    peak: peak > speed,
+    basis: 'inlet',
+  } : null);
 }
 
 function updateFlowModel(prefix, re) {
@@ -795,6 +995,7 @@ function estimateInput(prefix) {
     speed: inletSpeed(prefix, area), peakSpeed: Math.max(0, ...schedule.map(row => row.rate / (60 * area))),
     endTime: end, fixed: byId(prefix + 'time-step-mode').value === 'fixed', stepCount,
     saves: transient ? contourSaveCount(prefix, end, stepCount) : null,
+    restarts: transient ? schedule.length : 0,
     lastChange: Math.max(0, ...schedule.filter(row => row.time >= 0).map(row => row.time)),
     speedStats: environment?.solver_speed,
     // The saved-mesh form solves an existing mesh; the new-run form meshes first.
@@ -869,8 +1070,8 @@ function updateEstimate(prefix) {
   } else {
     rows.push(
       ['Estimated Solver Time (예상 계산 시간)', formatClock(estimate.seconds), '최대 ' + formatClock(estimate.maxSeconds).replace('약 ', '') + ' (' + formatCount(estimate.maxIterations) + '회 반복)'],
-      ['Iterations (반복 수)', '약 ' + formatCount(estimate.iterations) + '회', estimate.iterationsLearned
-        ? '이 PC 정상 해석의 중앙값' : '일반적인 수렴 반복 수'],
+      ['Iterations (반복 수)', '약 ' + formatCount(estimate.iterations) + '회', (estimate.iterationsLearned
+        ? '이 PC 정상 해석의 중앙값' : '일반적인 수렴 반복 수') + ' · 압력차·잔차 안정 시 자동 조기 종료'],
     );
   }
   rows.push(
@@ -916,6 +1117,7 @@ function updateEstimate(prefix) {
 
 function updateConditionNotes(prefix) {
   updateReynolds(prefix);
+  updateMach(prefix);
   updateEstimate(prefix);
   if (!prefix) updateSetupAlerts();
 }
@@ -939,7 +1141,7 @@ function updateSetupAlerts() {
   const alerts = {
     mesh: Boolean(documentState) && (!ports.inlet.value || !ports.outlet.value || (gdlEnabled() && !byId('gdl-face').value)),
     fluid: gdlEnabled() && byId('gdl-note').dataset.tone === 'warning',
-    boundary: byId('reynolds-note').dataset.tone === 'warning',
+    boundary: byId('reynolds-note').dataset.tone === 'warning' || byId('mach-note').dataset.tone === 'warning',
     solver: byId('flow-model-note').dataset.tone === 'warning',
     estimate: byId('run-estimate').dataset.tone === 'warning' && !byId('run-estimate').hidden,
   };
@@ -1101,13 +1303,16 @@ function syncPorts() {
     const face = planarFaces.get(ref);
     return face ? [{id: face.id, color}] : [];
   });
-  viewport?.setFaceHighlights([...Object.entries(ports).flatMap(([role, select]) => {
+  highlightedPorts=[...Object.entries(ports).flatMap(([role, select]) => {
     const face = planarFaces.get(select.value);
     return face ? [{id: face.id, color: portColors[role]}] : [];
-  }), ...(gdlFace ? [{id: gdlFace.id, color: portColors.gdl}] : []),
+  }), ...(gdlFace ? [{id: gdlFace.id, color: [...portColors.gdl.slice(0,3),.64]}] : []),
   ...roleHighlights(slipRefs, portColors.slip),
   ...roleHighlights(freestreamRefs, portColors.freestream),
-  ...roleHighlights(movingGroundRefs, portColors.movingGround)]);
+  ...roleHighlights(movingGroundRefs, portColors.movingGround)];
+  viewport?.setFaceHighlights(highlightedPorts);
+  requestAnimationFrame(drawPortArrows);
+  reviewSetup();
   updateSlipUi();
   updateBlockagePreview();
   setActivePort(activePort);
@@ -1219,7 +1424,7 @@ function previousPorts(source) {
 const conditionsKey = 'flowform-flow-conditions-v1';
 const conditionProjects = 20;
 const conditionFields = ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature',
-  'inlet-condition', 'inlet-unit', 'inlet-flow-basis',
+  'inlet-condition', 'inlet-unit', 'inlet-flow-basis', 'inlet-flow-ref', 'pemfc-area', 'pemfc-current', 'pemfc-target-lambda',
   'inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'compute-backend', 'end-time',
   'time-step-mode', 'time-step', 'save-mode', 'save-start', 'save-count', 'save-interval', 'mesh-size', 'mesh-method',
   'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'surface-refinement-target',
@@ -1265,7 +1470,7 @@ function restoreConditions(source) {
     if (element.tagName === 'SELECT' && ![...element.options].some(option => option.value === values[id])) return;
     element.value = values[id];
   };
-  for (const id of ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature', 'inlet-condition', 'inlet-flow-basis']) set(id);
+  for (const id of ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature', 'inlet-condition', 'inlet-flow-basis', 'inlet-flow-ref', 'pemfc-area', 'pemfc-current', 'pemfc-target-lambda']) set(id);
   showInletUnits('', values['inlet-unit']);
   for (const id of ['inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'end-time', 'time-step-mode',
     'time-step', 'save-mode', 'save-start', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness',
@@ -1513,7 +1718,15 @@ function resultFacts(run) {
   if (brief.result_time_s > 0) parts.push(format(brief.result_time_s, 's') + ' 시점');
   if (brief.gdl_inflow_percent !== null && brief.gdl_inflow_percent !== undefined) parts.push('GDL 유입 ' + format(brief.gdl_inflow_percent, '%'));
   let tone = '';
-  if (brief.converged === false) { parts.push('수렴 안 됨'); tone = 'warning'; }
+  if (run.setup?.mode === 'steady') {
+    parts.push(convergenceCell(brief));
+    if (brief.stop_reason && !brief.steady_early_converged) parts.push(brief.stop_reason);
+    if (brief.converged !== true) tone = 'warning';
+  }
+  if(run.note)parts.push(run.note.slice(0,100));
+  if(run.actual_s) parts.push('실제 '+formatDuration(run.actual_s));
+  if(run.predicted_s) parts.push('예상 '+formatDuration(run.predicted_s)+' · 신뢰도 '+(run.estimate_confidence||'낮음')
+    +(run.prediction_error_pct!=null?' · 오차 '+format(run.prediction_error_pct,'%'):''));
   if (brief.current_solver === false) parts.push('이전 솔버 설정');
   return [parts.join(' · '), tone];
 }
@@ -1565,8 +1778,135 @@ const isMeshRun = (run) => Boolean(run.mesh_only || run.setup?.mesh_only);
 const PROBLEM_STATES = ['failed', 'stopped'];
 const ACTIVE_STATES = ['queued', 'running'];
 
+const marked = new Set(), collapsed = new Set(), cancelling = new Set();
+const workFields = ['filter-project','filter-fluid','filter-mesh','filter-gdl','filter-result','min-cells','max-cells','date-from','date-to','group-mode','work-sort','keep-mode','star-only'];
+const readWork = id => byId(id).type === 'checkbox' ? byId(id).checked : byId(id).value;
+function reviewState(run) {
+  if (run.setup?.mode !== 'steady' || !run.brief || run.mesh_only) return '';
+  const text = convergenceCell(run.brief);
+  return run.brief.converged ? '수렴' : text.startsWith('차압') ? '차압 안정' : text;
+}
+function matchExtra(run) {
+  const s = run.setup||{}, n = run.brief?.cells;
+  const date=new Date(run.created_at);
+  const day=Number.isFinite(date.getTime()) ? new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,10) : '';
+  return [['filter-project',s.project_name],['filter-fluid',s.fluid],['filter-mesh',s.mesh_method],
+    ['filter-result',reviewState(run)],['filter-gdl',s.gdl?'yes':'no'],['keep-mode',run.keep?'yes':'no']]
+    .every(([id,value]) => !readWork(id) || readWork(id) === value)
+    && (!readWork('star-only') || run.star)
+    && (!readWork('min-cells') || n >= +readWork('min-cells')) && (!readWork('max-cells') || n <= +readWork('max-cells'))
+    && (!readWork('date-from') || day >= readWork('date-from')) && (!readWork('date-to') || day <= readWork('date-to'));
+}
+function fillChoices(runs) {
+  for (const [id,key,title] of [['filter-project','project_name','프로젝트'],['filter-fluid','fluid','유체'],['filter-mesh','mesh_method','메쉬']]) {
+    const choices = [...new Set(runs.map(r=>r.setup?.[key]).filter(Boolean))].sort();
+    const select = byId(id), saved = select.value;
+    if (select.dataset.values === JSON.stringify(choices)) continue;
+    select.dataset.values = JSON.stringify(choices);
+    select.replaceChildren(new Option(title + ' 전체',''), ...choices.map(v=>new Option(key==='fluid'?fluidNames[v]||v:key==='mesh_method'?meshNames[v]||v:v,v)));
+    if (choices.includes(saved)) select.value = saved;
+  }
+}
+async function manage(action, ids=[], fields={}) {
+  try {
+    await request('/api/flow/manage',{action,ids,...fields});
+    if (action==='keep') marked.clear();
+    historyKey='';
+    await refresh();
+  } catch (e) { alert(e.message); await refresh(); }
+}
+function workButton(label, click, title=label) {
+  const b=node('button','quiet',label);
+  b.type='button'; b.title=title; b.onclick=click;
+  return b;
+}
+function pickCount() {
+  for (const id of ['keep-picked','unkeep-picked']) byId(id).disabled = !marked.size;
+  byId('keep-picked').textContent = '선택 보관' + (marked.size ? ' (' + marked.size + ')' : '');
+}
+for (const id of ['keep-picked','unkeep-picked']) byId(id).onclick=()=>manage('keep',[...marked],{value:id==='keep-picked'});
+for (const id of workFields) byId(id).onchange=()=>{
+  if(id==='work-sort') {
+    historySort.key=readWork(id); historySort.ascending=false;
+    if(historySort.key!=='date') byId('group-mode').value='all';
+  }
+  showHistory(historyRuns);
+};
+byId('filter-reset').onclick=()=>{
+  for(const id of [...workFields,'history-search','history-kind','history-state']) {
+    const el=byId(id);
+    if(el.tagName==='SELECT') el.selectedIndex=0; else if(el.type==='checkbox') el.checked=false; else el.value='';
+  }
+  historySort.key='date';historySort.ascending=false;
+  showHistory(historyRuns);
+};
+let queueSignature='', liveEta=null;
+function predictionText(r){
+  if(!r.predicted_s)return '';
+  return '최초 예상 '+formatDuration(r.predicted_s)+' · 신뢰도 '+(r.estimate_confidence||'낮음')
+    +' (유사 기록 '+(r.similar_runs||0)+'건)'
+    +(r.actual_s?' · 실제 '+formatDuration(r.actual_s):'')
+    +(r.prediction_error_pct!=null?' · 오차 '+format(r.prediction_error_pct,'%'):'');
+}
+function renderQueue(queue,runs) {
+  const {order=[],paused=false}=queue;
+  const running=runs.filter(r=>r.status==='running');
+  const waiting=order.map(id=>runs.find(r=>r.id===id)).filter(Boolean);
+  for(const id of cancelling) if(!order.includes(id)) cancelling.delete(id);
+  const cancel=byId('queue-cancel'), toggle=byId('queue-toggle');
+  cancel.disabled=!cancelling.size;
+  cancel.onclick=()=>{if(confirm('선택한 대기 작업 ' + cancelling.size + '건을 취소할까요?')) manage('cancel',[...cancelling]);};
+  toggle.textContent=paused?'대기열 재개':'일시정지';
+  toggle.onclick=()=>manage(paused?'resume':'pause');
+  byId('queue-count').textContent='Queue · 실행 '+running.length+' / 대기 '+waiting.length+(paused?' · 일시정지':'');
+  const rows=[...running,...waiting];
+  let at=Date.now(), known=true, total=0;
+  const move=(id,index)=>{
+    if (!order.includes(id)) return;
+    const next=order.filter(x=>x!==id); next.splice(index,0,id); manage('order',next);
+  };
+  const signature=JSON.stringify([order,rows.map(r=>[r.id,r.status,r.label])]);
+  if(signature!==queueSignature){
+    queueSignature=signature;
+    byId('queue-list').replaceChildren(...rows.map(run=>{
+      const id=run.id, i=order.indexOf(id), row=node('div','queue-row');
+      if(i>=0){
+        const box=node('input');box.type='checkbox';box.checked=cancelling.has(id);box.title='취소할 작업 선택';
+        box.onchange=()=>{if(box.checked)cancelling.add(id);else cancelling.delete(id);cancel.disabled=!cancelling.size;};
+        row.append(box,node('b','',String(i+1)));
+        row.draggable=true;
+        row.ondragstart=e=>e.dataTransfer.setData('text/plain',id);
+        row.ondragover=e=>e.preventDefault();
+        row.ondrop=e=>{e.preventDefault();move(e.dataTransfer.getData('text/plain'),i);};
+      } else row.append(node('b','','실행 중'));
+      const link=node('a','',runTitle(run));link.href='/flow?run='+id+'#run-progress';
+      row.append(link,node('span','eta'));
+      if(i>=0) for(const [label,to,title] of [['⇈',0,'맨 앞으로'],['↑',i-1,'위로'],['↓',i+1,'아래로']]){
+        const b=workButton(label,()=>move(id,to),title);b.disabled=to<0||to>=order.length||to===i;row.append(b);
+      }
+      return row;
+    }));
+  }
+  const labels=byId('queue-list').querySelectorAll('.eta');
+  rows.forEach((r,i)=>{
+    const active=r.status==='running';
+    const elapsed=active?(Date.now()-Date.parse(r.started_at))/1000:0;
+    const seconds=active && liveEta?.id===r.id && liveEta.at>Date.now() ? (liveEta.at-Date.now())/1000 : r.predicted_s-elapsed;
+    known=known && seconds>0 && (active || !paused);
+    if(seconds>0){at+=seconds*1000;total+=seconds;}
+    labels[i].title=predictionText(r);
+    const progress=active && solverStage?.id===r.id && r.stage==='foamRun'
+      ? solverStage.text || (Number.isFinite(solverStage.pct)?format(solverStage.pct,'%'):'해석 중')
+      : active ? (Number.isFinite(r.mesh_progress) && r.stage==='mesh'?'메쉬 '+format(r.mesh_progress,'%'):r.stage) : '';
+    labels[i].textContent=(progress?progress+' · ':'')+(seconds>0?'약 '+formatDuration(seconds):'추정 중')+(known?' · '+runTimeFormat.format(at):'')+(r.predicted_s?' · 신뢰도 '+(r.estimate_confidence||'낮음'):'');
+  });
+  byId('queue-end').textContent=paused?'현재 실행은 계속됩니다. 재개 후 다음 작업을 시작합니다.':!rows.length?'등록된 작업 없음':
+    known?'총 약 '+formatDuration(total)+' · '+runTimeFormat.format(at)+' 완료 예정':'시간을 추정할 자료가 부족합니다.';
+}
+
 function historyFilters() {
   return {
+    work: workFields.map(readWork),
     words: byId('history-search').value.toLowerCase().split(/\s+/).filter(Boolean),
     kind: byId('history-kind').value,
     state: byId('history-state').value,
@@ -1574,12 +1914,13 @@ function historyFilters() {
 }
 
 function historyMatches(run, {words, kind, state}) {
+  if (!matchExtra(run) || (['failed','running','queued','stopped'].includes(state) && run.status!==state)) return false;
   if (kind === 'mesh' ? !isMeshRun(run) : kind && (isMeshRun(run) || run.setup?.mode !== kind)) return false;
   if (state === 'complete' && run.status !== 'complete') return false;
   if (state === 'problem' && !PROBLEM_STATES.includes(run.status)) return false;
   if (state === 'active' && !ACTIVE_STATES.includes(run.status)) return false;
   if (!words.length) return true;
-  const text = [runTitle(run), run.label, run.setup?.project_name, run.id, shapeFacts(run), conditionFacts(run),
+  const text = [runTitle(run), run.note, run.label, run.setup?.project_name, run.id, shapeFacts(run), conditionFacts(run),
     resultFacts(run)[0]].join(' ').toLowerCase();
   return words.every((word) => text.includes(word));
 }
@@ -1720,7 +2061,7 @@ const historyColumns = [
   {label: 'ΔP (Pa)', key: 'pressure', width: '9%'},
   {label: '최대 속도 (m/s)', key: 'speed', width: '12%'},
   {label: '날짜', key: 'date', width: '11%'},
-  {label: '동작', width: '130px'},
+  {label: '동작', width: '196px'},
 ];
 let historySort = {key: 'date', ascending: false};
 
@@ -1946,12 +2287,15 @@ async function pumpHistoryThumbnails() {
 function historyGroups(runs) {
   const groups = new Map();
   for (const run of runs) {
-    const key = Number.isNaN(Date.parse(run.created_at)) ? '' : new Date(run.created_at).toLocaleDateString('en-CA');
-    if (!groups.has(key)) groups.set(key, {label: runDay(run), runs: []});
+    const mode=readWork('group-mode'), s=run.setup||{};
+    const key=mode==='project'?s.project_name||'프로젝트 없음':mode==='batch'?
+      (s.flow_sweep_group?'유량 묶음 '+s.flow_sweep_group:s.refinement_group?'3단계 메쉬 '+s.refinement_group:'개별 실행'):
+      mode==='all'?'전체':new Date(run.created_at).toLocaleDateString('en-CA');
+    if(!groups.has(key)) groups.set(key,{label:mode==='date'?runDay(run):key,runs:[]});
     groups.get(key).runs.push(run);
   }
   const entries = [...groups.values()];
-  return historyView.value === 'details' && historySort.key === 'date' && historySort.ascending ? entries.reverse() : entries;
+  return entries;
 }
 
 function historyDetails(groups) {
@@ -1983,17 +2327,26 @@ function historyDetails(groups) {
   table.prepend(widths);
   for (const group of groups) {
     const body = table.createTBody();
-    const banner = node('th', 'history-day', group.label);
+    const banner = node('th', 'history-day');
+    banner.append(workButton((collapsed.has(group.label)?'▸ ':'▾ ')+group.label+' · '+group.runs.length,()=>{
+      if(collapsed.has(group.label))collapsed.delete(group.label);else collapsed.add(group.label);
+      historyKey='';showHistory(historyRuns);
+    }));
     banner.scope = 'rowgroup';
     banner.colSpan = historyColumns.length;
     body.insertRow().append(banner);
+    if(collapsed.has(group.label))continue;
     for (const run of [...group.runs].sort(historyOrder)) {
       const row = body.insertRow();
       row.insertCell().append(historyThumbnail(run));
       const title = node('span', 'run-title', runTitle(run));
       title.title = runTitle(run);
       row.insertCell().append(historyOpen(run, title));
-      row.insertCell().append(historyBadge(run));
+      const statusCell=row.insertCell();
+      statusCell.append(historyBadge(run));
+      if(reviewState(run))statusCell.append(node('div','subtle',reviewState(run)));
+      if(run.note)row.cells[1].append(node('div','work-note',run.note));
+      if(run.predicted_s)row.cells[1].append(node('div','work-note',predictionText(run)));
       const values = [historyValue(run, 'mode'), formatCount(run.brief?.cells),
         format(run.brief?.pressure_drop_pa), format(run.brief?.max_speed_m_s)];
       for (const value of values) {
@@ -2021,13 +2374,16 @@ function showHistory(runs) {
   if (kindEl) kindEl.hidden = historyTab === 'mesh';
   historyThumbnailRebuild.textContent = (historyTab === 'mesh' ? '메쉬' : '속력') + ' 단면 썸네일 갱신';
   const pool = historyTab === 'mesh' ? meshRuns : solveRuns;
+  fillChoices(runs);
   const filters = historyFilters();
+  for(const id of marked)if(!runs.some(r=>r.id===id))marked.delete(id);
+  pickCount();
   const key = JSON.stringify([historyTab, historyView.value, historySort, byId('archived-runs').checked, chosen, compareIds, filters,
-    runs.map((run) => [run.id, run.status, run.stage, run.label, run.stop_requested, Boolean(run.brief), run.thumbnail])]);
+    runs.map((run) => [run.id, run.status, run.stage, run.label, run.note, run.keep, run.star, run.stop_requested, Boolean(run.brief), run.thumbnail])]);
   if (key === historyKey) return;
   historyKey = key;
   const shown = pool.filter((run) => historyMatches(run, historyTab === 'mesh' ? {...filters, kind: ''} : filters));
-  const filtered = filters.words.length || (historyTab !== 'mesh' && filters.kind) || filters.state;
+  const filtered = shown.length !== pool.length || filters.words.length || (historyTab !== 'mesh' && filters.kind) || filters.state;
   const empty = byId('history-empty');
   empty.hidden = shown.length > 0;
   empty.textContent = pool.length ? '조건에 맞는 기록이 없습니다. 검색어나 필터를 바꿔 보세요.'
@@ -2039,10 +2395,14 @@ function showHistory(runs) {
   const list = byId('history-list');
   const focused = list.contains(document.activeElement) && document.activeElement.dataset.run;
   const scroll = list.scrollTop;
-  const groups = historyGroups(shown);
+  const groups = historyGroups(shown.sort(historyOrder));
   list.replaceChildren(...(historyView.value === 'details' && groups.length ? [historyDetails(groups)] : groups.map(group => {
     const section = node('section', 'history-group');
-    section.append(node('h3', 'history-day', group.label));
+    const fold=workButton((collapsed.has(group.label)?'▸ ':'▾ ')+group.label+' · '+group.runs.length,()=>{
+      if(collapsed.has(group.label)) collapsed.delete(group.label);else collapsed.add(group.label);
+      historyKey='';showHistory(historyRuns);
+    });
+    section.append(fold); if(collapsed.has(group.label)) return section;
     const rows = node('ul', historyView.value === 'list' ? 'history-rows' : 'history-grid');
     rows.append(...group.runs.map(runCard));
     section.append(rows);
@@ -2118,6 +2478,15 @@ function historyActions(run, title) {
   const actions = document.createElement('div');
   actions.className = 'history-actions';
   if (!run.archived) {
+    const tick=node('input');tick.type='checkbox';tick.title='보관할 실행 선택';tick.checked=marked.has(run.id);
+    tick.onchange=()=>{if(tick.checked)marked.add(run.id);else marked.delete(run.id);pickCount();};
+    const note=workButton(run.note?'메모 ●':'메모',()=>{
+      const text=prompt('연구 메모 (최대 2,000자)',run.note||'');
+      if(text!==null)manage('note',[run.id],{text});
+    },run.note||'연구 메모 작성');
+    const tag=node('label','compare-pick');tag.append(tick,' 보관');
+    actions.append(tag,workButton(run.star?'★':'☆',()=>manage('star',[run.id],{value:!run.star}),'즐겨찾기'),note);
+    if(run.keep)actions.append(node('small','','보관'));
     const rename = document.createElement('button');
     rename.type = 'button';
     rename.className = 'quiet';
@@ -2195,36 +2564,17 @@ function setCompared(id, on) {
   showDesignComparison();
 }
 
-function compareChange(row, base) {
-  if (row === base || !Number.isFinite(row.pressure_drop_pa) || !base || !Number.isFinite(base.pressure_drop_pa)
-      || base.pressure_drop_pa === 0) return row === base ? '기준' : '—';
-  const change = 100 * (row.pressure_drop_pa - base.pressure_drop_pa) / Math.abs(base.pressure_drop_pa);
-  return (change > 0 ? '+' : '') + format(change) + ' %';
-}
-
-function compareNotes(rows) {
-  const notes = [];
-  const distinct = key => new Set(rows.map(row => row[key])).size > 1;
-  const mismatched = rows.filter(reynoldsWarns);
-  if (mismatched.length) notes.push('Re 영역과 유동 모델이 맞지 않거나 천이 영역(Re 2,000~4,000)인 실행이 ' + mismatched.length
-    + '건 있습니다. 이 실행의 압력차로 결론을 내지 마세요.');
-  if (distinct('flow_model')) notes.push('층류와 k-ω SST 결과가 섞여 있어 압력차 차이에 유동 모델 차이가 함께 들어 있습니다.');
-  if (distinct('mesh_method') || distinct('mesh_mm')) {
-    notes.push('메쉬 방식이나 목표 메쉬 길이가 다른 실행이 섞여 있어 압력차 차이에 메쉬 영향이 함께 들어 있습니다.');
-  }
-  if (distinct('fluid') || distinct('rho') || distinct('mu')) notes.push('유체 물성이 다른 실행이 섞여 있습니다.');
-  if (distinct('gdl_thickness_mm') || distinct('gdl_permeability_in_plane_m2') || distinct('gdl_permeability_through_m2')) {
-    notes.push('GDL이 있는 실행과 없는 실행, 또는 GDL 두께·투과도가 다른 실행이 섞여 있습니다. 압력차 차이에 GDL 우회 흐름이 함께 들어 있습니다.');
-  }
-  if (rows.some(row => row.mode === 'transient')) notes.push('비정상 해석은 마지막 저장 시점의 압력차와 그때 입구를 지난 유량입니다.');
-  const unsettled = rows.filter(row => row.mode === 'steady' && row.converged === false
-    && !(row.pressure_drop_band_percent <= SETTLED_BAND_PERCENT));
-  if (unsettled.length) notes.push('압력차가 고정되지 않은 정상 해석이 ' + unsettled.length + '건 있습니다. 수렴 칸의 흔들림 폭보다 작은 차이로 결론을 내지 마세요.');
-  if (rows.some(row => row.current_solver === false)) notes.push('이전 솔버 설정(2026-11-28 이전 PIMPLE·SIMPLE, 또는 비직교 보정이 부족했던 사면체 메쉬)로 계산한 실행이 있습니다. 같은 조건으로 다시 계산하면 압력차가 조금 다를 수 있습니다.');
-  return notes;
-}
-
+let openPair;
+byId('pair-open').onclick=()=>{
+  const rows=compareRows.filter(r=>!r.error);
+  if(rows.length!==2)return;
+  openPair ??= pairedContours(request);
+  openPair(rows.map(r=>({...r,statusLabel:convergenceCell(r),
+    initialZ:sectionFraction(historyThumbnailRuns.find(item=>item.id===r.id)||{},'z')})));
+};
 async function showDesignComparison() {
+  byId('pair-open').disabled=true;
+  byId('pair-open').textContent='컨투어 비교 '+compareIds.length+'/2';
   const version = ++compareVersion;
   const out = byId('design-compare-data');
   const notes = byId('design-compare-notes');
@@ -2233,6 +2583,8 @@ async function showDesignComparison() {
   if (!compareIds.length) {
     compareRows = [];
     byId('design-compare-csv').disabled = true;
+    byId('design-compare-pq-wrap').hidden = true;
+    setChartPublication(byId('design-compare-pq-chart'), null);
     out.replaceChildren();
     notes.hidden = true;
     byId('design-compare-basis').hidden = true;
@@ -2248,16 +2600,24 @@ async function showDesignComparison() {
   }
   if (version !== compareVersion) return;
   compareRows = rows;
+  byId('pair-open').disabled=rows.length!==2 || rows.some(r=>r.error);
   const valid = rows.filter(row => !row.error);
   const base = valid[0];
+  const hasChannel = valid.some(row => row.channel_width_mm != null);
   const hasManifold = valid.some(row => row.manifold);
+  const pqShown = renderDpQChart(byId('design-compare-pq-chart'), valid, 700, 260, {
+    onChartPublication: (svg, name, xLabel, xUnit, yLabel, yUnit, series, options) =>
+      chartPublication(svg, base, name, xLabel, xUnit, yLabel, yUnit, series, options),
+    onClearPublication: (svg) => setChartPublication(svg, null),
+  });
+  byId('design-compare-pq-wrap').hidden = !pqShown;
   chartPublication(out, base, 'design-comparison', 'Case', '', 'Pressure Drop', 'Pa',
     valid.map((row, index) => ({name: row.label || row.project_name || row.id, scatter: true,
       points: [[index + 1, row.pressure_drop_pa]]})), {integerX: true});
   const table = document.createElement('table');
   const header = table.createTHead().insertRow();
-  for (const title of ['실행', '형상', '해석', '모델', 'GDL', '유체', '입구 유량 (mL/min)', '평균 속도 (m/s)', 'Re',
-    '메쉬', '목표 길이 (mm)', '셀 수', '압력차 (Pa)', '기준 대비', ...(hasManifold ? ['채널 유량 CV (%)'] : []), '최대 속력 (m/s)', '수렴', '']) {
+  for (const title of ['실행', '형상', ...(hasChannel ? ['유로 치수 (폭 / R)'] : []), '해석', '모델', 'GDL', '유체', '입구 유량 (mL/min)', '평균 속도 (m/s)', 'Re',
+    '메쉬', '목표 길이 (mm)', '셀 수', '압력차 (Pa)', '기준 대비', ...(hasManifold ? ['채널 유량 CV (%)'] : []), '최대 속력 (m/s)', '최대 Ma', '수렴', '']) {
     const th = document.createElement('th');
     th.textContent = title;
     header.append(th);
@@ -2268,19 +2628,23 @@ async function showDesignComparison() {
     if (row === base) tr.className = 'current-run';
     const link = document.createElement('a');
     link.href = '/flow?run=' + row.id + '#results-title';
-    link.textContent = row.label || row.project_name || row.id;
+    link.textContent = row.label || row.project_name || shortRunId(row.id);
     link.title = row.id;
     tr.insertCell().append(link);
     if (row.error) {
       const cell = tr.insertCell();
-      cell.colSpan = hasManifold ? 16 : 15;
+      cell.colSpan = 16 + (hasChannel ? 1 : 0) + (hasManifold ? 1 : 0);
       cell.className = 'compare-error';
       cell.textContent = row.error;
     } else {
       const shape = [row.project_name, inletSizeText({area_mm2: row.inlet_area_mm2}, row.inlet_sides_mm),
         row.volume_mm3 > 0 ? '체적 ' + formatVolume(row.volume_mm3) : ''].filter(Boolean).join(' · ');
+      const channelSize = row.channel_width_mm != null
+        ? format(row.channel_width_mm, 'mm') + ' / ' + (row.turn_radius_mm > 0 ? 'R ' + format(row.turn_radius_mm, 'mm') : '직각')
+        : '—';
       const cells = [
         [row.manifold ? row.manifold.toUpperCase() + '형 평행 유로' : '', shape].filter(Boolean).join(' · ') || '—',
+        ...(hasChannel ? [channelSize] : []),
         row.mode === 'transient' ? '비정상 · ' + format(row.result_time_s, 's') : '정상',
         flowModelNames[row.flow_model] ?? row.flow_model ?? '—',
         row.gdl_thickness_mm == null ? '없음' : format(row.gdl_thickness_mm, 'mm') + ' · 유입 ' + format(row.gdl_inflow_percent, '%'),
@@ -2288,14 +2652,21 @@ async function showDesignComparison() {
         format(row.flow_ml_min), format(row.mean_speed_m_s),
         Number.isFinite(row.re) ? formatCount(Math.round(row.re)) : '—',
         meshNames[row.mesh_method] ?? row.mesh_method ?? '—', format(row.mesh_mm), formatCount(row.cells),
-        format(row.pressure_drop_pa), compareChange(row, base),
+        format(row.pressure_drop_pa), compareChange(row, base, format),
         ...(hasManifold ? [format(row.channel_flow_cv_percent)] : []), format(row.max_speed_m_s),
-        convergenceCell(row),
+        Number.isFinite(row.max_mach) ? format(row.max_mach) : '—',
+        [convergenceCell(row), !row.steady_early_converged && row.stop_reason].filter(Boolean).join(' · '),
       ];
       for (const value of cells) tr.insertCell().textContent = value;
-      if (reynoldsWarns(row)) tr.cells[8].dataset.tone = 'warning';
+      const reIndex = hasChannel ? 9 : 8;
+      const gdlIndex = hasChannel ? 5 : 4;
+      const maxMaIndex = (hasChannel ? 15 : 14) + (hasManifold ? 1 : 0) + 1;
+      if (reynoldsWarns(row)) tr.cells[reIndex].dataset.tone = 'warning';
+      if (row.compressible_warning || (Number.isFinite(row.max_mach) && row.max_mach >= MACH_INCOMPRESSIBLE_LIMIT)) {
+        tr.cells[maxMaIndex].dataset.tone = 'warning';
+      }
       if (row.cad_revision) tr.cells[1].title = 'CAD 버전 ' + row.cad_revision;
-      if (row.gdl_thickness_mm != null) tr.cells[4].title = '투과도 면 방향 ' + format(row.gdl_permeability_in_plane_m2, 'm²')
+      if (row.gdl_thickness_mm != null) tr.cells[gdlIndex].title = '투과도 면 방향 ' + format(row.gdl_permeability_in_plane_m2, 'm²')
         + ' · 두께 방향 ' + format(row.gdl_permeability_through_m2, 'm²');
     }
     const remove = document.createElement('button');
@@ -2307,46 +2678,24 @@ async function showDesignComparison() {
   }
   const meshes = [...new Set(valid.map(row => (meshNames[row.mesh_method] ?? row.mesh_method) + ' ' + format(row.mesh_mm, 'mm')))];
   const basis = byId('design-compare-basis');
-  basis.textContent = '메쉬 조건: ' + (meshes.join(', ') || '—') + '. 메쉬 독립성은 아직 확인되지 않았습니다. '
+  basis.textContent = '메쉬 조건: ' + (meshes.join(', ') || '—') + '. 메쉬 독립성은 각 실행의 3단계 계산에서 확인하세요. '
     + '입구 유량은 결과 시점에 입구를 지난 유량이고, Re는 그 유량과 입구 수력직경 기준입니다.';
   basis.hidden = !valid.length;
   out.replaceChildren(table);
-  const messages = compareNotes(valid);
+  const messages = compareNotes(valid, {reynoldsWarns});
+  if (pqShown) messages.push('ΔP–Q · 빈 원은 미수렴 또는 수렴 미확인입니다. 같은 유량의 중복점과 빈 원은 선으로 연결하지 않습니다.');
   notes.replaceChildren(...messages.map(text => Object.assign(document.createElement('li'), {textContent: text})));
   notes.hidden = !messages.length;
   byId('design-compare-csv').disabled = !valid.length;
 }
 
-function csvCell(value) {
-  if (value == null) return '';
-  const text = String(value);
-  return /[",\r\n]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text;
-}
-
 function saveComparisonCsv() {
   const valid = compareRows.filter(row => !row.error);
   if (!valid.length) return;
-  const base = valid[0];
-  const columns = ['id', 'label', 'project_name', 'cad_revision', 'created_at', 'mode', 'flow_model', 'result_time_s', 'fluid',
-    'rho', 'mu', 'inlet_area_mm2', 'inlet_long_mm', 'inlet_short_mm', 'volume_mm3', 'hydraulic_diameter_mm', 'flow_ml_min', 'mean_speed_m_s', 're', 'regime',
-    'mesh_method', 'mesh_mm', 'cells', 'pressure_drop_pa', 'max_speed_m_s', 'flux_imbalance_percent', 'converged',
-    'pressure_drop_band_percent', 'solver_profile', 'current_solver', 'gdl_thickness_mm', 'gdl_permeability_in_plane_m2', 'gdl_permeability_through_m2', 'gdl_inflow_percent'];
-  if (valid.some(row => row.manifold)) columns.push('manifold', 'channel_flow_cv_percent');
-  const headers = columns.map(column => ({rho: 'rho_kg_m3', mu: 'mu_pa_s'})[column] ?? column);
-  const after = columns.indexOf('pressure_drop_pa') + 1;
-  headers.splice(after, 0, 'pressure_drop_vs_baseline_percent');
-  const lines = [headers.join(',')];
-  for (const row of valid) {
-    const derived = {inlet_long_mm: row.inlet_sides_mm?.[0], inlet_short_mm: row.inlet_sides_mm?.[1]};
-    const values = columns.map(column => column in derived ? derived[column] : row[column]);
-    const change = base.pressure_drop_pa ? 100 * (row.pressure_drop_pa - base.pressure_drop_pa) / Math.abs(base.pressure_drop_pa) : null;
-    values.splice(after, 0, change);
-    lines.push(values.map(csvCell).join(','));
-  }
   const now = new Date();
   const two = value => String(value).padStart(2, '0');
   const stamp = now.getFullYear() + two(now.getMonth() + 1) + two(now.getDate()) + '-' + two(now.getHours()) + two(now.getMinutes());
-  const url = URL.createObjectURL(new Blob(['﻿' + lines.join('\r\n') + '\r\n'], {type: 'text/csv;charset=utf-8'}));
+  const url = URL.createObjectURL(new Blob([buildComparisonCsv(valid)], {type: 'text/csv;charset=utf-8'}));
   const anchor = Object.assign(document.createElement('a'), {href: url, download: 'flowform-design-comparison-' + stamp + '.csv'});
   anchor.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -2470,6 +2819,7 @@ function showRunTiming(run, update) {
   const start = Date.parse(run?.started_at ?? run?.created_at);
   const finished = Date.parse(run?.finished_at);
   const elapsedUntil = active ? now : Number.isFinite(finished) ? finished : runTiming.lastRunningAt;
+  notice('initial-prediction',active?predictionText(run):'');
   const panel = byId('run-timing');
   panel.hidden = !run || run.mesh_only || run.result_source === 'sample'
     || !Number.isFinite(start) || !Number.isFinite(elapsedUntil);
@@ -2482,7 +2832,7 @@ function showRunTiming(run, update) {
   byId('run-finish-card').hidden = terminal && !Number.isFinite(finished);
   if (terminal) {
     if (Number.isFinite(finished)) {
-      notice('run-timing-note', '');
+      notice('run-timing-note', predictionText(run));
       byId('run-finish-label').textContent = run.status === 'complete' ? '실제 완료 시각' : '실제 종료 시각';
       byId('run-finish').textContent = runTimeFormat.format(finished);
     } else {
@@ -2523,6 +2873,7 @@ function showRunTiming(run, update) {
     notice('run-timing-note', '');
     return;
   }
+  liveEta={id:run.id,at:estimatedFinish};
   remaining.textContent = formatDuration(Math.ceil(remainingMs / 1000));
   byId('run-finish').textContent = runTimeFormat.format(estimatedFinish);
   notice('run-timing-note', transient
@@ -2579,7 +2930,7 @@ function showProgress(run) {
   byId('stop-run').disabled=Boolean(run?.stop_requested || run?.finish_requested || (run && requestingFinish === run.id));
   byId('stop-run').textContent=run?.stop_requested ? '중지 요청됨' : run?.status==='queued' ? '대기 취소' : '해석 중단';
   const finish = byId('finish-run');
-  finish.hidden = sample || run?.status !== 'running' || run.setup?.mode !== 'transient'
+  finish.hidden = sample || run?.status !== 'running' || !['transient', 'steady'].includes(run.setup?.mode)
     || (run.stage !== 'foamRun' && !run.finish_requested);
   finish.disabled = Boolean(run?.finish_requested || run?.stop_requested || (run && requestingFinish === run.id));
   finish.textContent = run?.finish_requested ? '결과 저장 중' : '여기까지 계산하고 결과 보기';
@@ -2818,6 +3169,33 @@ function showMeshFaces() {
 }
 
 function meshModel(data, axis, surfaceWireframe, hidden = meshHidden) {
+  if (data.binary) {
+    const {pointsF32, triIndices, edgeIndices} = data;
+    const positions = new Float32Array(triIndices.length * 3);
+    for (let i = 0; i < triIndices.length; i++) {
+      const p = triIndices[i] * 3;
+      const o = i * 3;
+      positions[o] = pointsF32[p];
+      positions[o + 1] = pointsF32[p + 1];
+      positions[o + 2] = pointsF32[p + 2];
+    }
+    const edgePositions = new Float32Array(edgeIndices.length * 3);
+    for (let i = 0; i < edgeIndices.length; i++) {
+      const p = edgeIndices[i] * 3;
+      const o = i * 3;
+      edgePositions[o] = pointsF32[p];
+      edgePositions[o + 1] = pointsF32[p + 1];
+      edgePositions[o + 2] = pointsF32[p + 2];
+    }
+    const flatNormal = axis === 'x' ? [1, 0, 0] : axis === 'y' ? [0, 1, 0] : axis === 'z' ? [0, 0, 1] : null;
+    const faces = positions.length ? [{id: 'section', positions, color: gridColors.section, flatNormal}] : [];
+    const bounds = [...data.bounds_mm];
+    if (axis) {
+      const coordinate = sectionAxes.indexOf(axis);
+      bounds[coordinate] = bounds[coordinate + 3] = data.section_position_mm;
+    }
+    return {domain: faces.length ? {bounds, faces, edges: [], edgePositions} : null, wireframe: axis ? surfaceWireframe : null};
+  }
   const points = data.points_mm;
   const faces = [];
   const triangles = (polygons) => {
@@ -2875,18 +3253,87 @@ byId('mesh-thumbnail').onclick = () => {
   saveThumbnail(meshThumbnailRun, meshViewport, byId('mesh-canvas'), byId('mesh-thumbnail-status'));
 };
 
-async function loadMeshPreview(resetView) {
+async function fetchMeshSectionBinary(runId, axis, fraction, signal, draft = false) {
+  const key = runId + ':' + axis + ':' + fraction;
+  if (!draft && meshSliceCache.has(key)) {
+    const cached = meshSliceCache.get(key);
+    meshSliceCache.delete(key);
+    meshSliceCache.set(key, cached);
+    return cached;
+  }
+  const params = new URLSearchParams({axis, fraction, format: 'bin'});
+  if (draft) params.set('draft', '1');
+  const response = await fetch(runPath + '/' + runId + '/mesh-preview?' + params, {signal});
+  if (!response.ok) {
+    let message = '저장된 메쉬 단면을 읽을 수 없습니다.';
+    try {
+      const body = await response.json();
+      if (body?.error) message = body.error;
+    } catch {}
+    throw new Error(message);
+  }
+  const {meta, buffer, dataOffset} = parseBinaryPayload(await response.arrayBuffer());
+  let off = dataOffset;
+  const pointsF32 = new Float32Array(buffer, off, meta.n_points * 3);
+  off += pointsF32.byteLength;
+  const triIndices = new Uint32Array(buffer, off, meta.n_tri_indices);
+  off += triIndices.byteLength;
+  const edgeIndices = new Uint32Array(buffer, off, meta.n_edge_indices);
+  const data = {...meta, binary: true, pointsF32, triIndices, edgeIndices};
+  if (!draft) {
+    meshSliceCache.set(key, data);
+    while (meshSliceCache.size > 220) {
+      meshSliceCache.delete(meshSliceCache.keys().next().value);
+    }
+  }
+  return data;
+}
+
+function stopMeshPreload() {
+  meshPreloadAbort?.abort();
+  meshPreloadAbort = null;
+}
+
+async function startMeshPreload() {
+  stopMeshPreload();
+  const axis = byId('mesh-section')?.value;
+  if (readMeshSliceMode() !== 'preload' || !meshRunId || !['x', 'y', 'z'].includes(axis) || byId('mesh-clip')?.checked) return;
+  const controller = new AbortController();
+  meshPreloadAbort = controller;
+  const curSlot = Math.round(sliceFraction() * (MESH_PRELOAD_STEPS - 1));
+  const slots = Array.from({length: MESH_PRELOAD_STEPS}, (_, i) => i)
+    .sort((a, b) => Math.abs(a - curSlot) - Math.abs(b - curSlot));
+  const fracs = slots
+    .map(s => s / (MESH_PRELOAD_STEPS - 1))
+    .filter(f => !meshSliceCache.has(meshRunId + ':' + axis + ':' + f));
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < fracs.length && !controller.signal.aborted) {
+      const f = fracs[cursor++];
+      try {
+        await fetchMeshSectionBinary(meshRunId, axis, f, controller.signal, false);
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+    }
+  };
+  await Promise.all([worker(), worker()]);
+}
+
+async function loadMeshPreview(resetView, {interactive = false} = {}) {
   if (!meshRunId || !meshViewport) return;
-  previewAbort?.abort();
+  if (!interactive) previewAbort?.abort();
   const controller = new AbortController();
   previewAbort = controller;
   const axis = byId('mesh-section').value;
   const fraction = sliceFraction();
   const clip = axis && axis !== 'quality' && byId('mesh-clip').checked;
-  meshThumbnailReady = false;
-  byId('mesh-thumbnail').disabled = true;
+  if (!interactive) {
+    meshThumbnailReady = false;
+    byId('mesh-thumbnail').disabled = true;
+    notice('mesh-preview-status', axis ? '단면 계산 중' : '메쉬 불러오는 중');
+  }
   const parameters = axis ? '?' + new URLSearchParams({axis, fraction, ...(clip ? {clip: 1} : {})}) : '';
-  notice('mesh-preview-status', axis ? '단면 계산 중' : '메쉬 불러오는 중');
   try {
     if (axis==='quality') {
       const [q,surface]=await Promise.all([request(runPath+'/'+meshRunId+'/quality-map',undefined,controller.signal),meshSurface(meshRunId)]);
@@ -2909,17 +3356,22 @@ async function loadMeshPreview(resetView) {
       meshThumbnailReady = Boolean(domain || surface.wireframe);
       byId('mesh-thumbnail').disabled = !meshThumbnailReady;
       byId('mesh-canvas').setAttribute('aria-label','비직교각 ' + limit + '도 초과 셀 위치');
-      meshCaptureLines = ['실행 ' + meshRunId, '비직교각 ' + format(limit, '°') + ' 초과 · ' + formatCount(over) + '셀'];
+      meshCaptureLines = ['실행 ' + shortRunId(meshRunId), '비직교각 ' + format(limit, '°') + ' 초과 · ' + formatCount(over) + '셀'];
       return;
     }
     let data, wireframe;
+    const draftMode = interactive && readMeshSliceMode() === 'fast';
     if (axis) {
       [data, wireframe] = await Promise.all([
-        request(runPath + '/' + meshRunId + '/mesh-preview' + parameters, undefined, controller.signal),
+        clip
+          ? request(runPath + '/' + meshRunId + '/mesh-preview' + parameters, undefined, controller.signal)
+          : fetchMeshSectionBinary(meshRunId, axis, fraction, controller.signal, draftMode),
         wireframeForRun(meshRunId),
       ]);
+      lastMeshWireframe = wireframe;
     } else {
       ({data, wireframe} = await meshSurface(meshRunId));
+      lastMeshWireframe = wireframe;
     }
     if (controller.signal.aborted) return;
     meshBounds = data.bounds_mm;
@@ -2940,7 +3392,7 @@ async function loadMeshPreview(resetView) {
     const label = counts?.hexahedra ? ((counts.tetrahedra || counts.prisms) ? '혼합 메쉬' : '육면체 메쉬') : '사면체 메쉬';
     const cellCount = Object.values(counts ?? {}).reduce((sum, count) => sum + count, 0);
     const placement = axis ? '단면 ' + axis.toUpperCase() + ' = ' + captureLength(data.section_position_mm) : '전체 표면';
-    meshCaptureLines = ['실행 ' + meshRunId, [label, placement, cellCount ? '전체 ' + formatCount(cellCount) + '셀' : ''].filter(Boolean).join(' · ')];
+    meshCaptureLines = ['실행 ' + shortRunId(meshRunId), [label, placement, cellCount ? '전체 ' + formatCount(cellCount) + '셀' : ''].filter(Boolean).join(' · ')];
     canvas.setAttribute('aria-label', axis
       ? label + ' 단면, ' + meshEntry.label() : '입구·출구·벽 ' + label + ' 표면');
     let message = '';
@@ -2971,6 +3423,13 @@ function showMeshPreview(run) {
   updateMeshFaceTools();
   previewAbort?.abort();
   clearTimeout(previewTimer);
+  stopMeshPreload();
+  stopMeshSweep();
+  meshSweepExporting?.abort();
+  meshSliceBusy = false;
+  meshSliceQueued = false;
+  meshSliceCache.clear();
+  lastMeshWireframe = null;
   meshViewport?.setModel(null);
   notice('mesh-preview-status', '');
   byId('mesh-preview').hidden = !meshRunId;
@@ -2978,7 +3437,7 @@ function showMeshPreview(run) {
   if (!meshViewport) {
     try {
       meshViewport = createViewport(byId('mesh-canvas'), {
-        inspectMesh: true, onPick: selectMeshFace, captureName: 'Mesh',
+        inspectMesh: true, captureFrames: true, onPick: selectMeshFace, captureName: 'Mesh',
         captureDetails: () => ({title: 'Mesh (메쉬)', lines: meshCaptureLines, id: meshRunId,
           project: shownRun?.setup?.project_name || shownRun?.label}),
       });
@@ -3070,21 +3529,6 @@ function showMesh(run) {
     ? 'OpenFOAM 메쉬 검사는 해석 실행 시 진행됩니다.' : '';
 }
 
-function svgNode(name, attributes, value) {
-  const node = document.createElementNS('http://www.w3.org/2000/svg', name);
-  for (const [key, attribute] of Object.entries(attributes)) node.setAttribute(key, attribute);
-  if (value !== undefined) node.textContent = value;
-  return node;
-}
-
-// Round axis ticks (1-2-5 steps) covering [min, max]: about `count` intervals.
-function niceTicks(min, max, count = 5) {
-  const step = niceStep((max - min) / count);
-  const first = Math.floor(min / step + 1e-9), last = Math.ceil(max / step - 1e-9);
-  // toPrecision drops floating-point noise such as 0.30000000000000004.
-  return Array.from({length: last - first + 1}, (_, i) => Number(((first + i) * step).toPrecision(12)));
-}
-
 function chartPublication(host, run, name, xLabel, xUnit, yLabel, yUnit, series, options = {}) {
   const project = run?.setup?.project_name || run?.project_name || run?.label;
   const {panel, ...axes} = options;
@@ -3159,10 +3603,13 @@ function showResults(run) {
   notice('sample-result-note', summary && run.result_source === 'sample'
     ? '표시 검증용 데이터입니다. OpenFOAM 솔버에서 계산한 유동 결과가 아닙니다.' : '');
   notice('early-result-note', summary && run.finished_early
-    ? '사용자가 종료한 시점까지의 결과 · ' + format(Number(summary.time_directory), 's')
-      + ' / 설정한 종료 시각 ' + format(run.setup.end_time_s, 's') : '');
+    ? (run.setup.mode === 'steady'
+      ? '사용자가 종료한 시점까지의 결과 · ' + formatCount(Number(summary.time_directory)) + '회 반복'
+      : '사용자가 종료한 시점까지의 결과 · ' + format(Number(summary.time_directory), 's')
+        + ' / 설정한 종료 시각 ' + format(run.setup.end_time_s, 's')) : '');
   const reynolds = summary && run.reynolds;
   showReynolds('reynolds-result-note', reynolds && {...reynolds, peak: false});
+  showMach('mach-result-note', summary && run.mach);
   contourPanel.setRun(live ? {...run, contours: true} : summary ? run : null);
   timeHistory.setRun(run);
   updatePathPressure(summary && !run.mesh_only ? run : null);
@@ -3192,7 +3639,22 @@ function showResults(run) {
     ['Outlet Pressure (출구 평균 압력)', format(summary.outlet_pressure_pa, 'Pa')],
   ];
   byId('pressure-data').replaceChildren(...pressure.map(([term, value]) => description(term, value)));
-  notice('convergence-note', summary.steady_converged === false ? unconvergedText(summary) : '');
+  const convergenceNote = byId('convergence-note');
+  if (run.setup?.mode === 'steady' && run.result_source !== 'sample') {
+    const status = convergenceCell({...summary, converged: summary.steady_converged});
+    const reason = summary.stop_reason || (run.finished_early ? '사용자 조기 종료' : '');
+    const count = summary.early_stop_iteration ?? Number(summary.time_directory);
+    const band = summary.pressure_drop_band_percent;
+    const info = [status, reason !== status && reason, Number.isFinite(count) && formatCount(count) + '회',
+      Number.isFinite(band) ? '차압 변동 ' + format(band, '%') + (count < 100 ? ' (100회 미만)' : '') : '차압 변동 미기록',
+      status === '판정 불가' ? '기록이 부족합니다. 재검증하세요.'
+        : summary.steady_converged === false && '참고용으로만 사용하세요.'];
+    notice('convergence-note', info.filter(Boolean).join(' · '));
+    convergenceNote.dataset.tone = summary.steady_converged === true ? 'ok' : 'warning';
+  } else {
+    notice('convergence-note', '');
+    convergenceNote.dataset.tone = '';
+  }
   renderResultFacts(run);
   if (run.setup?.mode === 'transient' && summary.aerodynamics && externalFlow(run.setup)) refreshAerodynamics(run, null);
   drawChart(run.profile);
@@ -3212,6 +3674,9 @@ function renderResultFacts(run, aeroOverride = null) {
   const facts = [
     ['Cells (셀 수)', formatCount(summary.cells)],
     ['Maximum Speed (최대 속력)', format(summary.max_speed_m_s, 'm/s')],
+    ...(run.mach ? [['Maximum Mach (최대 마하수)', format(run.mach.mach) + ' (음속 ' + format(run.mach.speed_of_sound_m_s, 'm/s') + ')']] : []),
+    ...(run.pemfc?.stoichiometry != null ? [['Stoichiometry (당량비 · λ)',
+      `${format(run.pemfc.stoichiometry)} (소모율 ${format(run.pemfc.utilization_percent, '%')} · j=${format(run.pemfc.current_density_a_cm2, 'A/cm²')}, A=${format(run.pemfc.active_area_cm2, 'cm²')})`]] : []),
     ['Mean Speed (셀 평균 속력)', format(summary.mean_speed_m_s, 'm/s')],
     ['Flux Imbalance (경계 유량 불일치율)', format(imbalance, '%')],
     ...(run.setup?.gdl ? [
@@ -3303,52 +3768,26 @@ async function refreshAerodynamics(run, startSec = null) {
   } catch { /* Keep stored summary.aerodynamics when recomputation is unavailable. */ }
 }
 
-// A steady run that hit the iteration limit: its pressure drop may still have
-// settled (cfd_case.pressure_drop_stability). Below this spread it is reported as fixed.
-const SETTLED_BAND_PERCENT = 0.01;
-function unconvergedText(summary) {
-  const band = summary.pressure_drop_band_percent;
-  if (band == null) return '잔차 수렴 기준을 충족하기 전에 최대 반복수에 도달했습니다.';
-  if (band <= SETTLED_BAND_PERCENT) {
-    return '잔차는 수렴 기준에 닿지 않았지만 압력차는 ' + formatCount(summary.pressure_drop_settled_iteration)
-      + '번째 반복부터 변하지 않았습니다(마지막 반복 구간 변동 ' + format(band, '%') + '). 압력차는 사용해도 됩니다.';
-  }
-  return '압력차가 마지막 반복 구간에서 ' + format(band, '%') + ' 흔들립니다. 정상 상태가 없는 흐름일 수 있습니다(Re, 형상 확인). '
-    + '비정상 해석으로 시간 평균을 보거나, 결과를 비교할 때 이 폭을 오차로 보세요.';
-}
-function convergenceCell(row) {
-  if (row.mode === 'transient') return '—';
-  if (row.converged == null) return '미기록';
-  if (row.converged) return '수렴';
-  const band = row.pressure_drop_band_percent;
-  return band == null ? '미수렴' : band <= SETTLED_BAND_PERCENT ? '압력차 고정' : '흔들림 ±' + format(band / 2, '%');
-}
-
 const comparison = byId('mesh-compare');
-// Grid convergence of the pressure drop from the server (flow_setup.grid_convergence).
 function convergenceLines(c, rows) {
   if (!c) return [];
-  const fineSize = rows?.find((row) => row.id === c.ids?.[0])?.size;
-  const fineText = fineSize > 0 ? '미세 메쉬 길이(' + format(fineSize) + ' mm)' : '미세 메쉬 길이';
   const pct = (value) => '±' + format(value) + ' %';
-  const lines = [];
+  const lines = ['해석 수렴 ' + c.converged_count + '/3' + (c.missing_convergence
+    ? ' · 기록 누락으로 신뢰성 판정 보류' : !c.all_converged ? ' · 미수렴 포함, 참고값' : '')];
+  if (Number.isFinite(c.change_fine_percent)) lines.push('중간 → 미세 메쉬 차압 변화 ' + format(c.change_fine_percent, '%'));
   if (c.status === 'converged') {
-    lines.push('세 메쉬의 압력차가 같습니다. 메쉬 오차는 무시할 수 있습니다.');
+    lines.push('세 메쉬의 압력차가 같습니다.');
   } else if (c.status === 'monotonic') {
     lines.push('메쉬 수렴 지수 GCI (압력차): 중간 메쉬 ' + pct(c.gci_medium) + ' · 미세 메쉬 ' + pct(c.gci_fine)
       + ' · 관측 차수 p ' + format(c.order) + ' · 메쉬 무한 세분 외삽값 ' + format(c.extrapolated) + ' Pa');
-    lines.push(c.gci_medium <= 2 ? '중간 메쉬(3단계 계산의 기준 크기)로도 형상 비교에 충분합니다.'
-      : c.gci_medium <= 5 ? '형상끼리 압력차가 중간 메쉬 GCI의 2배(약 ' + format(2 * c.gci_medium) + ' %) 넘게 달라야 의미 있는 차이입니다.'
-        : c.gci_fine <= 5 ? '중간 메쉬의 메쉬 오차가 큽니다. 목표 메쉬 길이를 ' + fineText + ' 이하로 두고 형상을 비교하세요.'
-          : '미세 메쉬도 메쉬 오차가 큽니다. 목표 메쉬 길이를 ' + fineText + '보다 작게 하고 3단계 계산을 다시 하세요.');
     if (c.order > c.order_used) lines.push('관측 차수가 2보다 커서 오차 범위는 차수 2로 보수적으로 계산했습니다.');
     if (c.order < 0.5) lines.push('관측 차수가 낮아 아직 점근 범위 밖일 수 있습니다. 더 촘촘한 메쉬로 다시 확인하세요.');
   } else if (c.status === 'oscillatory') {
-    lines.push('메쉬를 바꿀 때 압력차가 오르내립니다(진동 수렴). 세 값 범위의 절반, 중간 메쉬 기준 ' + pct(c.gci_medium) + '를 불확도로 봅니다.');
+    lines.push('메쉬를 바꿀 때 압력차가 오르내립니다(진동 수렴). 추가 세분화를 권장합니다. 세 값 범위의 절반, 중간 메쉬 기준 ' + pct(c.gci_medium) + '를 불확도로 봅니다.');
   } else {
     lines.push('메쉬를 촘촘히 해도 압력차 변화가 줄지 않아 메쉬 오차를 추정할 수 없습니다. 목표 메쉬 길이를 줄여 다시 3단계 계산하세요.');
   }
-  if (!c.all_converged) lines.push('일부 실행이 잔차 수렴 기준에 도달하지 못해 이 판정은 신뢰하기 어렵습니다.');
+
   if (!c.own_group) lines.push('이 실행이 속하지 않은 가장 최근 3단계 계산 결과로 판정했습니다.');
   return lines;
 }
@@ -3356,8 +3795,8 @@ function showConvergence(c, rows) {
   const box = byId('grid-convergence');
   const lines = convergenceLines(c, rows);
   box.hidden = !lines.length;
-  box.dataset.level = !c ? '' : c.status === 'converged' || (c.status === 'monotonic' && c.gci_medium <= 2) ? 'ok'
-    : c.status === 'monotonic' && c.gci_medium <= 5 ? 'fair' : 'poor';
+  box.dataset.level = !c ? '' : !c.all_converged ? 'poor'
+    : ['converged', 'monotonic'].includes(c.status) ? 'ok' : 'fair';
   box.replaceChildren(...lines.map((line) => Object.assign(document.createElement('p'), {textContent: line})));
 }
 // Same-condition steady runs (app.mesh_comparison), coarse to fine. The same mesh solved
@@ -3456,7 +3895,7 @@ byId('refine-three').onclick = async event => {
   button.disabled = true;
   try {
     const result = await request(runPath + '/' + comparison.dataset.run + '/solve', {refine:true});
-    byId('refine-status').textContent = '거친·중간·미세 메쉬 순으로 계산합니다. 실행 기록 ' + result.ids.join(' · ');
+    byId('refine-status').textContent = '거친·중간·미세 메쉬 순으로 계산합니다. 실행 기록 ' + result.ids.map(shortRunId).join(' · ');
     refresh();
   } catch (error) { byId('refine-status').textContent = error.message; }
   finally { refreshButtons(); }
@@ -3481,6 +3920,12 @@ function showRun(run) {
     if (run.status === 'complete' && document.body.dataset.step === 'run') navigateStep('mesh');
   }
   showResults(run);
+  const sweepBtn = byId('open-sweep-compare');
+  if (sweepBtn) {
+    const sweepGroup = run?.setup?.flow_sweep_group;
+    sweepBtn.hidden = !sweepGroup;
+    sweepBtn.dataset.group = sweepGroup || '';
+  }
   if (run && run.id === pendingFinishPreview && ['complete', 'failed', 'stopped'].includes(run.status)) {
     pendingFinishPreview = null;
     if (run.status === 'complete' && document.body.dataset.step === 'run') navigateStep('results');
@@ -3492,7 +3937,7 @@ async function refresh() {
   clearTimeout(pollId);
   const version = ++refreshVersion;
   try {
-    const {runs} = await request(runPath);
+    const {runs,queue} = await request(runPath);
     if (version !== refreshVersion) return;
     if (!chosen && runs.length) chooseRun(runs[0].id, 'replaceState');
     const selected = runs.find((run) => run.id === chosen);
@@ -3500,6 +3945,7 @@ async function refresh() {
     const finishedKey=runs.filter(r=>r.status==='complete' && r.setup.refinement_group).map(r=>r.id).join(',');
     if(comparison.dataset.finished!==finishedKey) {comparison.dataset.finished=finishedKey;compareMeshes();}
     historyThumbnailRuns = runs;
+    renderQueue(queue||{},runs);
     const knownIds = new Set(runs.map(run => run.id));
     for (const id of historyRebuildIds) {
       if (!knownIds.has(id)) historyRebuildIds.delete(id);
@@ -3561,6 +4007,8 @@ async function submitRun(event) {
   notice('request-error', '');
   try {
     Object.assign(body,timedInputs(''));
+    const input=estimateInput('');
+    if(input) {const estimate=estimateRun(input);body._estimate=meshOnly?estimate?.overhead?.seconds:estimate?.totalSeconds;}
     const run = await request(runPath, body);
     pendingMeshPreview = meshOnly ? run.id : null;
     chooseRun(run.id, 'pushState');
@@ -3752,14 +4200,22 @@ function showContourSaveFields(prefix) {
   notice(prefix + 'save-preview', text);
 }
 
-function inletSpeed(prefix, area, unit = byId(prefix + 'inlet-unit').value) {
-  const value = byId(prefix + 'inlet-value').valueAsNumber;
+function inletValueToSpeed(prefix, area, value, unit = byId(prefix + 'inlet-unit').value) {
   if (unit in inletUnits.speed) return value * inletUnits.speed[unit];
+  const fluidKey = byId(prefix + 'fluid')?.value;
   const basis = byId(prefix + 'inlet-flow-basis')?.value ?? 'dry';
-  const actual = isHumidifiedFluid(byId(prefix + 'fluid')?.value)
-    ? actualFlowRate(value, currentVaporFraction(prefix), basis)
+  const tempC = byId(prefix + 'temperature')?.valueAsNumber;
+  const pressKpa = byId(prefix + 'reference-pressure')?.valueAsNumber;
+  const refTempC = isGasFluid(fluidKey) ? currentFlowRefC(prefix) : null;
+  const xv = isHumidifiedFluid(fluidKey) ? currentVaporFraction(prefix) : 0;
+  const actual = isGasFluid(fluidKey)
+    ? actualFlowRate(value, xv, isHumidifiedFluid(fluidKey) ? basis : 'actual', tempC, pressKpa, refTempC)
     : value;
   return actual * inletUnits.flow[unit] / (60 * area);
+}
+
+function inletSpeed(prefix, area, unit = byId(prefix + 'inlet-unit').value) {
+  return inletValueToSpeed(prefix, area, byId(prefix + 'inlet-value').valueAsNumber, unit);
 }
 
 function showInletUnits(prefix, selected) {
@@ -3775,10 +4231,18 @@ function showInletUnits(prefix, selected) {
 function setInletValue(prefix, speed, area) {
   const unit = byId(prefix + 'inlet-unit').value;
   let converted = unit in inletUnits.speed ? speed / inletUnits.speed[unit] : speed * 60 * area / inletUnits.flow[unit];
-  if (!(unit in inletUnits.speed) && isHumidifiedFluid(byId(prefix + 'fluid')?.value)
-      && (byId(prefix + 'inlet-flow-basis')?.value ?? 'dry') === 'dry') {
-    const x = currentVaporFraction(prefix);
-    if (x > 0 && x < 1) converted *= (1 - x);
+  const fluidKey = byId(prefix + 'fluid')?.value;
+  if (!(unit in inletUnits.speed) && isGasFluid(fluidKey)) {
+    if (isHumidifiedFluid(fluidKey) && (byId(prefix + 'inlet-flow-basis')?.value ?? 'dry') === 'dry') {
+      const x = currentVaporFraction(prefix);
+      if (x > 0 && x < 1) converted *= (1 - x);
+    }
+    const factor = gasThermalFactor(
+      byId(prefix + 'temperature')?.valueAsNumber,
+      byId(prefix + 'reference-pressure')?.valueAsNumber,
+      currentFlowRefC(prefix),
+    );
+    if (factor > 0) converted /= factor;
   }
   if (Number.isFinite(converted)) byId(prefix + 'inlet-value').value = Number(converted.toPrecision(12));
 }
@@ -3801,7 +4265,12 @@ function showOutletFields(prefix) {
 function boundaryInputs(prefix, area) {
   const value = id => byId(prefix + id).value;
   const number = id => byId(prefix + id).valueAsNumber;
-  const humid = isHumidifiedFluid(value('fluid'));
+  const fluidKey = value('fluid');
+  const humid = isHumidifiedFluid(fluidKey);
+  const gas = isGasFluid(fluidKey);
+  const refTempC = gas && value('inlet-condition') === 'flow' ? currentFlowRefC(prefix) : null;
+  const areaCm2 = byId(prefix + 'pemfc-area')?.valueAsNumber;
+  const jACm2 = byId(prefix + 'pemfc-current')?.valueAsNumber;
   return {
     inlet_speed_m_s: inletSpeed(prefix, area),
     flow_model: value('flow-model'),
@@ -3811,6 +4280,11 @@ function boundaryInputs(prefix, area) {
     outlet_pressure_pa: number('outlet-pressure'),
     temperature_c: number('temperature'),
     reference_pressure_kpa: number('reference-pressure'),
+    ...(refTempC !== null ? {inlet_flow_ref_c: refTempC} : {}),
+    ...(isPemfcFluid(fluidKey) && areaCm2 > 0 && jACm2 > 0 ? {
+      pemfc_active_area_cm2: areaCm2,
+      pemfc_current_density_a_cm2: jACm2,
+    } : {}),
     ...(humid ? {
       humidifier_temperature_c: number('humidifier-temperature'),
       vapor_mole_fraction: currentVaporFraction(prefix),
@@ -3821,6 +4295,78 @@ function boundaryInputs(prefix, area) {
 
 function sourceInletArea(run) {
   return run?.mesh?.inlet_area_mm2 ?? run?.setup?.inlet?.area_mm2;
+}
+
+function parseFlowSweepEntries() {
+  const raw = byId('saved-flow-sweep-values')?.value ?? '';
+  const tokens = raw.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  const values = [];
+  for (const token of tokens) {
+    const num = Number(token);
+    if (!Number.isFinite(num) || num <= 0) return {error: '모든 유량·속도는 0보다 큰 숫자여야 합니다.'};
+    if (values.some(v => Math.abs(v - num) <= 1e-9 * Math.max(1, v, num))) {
+      return {error: '중복된 값이 있습니다. 서로 다른 값을 입력하세요.'};
+    }
+    values.push(num);
+  }
+  if (values.length < 2 || values.length > 12) return {error: '2~12개의 값을 쉼표로 구분해 입력하세요.'};
+  return {values};
+}
+
+function syncSavedFlowSweep(fillDefaults = false) {
+  const toggle = byId('saved-flow-sweep-enabled');
+  const fields = byId('saved-flow-sweep-fields');
+  const input = byId('saved-flow-sweep-values');
+  const unitSpan = byId('saved-flow-sweep-unit');
+  const note = byId('saved-flow-sweep-note');
+  const submitBtn = byId('mesh-solve-submit');
+  if (!toggle || !fields) return;
+  const steady = byId('saved-mode').value === 'steady';
+  const area = sourceInletArea(solveSource);
+  const allowed = steady && (byId('saved-inlet-condition').value === 'speed' || area > 0);
+  toggle.disabled = !allowed;
+  if (!allowed) toggle.checked = false;
+  fields.hidden = !toggle.checked;
+  const unit = byId('saved-inlet-unit').value;
+  const kind = byId('saved-inlet-condition').value;
+  const humid = kind === 'flow' && isHumidifiedFluid(byId('saved-fluid').value);
+  const basisText = humid && byId('saved-inlet-flow-basis')?.value === 'dry' ? ' · 건조 기준' : '';
+  unitSpan.textContent = `(${inletUnitLabel(unit)}${basisText})`;
+  if (toggle.checked && fillDefaults && !input.value.trim()) {
+    const base = byId('saved-inlet-value').valueAsNumber;
+    const seed = Number.isFinite(base) && base > 0 ? base : 100;
+    input.value = [0.5, 0.75, 1, 1.25, 1.5].map(m => Number((seed * m).toPrecision(3))).join(', ');
+  }
+  if (!toggle.checked) {
+    submitBtn.textContent = '해석 실행';
+    note.textContent = '';
+    delete note.dataset.tone;
+    return;
+  }
+  const parsed = parseFlowSweepEntries();
+  if (parsed.error) {
+    submitBtn.textContent = '유량 묶음 실행';
+    note.textContent = parsed.error;
+    note.dataset.tone = 'warning';
+    return;
+  }
+  submitBtn.textContent = `유량 묶음 실행 (${parsed.values.length}건)`;
+  const rho = byId('saved-rho').valueAsNumber;
+  const mu = byId('saved-mu').valueAsNumber;
+  const dh = hydraulicDiameter(solveSource?.setup?.inlet);
+  const speeds = parsed.values.map(v => inletValueToSpeed('saved-', area, v, unit));
+  if (Number.isFinite(rho) && Number.isFinite(mu) && rho > 0 && mu > 0 && dh > 0) {
+    const res = speeds.map(s => rho * s * (dh * 1e-3) / mu);
+    const minRe = Math.min(...res), maxRe = Math.max(...res);
+    const chosenModel = byId('saved-flow-model').value;
+    const warns = res.some(re => re >= 2000 && re < 4000) || res.some(re => recommendedModel(re) !== chosenModel);
+    note.textContent = `예상 Re ${formatCount(Math.round(minRe))} ~ ${formatCount(Math.round(maxRe))}`
+      + (warns ? ' · 천이/모델 경계 구간이 포함되어 있습니다.' : ' · 정상 해석을 순차 실행합니다.');
+    if (warns) note.dataset.tone = 'warning'; else delete note.dataset.tone;
+  } else {
+    note.textContent = `${parsed.values.length}건을 순차 실행하고 완료 후 ΔP–Q 곡선으로 비교합니다.`;
+    delete note.dataset.tone;
+  }
 }
 
 function openMeshSolveDialog() {
@@ -3834,6 +4380,9 @@ function openMeshSolveDialog() {
     temperature: setup.temperature_c ?? 20, 'reference-pressure': setup.reference_pressure_kpa ?? 101.325,
     'humidifier-temperature': setup.humidifier_temperature_c ?? 86,
     'inlet-flow-basis': setup.inlet_flow_basis ?? 'dry',
+    'inlet-flow-ref': setup.inlet_flow_ref_c != null ? String(setup.inlet_flow_ref_c) : '',
+    'pemfc-area': setup.pemfc?.active_area_cm2 ?? 1,
+    'pemfc-current': setup.pemfc?.current_density_a_cm2 ?? 1,
     'compute-backend': defaultComputeBackend(),
     mode: setup.mode, 'end-time': setup.end_time_s ?? 0.1,
     'time-step-mode': setup.time_step_mode ?? (setup.step_count ? 'fixed' : 'adaptive'),
@@ -3861,9 +4410,15 @@ function openMeshSolveDialog() {
     + (bounds ? ' 메쉬 범위: ' + 'xyz'.split('').map((axis, i) => axis + ' ' + formatDisplayNumber(bounds[i])
       + '~' + formatDisplayNumber(bounds[i + 3])).join(', ') + ' mm' : '');
   byId('saved-inlet-condition').options[1].disabled = !(inletArea > 0);
-  byId('mesh-solve-source').textContent = solveSource.id + ' · 목표 메쉬 길이 '
+  const solveSourceEl = byId('mesh-solve-source');
+  solveSourceEl.textContent = shortRunId(solveSource.id) + ' · 목표 메쉬 길이 '
     + format(setup.mesh_mm, 'mm') + ' · 입구 면적 ' + formatArea(inletArea);
+  solveSourceEl.title = solveSource.id;
   showTransientFields('saved-');
+  const sweepToggle = byId('saved-flow-sweep-enabled');
+  if (sweepToggle) sweepToggle.checked = false;
+  if (byId('saved-flow-sweep-values')) byId('saved-flow-sweep-values').value = '';
+  syncSavedFlowSweep(false);
   updateConditionNotes('saved-');
   notice('mesh-solve-error', '');
   byId('mesh-solve-dialog').showModal();
@@ -3873,19 +4428,40 @@ async function submitSavedMesh(event) {
   event.preventDefault();
   if (submitting || !solveSource || !canRunSolver()) return;
   const source = solveSource;
+  const sweepOn = Boolean(byId('saved-flow-sweep-enabled')?.checked);
+  const area = sourceInletArea(source);
   const body = {
     fluid: byId('saved-fluid').value, rho: byId('saved-rho').valueAsNumber, mu: byId('saved-mu').valueAsNumber,
     compute_backend: byId('saved-compute-backend').value,
-    ...boundaryInputs('saved-', sourceInletArea(source)), mode: byId('saved-mode').value,
+    ...boundaryInputs('saved-', area), mode: byId('saved-mode').value,
     live: byId('saved-mode').value === 'transient',
   };
+  if (sweepOn) {
+    const parsed = parseFlowSweepEntries();
+    if (parsed.error) {
+      notice('mesh-solve-error', parsed.error);
+      return;
+    }
+    const unit = byId('saved-inlet-unit').value;
+    body.flow_sweep_speeds_m_s = parsed.values.map(v => inletValueToSpeed('saved-', area, v, unit));
+    body.flow_sweep_labels = parsed.values.map(v => `${formatDisplayNumber(v)} ${inletUnitLabel(unit)}`);
+  }
   submitting = true;
   refreshButtons();
   notice('mesh-solve-error', '');
   notice('request-error', '');
   try {
     Object.assign(body,timedInputs('saved-'));
-    const run = await request(runPath + '/' + source.id + '/solve', body);
+    const input=estimateInput('saved-');
+    if(input) body._estimate=estimateRun(input)?.totalSeconds;
+    const res = await request(runPath + '/' + source.id + '/solve', body);
+    const run = res.run ?? res;
+    if (Array.isArray(res.ids)) {
+      for (const id of res.ids) {
+        if (!compareIds.includes(id) && compareIds.length < compareLimit) compareIds.push(id);
+      }
+      saveCompared();
+    }
     byId('mesh-solve-dialog').close();
     chooseRun(run.id, 'pushState');
     navigateStep('run');
@@ -3948,7 +4524,20 @@ document.querySelectorAll('[data-mesh-view]').forEach((button) => {
 byId('mesh-fit').onclick = () => meshViewport?.fit();
 byId('mesh-hide-face').onclick = hideMeshFace;
 byId('mesh-show-faces').onclick = showMeshFaces;
-byId('mesh-clip').onchange = () => loadMeshPreview(false);
+byId('mesh-clip').onchange = () => { stopMeshSweep(); stopMeshPreload(); loadMeshPreview(false).then(() => startMeshPreload()); };
+const meshSliceModeSelect = byId('mesh-slice-mode');
+if (meshSliceModeSelect) {
+  meshSliceModeSelect.value = readMeshSliceMode();
+  meshSliceModeSelect.onchange = () => {
+    writeMeshSliceMode(meshSliceModeSelect.value);
+  };
+}
+window.addEventListener('flowform:slice-mode', (event) => {
+  const mode = event.detail;
+  if (meshSliceModeSelect && meshSliceModeSelect.value !== mode) meshSliceModeSelect.value = mode;
+  if (mode === 'preload') startMeshPreload();
+  else stopMeshPreload();
+});
 const meshWireframeSlider = byId('mesh-wireframe-opacity');
 if (meshWireframeSlider) {
   meshWireframeSlider.oninput = () => {
@@ -3978,13 +4567,192 @@ byId('mesh-section').onchange = (event) => {
   byId('mesh-section-view').hidden = !section;
   byId('mesh-patch-key').hidden = section;
   if (section) showSlicePosition();
-  loadMeshPreview(true);
+  stopMeshSweep();
+  stopMeshPreload();
+  loadMeshPreview(true).then(() => startMeshPreload());
 };
+async function triggerMeshSlice() {
+  if (meshSliceBusy) {
+    meshSliceQueued = true;
+    return;
+  }
+  meshSliceBusy = true;
+  try {
+    await loadMeshPreview(false, {interactive: true});
+  } finally {
+    meshSliceBusy = false;
+  }
+  if (meshSliceQueued) {
+    meshSliceQueued = false;
+    triggerMeshSlice();
+  }
+}
+
+const meshSweepPlayBtn = byId('mesh-sweep-play');
+const meshSweepSecondsInput = byId('mesh-sweep-seconds');
+const meshSweepLoopCheck = byId('mesh-sweep-loop');
+const meshSweepExportBtn = byId('mesh-sweep-export');
+const meshSweepStatusEl = byId('mesh-sweep-status');
+let meshSweepRaf = 0;
+let meshSweepExporting = null;
+
+if (meshSweepExportBtn && !webmAvailable()) {
+  meshSweepExportBtn.disabled = true;
+  meshSweepExportBtn.title = '영상 저장은 최신 Chrome 또는 Edge에서 사용할 수 있습니다.';
+}
+
+function stopMeshSweep() {
+  if (meshSweepRaf) {
+    cancelAnimationFrame(meshSweepRaf);
+    meshSweepRaf = 0;
+  }
+  if (meshSweepPlayBtn) meshSweepPlayBtn.textContent = '스윕 재생';
+}
+
+function applyMeshSweepFraction(frac) {
+  const slider = byId('mesh-position');
+  slider.value = String(Math.round(Math.max(0, Math.min(1, frac)) * 1000));
+  showSlicePosition();
+  const axis = byId('mesh-section').value;
+  if (readMeshSliceMode() === 'preload' && ['x', 'y', 'z'].includes(axis) && !byId('mesh-clip').checked && lastMeshWireframe) {
+    const snapFrac = Math.round(sliceFraction() * (MESH_PRELOAD_STEPS - 1)) / (MESH_PRELOAD_STEPS - 1);
+    const cached = meshSliceCache.get(meshRunId + ':' + axis + ':' + snapFrac);
+    if (cached) {
+      meshViewport.setModel(meshModel(cached, axis, lastMeshWireframe));
+      return;
+    }
+  }
+  triggerMeshSlice();
+}
+
+function startMeshSweep() {
+  if (meshSweepRaf) { stopMeshSweep(); return; }
+  const axis = byId('mesh-section').value;
+  if (!meshRunId || !['x', 'y', 'z'].includes(axis) || meshSweepExporting) return;
+  const durationMs = Math.min(30, Math.max(1, Number(meshSweepSecondsInput?.value) || 6)) * 1000;
+  const bounce = Boolean(meshSweepLoopCheck?.checked);
+  let startFrac = sliceFraction();
+  if (startFrac >= 0.999) startFrac = 0;
+  const startedAt = performance.now() - startFrac * durationMs;
+  if (meshSweepPlayBtn) meshSweepPlayBtn.textContent = '스윕 정지';
+  if (meshSweepStatusEl) meshSweepStatusEl.textContent = '';
+  const tick = (now) => {
+    if (!meshSweepRaf) return;
+    const elapsed = now - startedAt;
+    let frac;
+    if (bounce) {
+      const cycle = (elapsed % (durationMs * 2)) / durationMs;
+      frac = cycle <= 1 ? cycle : 2 - cycle;
+    } else {
+      frac = elapsed / durationMs;
+      if (frac >= 1) {
+        applyMeshSweepFraction(1);
+        stopMeshSweep();
+        if (readMeshSliceMode() !== 'standard') loadMeshPreview(false, {interactive: false});
+        return;
+      }
+    }
+    applyMeshSweepFraction(frac);
+    meshSweepRaf = requestAnimationFrame(tick);
+  };
+  meshSweepRaf = requestAnimationFrame(tick);
+}
+
+if (meshSweepPlayBtn) meshSweepPlayBtn.onclick = startMeshSweep;
+if (meshSweepExportBtn) {
+  meshSweepExportBtn.onclick = async () => {
+    if (meshSweepExporting) { meshSweepExporting.abort(); return; }
+    const axis = byId('mesh-section').value;
+    const canvas = byId('mesh-canvas');
+    if (!meshRunId || !['x', 'y', 'z'].includes(axis) || !meshViewport || !canvas.clientWidth || !canvas.clientHeight) return;
+    stopMeshSweep();
+    stopMeshPreload();
+    const plan = sweepPlan(meshSweepSecondsInput?.value, 24, Boolean(meshSweepLoopCheck?.checked));
+    const controller = new AbortController();
+    meshSweepExporting = controller;
+    meshSweepExportBtn.textContent = '저장 취소';
+    if (meshSweepPlayBtn) meshSweepPlayBtn.disabled = true;
+    const slider = byId('mesh-position');
+    const savedPos = slider.value;
+    const id = meshRunId;
+    const clip = byId('mesh-clip').checked;
+    const output = document.createElement('canvas');
+    const scale = Math.min(1, 960 / canvas.clientWidth, 640 / canvas.clientHeight);
+    output.width = Math.max(2, 2 * Math.round(canvas.clientWidth * scale / 2));
+    output.height = 2 * Math.round(canvas.clientHeight * scale / 2) + 46;
+    const ctx = output.getContext('2d');
+    try {
+      const wireframe = await wireframeForRun(id);
+      controller.signal.throwIfAborted();
+      const blob = await encodeWebm(output, plan, async (_index, slot) => {
+        const frac = plan.fractions[slot];
+        const data = clip
+          ? await request(runPath + '/' + id + '/mesh-preview?' + new URLSearchParams({axis, fraction: frac, clip: 1}), undefined, controller.signal)
+          : await fetchMeshSectionBinary(id, axis, frac, controller.signal, false);
+        controller.signal.throwIfAborted();
+        slider.value = String(Math.round(frac * 1000));
+        showSlicePosition();
+        const model = meshModel(data, axis, wireframe);
+        meshViewport.setModel(model);
+        if (model.domain || model.wireframe) meshViewport.setFocus('domain');
+        ctx.fillStyle = '#101923';
+        ctx.fillRect(0, 0, output.width, output.height);
+        if (!meshViewport.captureTo(ctx, 0, 46, output.width, output.height - 46)) {
+          throw new Error('메쉬 단면을 화면에 표시한 상태에서 다시 영상으로 저장해 주세요.');
+        }
+        ctx.fillStyle = '#eef5fc';
+        ctx.font = '600 15px system-ui, sans-serif';
+        ctx.fillText('Mesh (메쉬) · ' + axis.toUpperCase() + ' = ' + captureLength(data.section_position_mm), 14, 20, output.width - 28);
+        ctx.font = '13px system-ui, sans-serif';
+        ctx.fillText('단면의 메쉬 셀 ' + formatCount(data.section_cells) + '개', 14, 39, output.width - 28);
+        if (meshSweepStatusEl && (slot % 5 === 0 || slot + 1 === plan.samples.length)) {
+          meshSweepStatusEl.textContent = '스윕 저장 중 · ' + (slot + 1) + ' / ' + plan.samples.length + '장';
+        }
+      }, controller.signal);
+      controller.signal.throwIfAborted();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `flowform-${id}-mesh-${axis}-sweep.webm`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (meshSweepStatusEl) meshSweepStatusEl.textContent = 'WebM 저장 완료';
+    } catch (error) {
+      if (!controller.signal.aborted && error.name !== 'AbortError' && meshSweepStatusEl) {
+        meshSweepStatusEl.textContent = error.message;
+      } else if (meshSweepStatusEl) {
+        meshSweepStatusEl.textContent = '저장이 취소되었습니다.';
+      }
+    } finally {
+      if (meshSweepExporting === controller) meshSweepExporting = null;
+      meshSweepExportBtn.textContent = 'WebM 저장';
+      if (meshSweepPlayBtn) meshSweepPlayBtn.disabled = false;
+      slider.value = savedPos;
+      showSlicePosition();
+      loadMeshPreview(false);
+    }
+  };
+}
+
 byId('mesh-position').oninput = () => {
+  stopMeshSweep();
   showSlicePosition();
   clearTimeout(previewTimer);
-  previewAbort?.abort();
-  previewTimer = setTimeout(() => loadMeshPreview(false), 40);
+  const axis = byId('mesh-section').value;
+  if (readMeshSliceMode() === 'preload' && ['x', 'y', 'z'].includes(axis) && !byId('mesh-clip').checked && lastMeshWireframe) {
+    const snapFrac = Math.round(sliceFraction() * (MESH_PRELOAD_STEPS - 1)) / (MESH_PRELOAD_STEPS - 1);
+    const cached = meshSliceCache.get(meshRunId + ':' + axis + ':' + snapFrac);
+    if (cached) {
+      meshViewport.setModel(meshModel(cached, axis, lastMeshWireframe));
+      return;
+    }
+  }
+  triggerMeshSlice();
+};
+byId('mesh-position').onchange = () => {
+  if (readMeshSliceMode() !== 'standard') {
+    loadMeshPreview(false, {interactive: false});
+  }
 };
 byId('solve-mesh-button').onclick = openMeshSolveDialog;
 byId('mesh-solve-form').onsubmit = submitSavedMesh;
@@ -4075,6 +4843,38 @@ for (const prefix of ['', 'saved-']) {
   byId(prefix + 'inlet-condition').onchange = () => changeInletUnits(prefix, area(), true);
   byId(prefix + 'inlet-unit').onchange = () => changeInletUnits(prefix, area(), false);
   byId(prefix + 'inlet-flow-basis').onchange = () => updateInletEquivalent(prefix);
+  byId(prefix + 'inlet-flow-ref').onchange = () => updateInletEquivalent(prefix);
+  for (const id of ['pemfc-area', 'pemfc-current']) {
+    byId(prefix + id)?.addEventListener('input', () => updateInletEquivalent(prefix));
+  }
+  byId(prefix + 'pemfc-apply-lambda')?.addEventListener('click', () => {
+    const fluidKey = byId(prefix + 'fluid')?.value;
+    const targetLambda = byId(prefix + 'pemfc-target-lambda')?.valueAsNumber;
+    const info = pemfcStoichiometry({
+      fluidKey,
+      actualMlMin: 0,
+      temperatureC: byId(prefix + 'temperature')?.valueAsNumber,
+      pressureKpa: byId(prefix + 'reference-pressure')?.valueAsNumber,
+      vaporFraction: isHumidifiedFluid(fluidKey) ? currentVaporFraction(prefix) : 0,
+      refTempC: currentFlowRefC(prefix),
+      basis: byId(prefix + 'inlet-flow-basis')?.value ?? 'dry',
+      activeAreaCm2: byId(prefix + 'pemfc-area')?.valueAsNumber,
+      currentDensityACm2: byId(prefix + 'pemfc-current')?.valueAsNumber,
+    });
+    const req = info?.requiredInputMlMin(targetLambda);
+    if (!Number.isFinite(req) || req <= 0) return;
+    const cond = byId(prefix + 'inlet-condition');
+    if (cond.value !== 'flow') {
+      cond.value = 'flow';
+      showInletUnits(prefix, 'mL/min');
+    } else {
+      byId(prefix + 'inlet-unit').value = 'mL/min';
+      byId(prefix + 'inlet-unit').dataset.previous = 'mL/min';
+    }
+    byId(prefix + 'inlet-value').value = Number(req.toPrecision(6));
+    updateInletEquivalent(prefix);
+    updateConditionNotes(prefix);
+  });
   byId(prefix + 'inlet-value').oninput = () => updateInletEquivalent(prefix);
   byId(prefix + 'outlet-mode').onchange = () => showOutletFields(prefix);
   byId(prefix + 'schedule-toggle').onclick = () => setScheduleOpen(prefix, byId(prefix + 'schedule-fields').hidden);
@@ -4087,9 +4887,29 @@ for (const [form, prefix] of [['flow-form', ''], ['mesh-solve-form', 'saved-']])
   // Fluid, inlet, mode, mesh and schedule edits all change the Reynolds
   // number and the run estimate.
   for (const type of ['input', 'change', 'click']) {
-    byId(form).addEventListener(type, () => updateConditionNotes(prefix));
+    byId(form).addEventListener(type, () => {
+      updateConditionNotes(prefix);
+      if (prefix === 'saved-') syncSavedFlowSweep(false);
+    });
   }
 }
+byId('saved-flow-sweep-enabled')?.addEventListener('change', () => syncSavedFlowSweep(true));
+byId('saved-flow-sweep-values')?.addEventListener('input', () => syncSavedFlowSweep(false));
+byId('open-sweep-compare')?.addEventListener('click', () => {
+  const group = byId('open-sweep-compare')?.dataset.group;
+  if (!group) return;
+  const ids = historyThumbnailRuns
+    .filter(r => r.status === 'complete' && !r.mesh_only && r.setup?.flow_sweep_group === group)
+    .map(r => r.id)
+    .slice(0, compareLimit);
+  if (!ids.length) return;
+  compareIds = ids;
+  saveCompared();
+  historyKey = '';
+  navigateStep('history');
+  showDesignComparison();
+  byId('design-compare')?.scrollIntoView({behavior: 'smooth', block: 'start'});
+});
 for (const type of ['input', 'change', 'click']) byId('flow-form').addEventListener(type, rememberConditions);
 byId('run-error-setup').onclick = event => {
   const tab = event.currentTarget.dataset.tab;
@@ -4431,24 +5251,11 @@ const timeHistory = createTimeHistory(request, {
 });
 
 let pathPressureData = null;
-const PATH_BAND_NAMES = {straight: '직선', turn: '턴', hole: '관통 구멍', header: '헤더'};
-const PATH_BAND_STYLES = {
-  straight: {color: '#53cafa', opacity: 0.07, hsl: [197, 94, 65]},
-  turn: {color: '#f6ba5c', opacity: 0.18, hsl: [37, 90, 66]},
-  hole: {color: '#b89cff', opacity: 0.18},
-  header: {color: '#5eead4', opacity: 0.14},
-};
-const PATH_LANE_COLORS = ['#53cafa', '#7ddba9', '#f6ba5c', '#f393cd', '#b89cff'];
-const PATH_SHARED_COLOR = '#c8d6e5';
 // Lanes the user switched off (parallel channels only); shared header/hole lines always show.
 const pathLaneHidden = new Set();
 
 function pathLaneVisible(lane) {
   return lane == null || !pathLaneHidden.has(lane);
-}
-
-function pathLineColor(lane) {
-  return lane == null ? PATH_SHARED_COLOR : PATH_LANE_COLORS[lane % PATH_LANE_COLORS.length];
 }
 
 // 3D point at path distance s on one lane: the same length scaling as path_pressure.py
@@ -4528,199 +5335,22 @@ function renderPathLaneToggles(data) {
   }
 }
 
+function pathChartHooks() {
+  return {
+    pathLaneVisible,
+    onChartPublication: (svg, name, xLabel, xUnit, yLabel, yUnit, series, options) =>
+      chartPublication(svg, shownRun, name, xLabel, xUnit, yLabel, yUnit, series, options),
+    onClearPublication: (svg) => setChartPublication(svg, null),
+    onHover: (shown) => syncPathOverlay(shown),
+  };
+}
+
 function refreshPathPressureViews() {
   if (!pathPressureData?.supported) return;
   renderPathLaneToggles(pathPressureData);
-  renderPathPressureChart(byId('path-pressure-chart'), pathPressureData, 700, 260);
+  renderPathPressureChart(byId('path-pressure-chart'), pathPressureData, 700, 260, pathChartHooks());
   if (byId('path-pressure-dialog').open) openPathPressureDialog();
   syncPathOverlay();
-}
-
-// Draws the path-pressure chart into `svg` with a width x height viewBox. The results panel
-// uses 700 x 260 (scaled with the panel); the enlarged dialog passes its pixel size so the
-// text stays at page size. Hovering shows s, the band and each line's pressure at that s.
-function renderPathPressureChart(svg, data, width, height) {
-  const tip = svg.parentElement?.querySelector('.chart-tip');
-  if (tip) tip.hidden = true;
-  const g = data.geometry;
-  const series = data.series.filter((ser) => pathLaneVisible(ser.lane));
-  const allPts = series.flatMap((s) => s.points);
-  if (!allPts.length) {
-    svg.replaceChildren();
-    setChartPublication(svg, null);
-    return;
-  }
-  // The cached centerline path carries every lane. Legacy bands carry only the first lane.
-  const bands = data.bands ?? [];
-  const shared = bands.filter((band) => band.kind === 'hole' || band.kind === 'header');
-  const useTracks = g.lanes > 1 && data.path?.some((seg) => seg.lane != null);
-  const tracks = useTracks ? series.filter((ser) => ser.lane != null).map((ser) => ({
-    lane: ser.lane, label: ser.label, color: pathLineColor(ser.lane),
-    segments: data.path.filter((seg) => seg.lane === ser.lane),
-  })) : [];
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-  const x0 = 70, x1 = width - (useTracks ? 70 : 20), y0 = 20, y1 = height - 48;
-  const laneHeight = (y1 - y0) / Math.max(1, tracks.length);
-  const sMax = Math.max(g.total_length_mm || 0, ...allPts.map((p) => p.s_mm), 1e-6);
-  let pMin = Math.min(...allPts.map((p) => p.p_pa));
-  let pMax = Math.max(...allPts.map((p) => p.p_pa));
-  if (pMax - pMin < 1e-9) { pMin -= 1; pMax += 1; }
-  const pad = (pMax - pMin) * 0.06;
-  pMin -= pad; pMax += pad;
-  const xOf = (s) => x0 + (x1 - x0) * (s / sMax);
-  const yOf = (p) => y1 - (y1 - y0) * ((p - pMin) / (pMax - pMin));
-  chartPublication(svg, shownRun, 'path-pressure', 'Path Distance', 'mm', 'Pressure', 'Pa',
-    series.filter(item => item.points.length).map(item => ({name: item.label || 'Pressure',
-      points: item.points.map(point => [point.s_mm, point.p_pa])})),
-    {xDomain: [0, sMax], panel: {yDomain: [pMin, pMax]}});
-
-  const frag = document.createDocumentFragment();
-  function paintBands(parent, segments, y, bandHeight, lane = null) {
-    for (const segment of segments) {
-      const style = PATH_BAND_STYLES[segment.kind];
-      const left = xOf(segment.s_start_mm), right = xOf(segment.s_end_mm);
-      if (!style || !(right > left)) continue;
-      let fill = style.color;
-      let opacity = style.opacity;
-      if (lane != null && tracks.length > 1 && style.hsl) {
-        const [hue, saturation, lightness] = style.hsl;
-        const saturationFactor = 1 - 0.52 * lane / (g.lanes - 1);
-        fill = `hsl(${hue}, ${saturation * saturationFactor}%, ${lightness}%)`;
-        opacity += 0.04;
-      }
-      parent.append(svgNode('rect', {x: left, y, width: right - left, height: bandHeight,
-        fill, 'fill-opacity': opacity, 'data-kind': segment.kind,
-        'data-start-mm': segment.s_start_mm, 'data-end-mm': segment.s_end_mm}));
-    }
-  }
-  if (useTracks) {
-    const common = svgNode('g', {'data-path-lane': 'shared', 'aria-label': '공통 유로 구간'});
-    paintBands(common, shared, y0, y1 - y0);
-    frag.append(common);
-  } else {
-    paintBands(frag, bands, y0, y1 - y0);
-  }
-  tracks.forEach(({lane, label, color, segments}, index) => {
-    const top = y0 + laneHeight * index;
-    const row = svgNode('g', {'data-path-lane': lane, 'aria-label': label + ' 유로 구간'});
-    paintBands(row, segments, top, laneHeight, lane);
-    if (index > 0) row.append(svgNode('line', {x1: x0, x2: x1, y1: top, y2: top,
-      stroke: 'currentColor', opacity: 0.24, 'stroke-dasharray': '3 4'}));
-    row.append(svgNode('text', {x: x1 + 8, y: top + laneHeight / 2, fill: color,
-      'dominant-baseline': 'middle', 'font-size': Math.min(12, laneHeight * 0.78)}, label));
-    frag.append(row);
-  });
-  const yTicks = niceTicks(pMin, pMax, Math.max(5, Math.round((y1 - y0) / 60))).filter((v) => v >= pMin && v <= pMax);
-  for (const v of yTicks) {
-    const yy = yOf(v);
-    frag.append(
-      svgNode('line', {x1: x0, y1: yy, x2: x1, y2: yy, stroke: 'currentColor', opacity: 0.25}),
-      svgNode('text', {x: x0 - 8, y: yy + 4, fill: 'currentColor', 'text-anchor': 'end'}, formatDisplayNumber(v)),
-    );
-  }
-  const xTicks = niceTicks(0, sMax, Math.max(6, Math.round((x1 - x0) / 110))).filter((v) => v >= 0 && v <= sMax + 1e-9);
-  frag.append(svgNode('line', {x1: x0, y1: y1, x2: x1, y2: y1, stroke: 'currentColor', opacity: 0.6}));
-  for (const v of xTicks) {
-    const xx = xOf(v);
-    frag.append(
-      svgNode('line', {x1: xx, y1: y1, x2: xx, y2: y1 + 5, stroke: 'currentColor', opacity: 0.6}),
-      svgNode('text', {x: xx, y: y1 + 19, fill: 'currentColor', 'text-anchor': 'middle'}, formatDisplayNumber(v)),
-    );
-  }
-  frag.append(
-    svgNode('text', {x: (x0 + x1) / 2, y: height - 12, fill: 'currentColor', 'text-anchor': 'middle'}, 'Path Distance s (유로 경로 거리, mm)'),
-    svgNode('text', {x: 16, y: (y0 + y1) / 2, fill: 'currentColor', 'text-anchor': 'middle',
-      transform: `rotate(-90 16 ${(y0 + y1) / 2})`}, 'Pressure (Pa)'),
-  );
-
-  const drawn = [];
-  for (const ser of series) {
-    if (!ser.points.length) continue;
-    const color = pathLineColor(ser.lane);
-    const ptsAttr = ser.points.map((p) => `${xOf(p.s_mm).toFixed(1)},${yOf(p.p_pa).toFixed(1)}`).join(' ');
-    frag.append(svgNode('polyline', {
-      points: ptsAttr, fill: 'none', stroke: color,
-      'stroke-width': ser.lane == null ? 1.8 : 2.2,
-      'stroke-dasharray': ser.lane == null ? '4 2' : 'none',
-    }));
-    drawn.push({ser, color});
-  }
-
-  // Hover guide: a vertical line, one dot per line at the nearest bin, and the small tip box.
-  const guide = svgNode('g', {visibility: 'hidden', 'pointer-events': 'none'});
-  const guideLine = svgNode('line', {y1: y0, y2: y1, stroke: 'currentColor', opacity: 0.55, 'stroke-dasharray': '3 3'});
-  const dots = drawn.map(({color}) => svgNode('circle', {r: 3.5, fill: color, stroke: '#0b121e', 'stroke-width': 1}));
-  guide.append(guideLine, ...dots);
-  frag.append(guide);
-  svg.replaceChildren(frag);
-
-  const nearest = (points, s) => {
-    let best = null;
-    for (const point of points) {
-      if (!best || Math.abs(point.s_mm - s) < Math.abs(best.s_mm - s)) best = point;
-    }
-    return best;
-  };
-  const hide = () => {
-    guide.setAttribute('visibility', 'hidden');
-    if (tip) tip.hidden = true;
-    syncPathOverlay();
-  };
-  svg.onpointerleave = hide;
-  svg.onpointermove = (event) => {
-    const ctm = svg.getScreenCTM();
-    if (!ctm) return;
-    const local = new DOMPoint(event.clientX, event.clientY).matrixTransform(ctm.inverse());
-    if (local.x < x0 || local.x > x1 || local.y < y0 || local.y > y1) {
-      hide();
-      return;
-    }
-    const s = (local.x - x0) / (x1 - x0) * sMax;
-    const hits = drawn.map(({ser, color}) => ({ser, color, point: nearest(ser.points, s)}));
-    // Lines that have no bin near the pointer (a lane outside its own path) are left out.
-    const reach = Math.max(2 * (data.bin_width_mm || 0), sMax / 200);
-    const shown = hits.filter((hit) => hit.point && Math.abs(hit.point.s_mm - s) <= reach);
-    if (!shown.length) {
-      hide();
-      return;
-    }
-    guideLine.setAttribute('x1', xOf(s));
-    guideLine.setAttribute('x2', xOf(s));
-    hits.forEach((hit, idx) => {
-      const visible = shown.includes(hit);
-      dots[idx].setAttribute('visibility', visible ? 'visible' : 'hidden');
-      if (visible) {
-        dots[idx].setAttribute('cx', xOf(hit.point.s_mm));
-        dots[idx].setAttribute('cy', yOf(hit.point.p_pa));
-      }
-    });
-    guide.setAttribute('visibility', 'visible');
-    syncPathOverlay(shown);
-    if (!tip) return;
-    const head = document.createElement('strong');
-    head.textContent = `s = ${formatDisplayNumber(s)} mm`;
-    const lines = shown.map(({ser, color, point}) => {
-      const line = document.createElement('span');
-      const swatch = document.createElement('i');
-      swatch.style.background = color;
-      const candidates = !useTracks ? bands : (ser.lane == null
-        ? shared.filter((band) => band.role === (ser.id === 'shared-in' ? 'inlet' : 'outlet'))
-        : tracks.find((track) => track.lane === ser.lane)?.segments ?? []);
-      const band = candidates.find((item) => s >= item.s_start_mm && s < item.s_end_mm)
-        ?? candidates.find((item) => s === item.s_end_mm);
-      const segment = band ? ' · ' + PATH_BAND_NAMES[band.kind] : '';
-      const name = g.lanes > 1 ? ser.label || '공통' : 'p';
-      line.append(swatch, `${name}${segment} · ${formatDisplayNumber(point.p_pa)} Pa`);
-      return line;
-    });
-    tip.replaceChildren(head, ...lines);
-    tip.hidden = false;
-    const box = svg.parentElement.getBoundingClientRect();
-    const left = event.clientX - box.left + 14;
-    const top = event.clientY - box.top + 14;
-    tip.style.left = Math.min(left, box.width - tip.offsetWidth - 4) + 'px';
-    tip.style.top = (top + tip.offsetHeight > box.height ? top - tip.offsetHeight - 22 : top) + 'px';
-  };
 }
 
 function openPathPressureDialog() {
@@ -4730,7 +5360,7 @@ function openPathPressureDialog() {
   if (!dialog.open) dialog.showModal();
   const svg = byId('path-pressure-chart-large');
   const box = svg.parentElement.getBoundingClientRect();
-  renderPathPressureChart(svg, pathPressureData, Math.max(480, Math.round(box.width)), Math.max(300, Math.round(box.height)));
+  renderPathPressureChart(svg, pathPressureData, Math.max(480, Math.round(box.width)), Math.max(300, Math.round(box.height)), pathChartHooks());
 }
 
 let pathPressureKey = '';
@@ -4889,6 +5519,7 @@ try {
   viewport = createViewport(byId('domain-canvas'), {
     allowSectionPick: true,
     captureName: 'Fluid-Domain',
+    onChange:()=>requestAnimationFrame(drawPortArrows),
     captureDetails: () => ({
       title: 'Fluid Domain (유체 체적)',
       project: projectName(documentState),
@@ -4896,6 +5527,8 @@ try {
     }),
     onPick: (face) => { if (face) setPort(activePort, face.ref); },
   });
+  new ResizeObserver(drawPortArrows).observe(byId('domain-canvas'));
+  for(const evt of ['input','change'])byId('flow-form').addEventListener(evt,()=>requestAnimationFrame(reviewSetup));
   byId('domain-section').onclick = (event) => {
     const button = event.currentTarget;
     button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));

@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
+from statistics import median
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -70,9 +71,14 @@ STATIC = {
     "/cad.js": ("cad.js", "text/javascript; charset=utf-8"),
     "/cad-view.js": ("cad-view.js", "text/javascript; charset=utf-8"),
     "/cad-sketch-tools.js": ("cad-sketch-tools.js", "text/javascript; charset=utf-8"),
+    "/cad-sketch-geom.js": ("cad-sketch-geom.js", "text/javascript; charset=utf-8"),
+    "/cad-capture.js": ("cad-capture.js", "text/javascript; charset=utf-8"),
+    "/ui-format.js": ("ui-format.js", "text/javascript; charset=utf-8"),
     "/flow": ("flow.html", "text/html; charset=utf-8"),
     "/flow.css": ("flow.css", "text/css; charset=utf-8"),
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
+    "/flow-compare.js": ("flow-compare.js", "text/javascript; charset=utf-8"),
+    "/flow-charts.js": ("flow-charts.js", "text/javascript; charset=utf-8"),
     "/contour-view.js": ("contour-view.js", "text/javascript; charset=utf-8"),
     "/contour-playback.js": ("contour-playback.js", "text/javascript; charset=utf-8"),
     "/contour-webm.js": ("contour-webm.js", "text/javascript; charset=utf-8"),
@@ -135,6 +141,7 @@ MORPH_ITER = re.compile(r"^\s*Morph iteration\s+(\d+)")
 LAYER_ITER = re.compile(r"^\s*Layer addition iteration\s+(\d+)")
 # Larger solver logs are skipped when learning this PC's solver speed.
 SPEED_LOG_LIMIT = 256 * 1024 * 1024
+STEADY_TIME = re.compile(r"^Time\s*=\s*(\d+)\s*s?\s*$")
 COMPARE_LIMIT = 20  # Runs in one design comparison table (flow.js compareLimit).
 
 
@@ -372,6 +379,13 @@ def fit_solver_speed(points):
     """Fit seconds per step = intercept + per_cell * cells from (cells, s/step, weight)."""
     if not points:
         return None
+    if len(points) >= 4:
+        rates = sorted(y / x for x, y, _ in points if x > 0 and y > 0)
+        if rates:
+            median_rate = rates[len(rates) // 2]
+            filtered = [p for p in points if p[0] > 0 and median_rate / 3 <= p[1] / p[0] <= median_rate * 3]
+            if len(filtered) >= 2:
+                points = filtered
     cells = [point[0] for point in points]
     weights = [point[2] for point in points]
     total = sum(weights)
@@ -589,6 +603,8 @@ class Runs:
         self.ui_commands = []
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="openfoam")
         for run in self.list():
+            if run["status"] == "queued" and isinstance(self, FlowRuns):
+                continue
             if run["status"] in ("queued", "running"):
                 self.update(run, status="failed", error="서버가 중단되어 실행 상태를 확인할 수 없습니다.")
 
@@ -744,10 +760,11 @@ class FlowRuns(Runs):
             raise OSError("일부 파일을 지우지 못했습니다. WSL에서 만든 파일이면 앱을 다시 열고 시도하세요.")
         self.speed_cache.pop(run["id"], None)
         self.brief_cache.pop(run["id"], None)
+        self.distribution_cache.pop(run["id"], None)
         return size
 
-    BRIEF_KEYS = ("pressure_drop_pa", "max_speed_m_s", "flow_ml_min", "mean_speed_m_s", "re", "regime",
-                  "converged", "pressure_drop_band_percent", "cells", "mesh_method", "volume_mm3",
+    BRIEF_KEYS = ("stop_reason", "iterations", "pressure_drop_pa", "max_speed_m_s", "flow_ml_min", "mean_speed_m_s", "re", "regime",
+                  "converged", "steady_early_converged", "pressure_drop_band_percent", "cells", "mesh_method", "volume_mm3",
                   "inlet_sides_mm", "result_time_s", "gdl_inflow_percent", "current_solver")
 
     def brief(self, run):
@@ -769,7 +786,7 @@ class FlowRuns(Runs):
             except (OSError, ValueError, TypeError):
                 pass
         else:
-            row = self.design_comparison([run["id"]])[0]
+            row = self.design_comparison([run["id"]], include_distribution=False)[0]
             if "error" not in row:
                 brief = {key: row.get(key) for key in self.BRIEF_KEYS}
         self.brief_cache[run["id"]] = brief
@@ -802,6 +819,12 @@ class FlowRuns(Runs):
         if run is not None:
             folder = self.directory / run_id
             run["archived"] = (folder / "archived").is_file()
+            run["star"] = (folder / "star").exists()
+            run["keep"] = (folder / "keep").exists()
+            try:
+                run["note"] = (folder / "note.txt").read_text(encoding="utf8")
+            except FileNotFoundError:
+                run["note"] = ""
             label = folder / "label.txt"
             if label.is_file():
                 run["label"] = label.read_text(encoding="utf-8")
@@ -817,14 +840,15 @@ class FlowRuns(Runs):
         folder = self.directory / run["id"]
         (folder / "stop.request").touch()
         if run["status"] == "queued":
-            # A worker dequeuing concurrently also checks the same marker.
+            if run["id"] in self.pending:
+                self.pending.remove(run["id"])
             self.update(run, status="stopped")
         if run["stage"] == "foamRun" and run["status"] == "running":
             (folder / "case/flowformStop").touch()
 
     def request_finish(self, run):
         if (run["status"] != "running" or run["stage"] != "foamRun"
-                or run["mesh_only"] or run["setup"]["mode"] != "transient" or run["stop_requested"]):
+                or run["mesh_only"] or run["setup"]["mode"] not in ("transient", "steady") or run["stop_requested"]):
             return False
         if run["finish_requested"]:
             return True
@@ -847,25 +871,33 @@ class FlowRuns(Runs):
             raise
         return True
 
+    @staticmethod
+    def condition_key(setup):
+        keys = ("mode", "fluid", "rho", "mu", "inlet", "outlet", "outlet_pressure_pa", "gdl",
+                "slip_faces", "freestream_faces", "moving_ground_faces", "ground_speed_m_s",
+                "curvature_refinement", "surface_refinement_target", "refinement_box", "cad_revision")
+        data = [flow_setup.flow_model(setup), setup.get("outlet_mode", "target"), *(setup.get(k) for k in keys)]
+        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def geometry_key(case):
+        step = (case / "domain.step").read_bytes()
+        _, marker, entities = step.partition(b"DATA;")
+        entities = re.sub(rb"'Open CASCADE STEP translator [0-9.]+ [0-9]+'", b"'OCCT'", entities)
+        return hashlib.sha256(entities if marker else step).hexdigest()
+
     def mesh_comparison(self, source):
-        keys = ("mode", "fluid", "rho", "mu", "inlet_speed_m_s", "outlet_pressure_pa", "inlet", "outlet")
-        def geometry(case):
-            step = (case / "domain.step").read_bytes()
-            _, marker, entities = step.partition(b"DATA;")
-            # OCCT increments its generated product label on every export.
-            entities = re.sub(rb"'Open CASCADE STEP translator [0-9.]+ [0-9]+'", b"'OCCT'", entities)
-            return hashlib.sha256(entities if marker else step).digest()
-        reference = geometry(self.directory / source["id"] / "case")
+        condition = self.condition_key(source["setup"])
+        reference = self.geometry_key(self.directory / source["id"] / "case")
         rows = []
         for run in self.list():
             if (run["status"] != "complete" or run["mesh_only"] or run.get("result_source") == "sample"
                     or run["setup"]["mode"] != "steady"
-                    or run["setup"].get("outlet_mode", "target") != source["setup"].get("outlet_mode", "target")
-                    or flow_setup.flow_model(run["setup"]) != flow_setup.flow_model(source["setup"])
-                    or any(run["setup"].get(key) != source["setup"].get(key) for key in keys)):
+                    or self.condition_key(run["setup"]) != condition
+                    or run["setup"].get("inlet_speed_m_s") != source["setup"].get("inlet_speed_m_s")):
                 continue
             case = self.directory / run["id"] / "case"
-            if not (case / "domain.step").exists() or geometry(case) != reference:
+            if not (case / "domain.step").exists() or self.geometry_key(case) != reference:
                 continue
             mesh = json.loads((case / "mesh.json").read_text())
             summary = json.loads((case / "analysis/summary.json").read_text())
@@ -882,6 +914,7 @@ class FlowRuns(Runs):
                          "divisions":mesh.get("divisions"), "imbalance":summary.get("flux_imbalance_percent"),
                          "method": mesh.get("method", "tetra"), "quality": quality,
                          "pressure": summary["pressure_drop_pa"], "converged": summary.get("steady_converged"),
+                         "steady_early_converged": summary.get("steady_early_converged"),
                          "pressure_drop_band_percent": summary.get("pressure_drop_band_percent"),
                          "backend": run["setup"].get("compute_backend") or "cpu",
                          "processes": (run.get("solver_settings") or {}).get("processes") or 1})
@@ -901,7 +934,8 @@ class FlowRuns(Runs):
                 groups.setdefault(row["group"], []).append(row)
         own = source["setup"].get("refinement_group")
         complete = {group: members for group, members in groups.items()
-                    if len(members) == 3 and len({member["cells"] for member in members}) == 3}
+                    if len(members) == 3 and len({m.get("method") for m in members}) == 1
+                    and len({member["cells"] for member in members}) == 3}
         if not complete:
             return None
         group = own if own in complete else max(
@@ -911,10 +945,12 @@ class FlowRuns(Runs):
         if result is None:
             return None
         return {**result, "group": group, "ids": [member["id"] for member in sorted(members, key=lambda m: -m["cells"])],
-                "all_converged": all(member["converged"] is not False for member in members),
+                "all_converged": all(m.get("converged") is True for m in members),
+                "converged_count": sum(m.get("converged") is True for m in members),
+                "missing_convergence": any(m.get("converged") is None for m in members),
                 "own_group": group == own}
 
-    def design_comparison(self, ids):
+    def design_comparison(self, ids, include_distribution=True):
         """One row per chosen run for the design comparison table, in the order given."""
         rows = []
         for run_id in ids:
@@ -942,12 +978,27 @@ class FlowRuns(Runs):
             else:
                 flow = None
             speed = flow / (60 * area) if flow is not None and area else None
-            try:
-                flow_distribution = path_pressure.parallel_distribution(case, setup, summary)
-            except (OSError, KeyError, ValueError, TypeError):
-                flow_distribution = None
+            flow_distribution = None
+            if include_distribution:
+                if run_id in self.distribution_cache:
+                    flow_distribution = self.distribution_cache[run_id]
+                else:
+                    try:
+                        flow_distribution = path_pressure.parallel_distribution(case, setup, summary)
+                    except (OSError, KeyError, ValueError, TypeError):
+                        flow_distribution = None
+                    self.distribution_cache[run_id] = flow_distribution
             reynolds = flow_setup.reynolds(dict(setup, mode="steady", inlet_speed_m_s=speed)) if speed else None
+            mach = flow_setup.mach(setup, speed_m_s=summary.get("max_speed_m_s"))
+            try:
+                geometry = self.geometry_key(case)
+            except OSError:
+                geometry = run_id  # Never connect unidentified geometries.
             rows.append({
+                "geometry_key": geometry, "condition_key": self.condition_key(setup),
+                "mesh_divisions": [setup.get("width_cells"), setup.get("height_cells")],
+                "stop_reason": summary.get("stop_reason") or ("사용자 조기 종료" if run.get("finished_early") else None),
+                "iterations": summary.get("time_directory") if setup["mode"] == "steady" else None,
                 "id": run_id, "label": run.get("label") or "", "project_name": setup.get("project_name") or "",
                 "cad_revision": setup.get("cad_revision"), "created_at": run.get("created_at"),
                 "mode": setup["mode"], "flow_model": flow_setup.flow_model(setup),
@@ -961,10 +1012,17 @@ class FlowRuns(Runs):
                 "re": reynolds and reynolds["re"], "regime": reynolds and reynolds["regime"],
                 "mesh_method": mesh.get("method"), "mesh_mm": setup["mesh_mm"], "cells": summary["cells"],
                 "manifold": (setup.get("serpentine") or {}).get("manifold"),
+                "channel_width_mm": (setup.get("serpentine") or {}).get("channel") if (setup.get("serpentine") or {}).get("channel") is not None else (setup.get("serpentine") or {}).get("channel_width_mm"),
+                "turn_radius_mm": ((setup.get("serpentine") or {}).get("radius") if (setup.get("serpentine") or {}).get("turn") == "curved" else None) if "turn" in (setup.get("serpentine") or {}) else (setup.get("serpentine") or {}).get("turn_radius_mm"),
+                "flow_sweep_group": setup.get("flow_sweep_group"),
                 "channel_flow_cv_percent": flow_distribution and flow_distribution["cv_percent"],
                 "pressure_drop_pa": summary["pressure_drop_pa"], "max_speed_m_s": summary["max_speed_m_s"],
+                "max_mach": mach and mach["mach"],
+                "speed_of_sound_m_s": mach and mach["speed_of_sound_m_s"],
+                "compressible_warning": bool(mach and mach["compressible"]),
                 "flux_imbalance_percent": summary.get("flux_imbalance_percent"),
                 "converged": summary.get("steady_converged"),
+                "steady_early_converged": summary.get("steady_early_converged"),
                 "solver_profile": (run.get("solver_settings") or {}).get("profile"),
                 # False only for runs solved with settings that can change the result
                 # (before piso-simplec-v1, or v1 with too few non-orthogonal correctors).
@@ -985,6 +1043,125 @@ class FlowRuns(Runs):
         self.control_lock = Lock()
         self.speed_cache = {}
         self.brief_cache = {}
+        self.distribution_cache = {}
+        self.queue_file = self.directory / "queue.json"
+        try:
+            saved = json.loads(self.queue_file.read_text(encoding="utf8"))
+        except (FileNotFoundError, ValueError):
+            saved = []
+        pending = [r["id"] for r in reversed(self.list()) if r["status"] == "queued"]
+        if not isinstance(saved, list):
+            saved = []
+        self.pending = list(dict.fromkeys([i for i in saved if i in pending] + pending))
+        self.paused = bool(self.pending)
+        self.dispatching = False
+
+    def save_order(self):
+        tmp = self.queue_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.pending), encoding="utf8")
+        tmp.replace(self.queue_file)
+
+    def dispatch(self):
+        # Called under control_lock. The executor never holds a copy of the waiting list.
+        if self.pending and not self.paused and not self.dispatching:
+            self.dispatching = True
+            self.pool.submit(self.drain)
+
+    def drain(self):
+        while True:
+            with self.control_lock:
+                if self.paused or not self.pending:
+                    self.dispatching = False
+                    return
+                run = self.get(self.pending.pop(0))
+                if not run or run["status"] != "queued":
+                    continue
+                self.update(run, status="running", started_at=datetime.now(timezone.utc).isoformat())
+            try:
+                self.execute(run)
+            except Exception as exc:
+                self.update(run, status="failed", error=str(exc), finished_at=datetime.now(timezone.utc).isoformat())
+
+    def manage(self, body):
+        action = body.get("action")
+        ids = body.get("ids", [])
+        if not isinstance(ids, list) or not all(isinstance(i, str) and RUN_ID.fullmatch(i) for i in ids):
+            raise ValueError("실행 목록을 확인하세요.")
+        with self.control_lock:
+            if action == "order" and sorted(ids) == sorted(self.pending):
+                self.pending = ids[:]
+            elif action == "cancel" and ids and set(ids) <= set(self.pending):
+                for i in set(ids):
+                    self.request_stop(self.get(i))
+            elif action in ("pause", "resume"):
+                self.paused = action == "pause"
+            elif action in ("note", "star", "keep") and ids:
+                records = [self.get(i) for i in ids]
+                if not all(records):
+                    raise ValueError("기록을 다시 불러오세요.")
+                for run in records:
+                    folder = self.directory / run["id"]
+                    if action == "note":
+                        note = body.get("text")
+                        if not isinstance(note, str) or len(note) > 2000:
+                            raise ValueError("메모는 2,000자까지 입력하세요.")
+                        tmp = folder / "note.tmp"
+                        tmp.write_text(note, encoding="utf8")
+                        tmp.replace(folder / "note.txt")
+                    else:
+                        marker = folder / action
+                        if body.get("value") is True:
+                            marker.touch()
+                        else:
+                            marker.unlink(missing_ok=True)
+                return
+            else:
+                raise ValueError("대기열이 변경되었습니다. 새 목록에서 다시 선택하세요.")
+            self.save_order()
+            self.dispatch()
+
+    def forecast(self, run, hint):
+        setup = run["setup"]
+        def key(r):
+            s = r["setup"]
+            return (r.get("mesh_only"), bool(r.get("source_mesh_id")), s.get("mesh_method"), s.get("mode"),
+                    s.get("flow_model", "laminar"), bool(s.get("gdl")), s.get("compute_backend", "cpu"),
+                    s.get("curvature_refinement", 0), bool(s.get("refinement_box")), s.get("boundary_layers"))
+        samples = []
+        for old in self.list():
+            if old["status"] != "complete" or old.get("result_source") == "sample" or key(old) != key(run):
+                continue
+            s = old["setup"]
+            if any(s.get(k) != setup.get(k) for k in ("mesh_mm", "cad_revision", "inlet", "outlet",
+                    "save_count", "step_count", "end_time_s", "flow_schedule", "width_cells", "height_cells")):
+                continue
+            seconds = run_wall_seconds(old)
+            if seconds and (setup.get("cad_revision") or run.get("source_mesh_id") == old.get("source_mesh_id") and run.get("source_mesh_id")):
+                samples.append(seconds)
+        if not hint and not samples:
+            near = []
+            for old in self.list():
+                if old["status"] != "complete" or old.get("result_source") == "sample" or key(old) != key(run):
+                    continue
+                seconds = run_wall_seconds(old)
+                size = old["setup"].get("mesh_mm")
+                if seconds and size and setup.get("mesh_mm") and old["setup"].get("cad_revision") == setup.get("cad_revision"):
+                    near.append(seconds * (size / setup["mesh_mm"]) ** 3)
+            if near:
+                hint = median(near)
+        if len(samples) >= 3:
+            # Walk forward in time, never scoring a sample against itself.
+            samples.reverse()
+            errors = [abs(median(samples[:i]) / samples[i] - 1) for i in range(2, len(samples))]
+            error = median(errors)
+            run["estimate_error_pct"] = round(error * 100, 1)
+            run["estimate_confidence"] = "높음" if len(errors) >= 5 and error <= .15 else "보통" if error <= .35 else "낮음"
+        if len(samples) >= 3 or (samples and not hint):
+            hint = median(samples)
+        if isinstance(hint, (int, float)) and 0 < hint < 31536000:
+            run["predicted_s"] = round(hint, 2)
+        run["similar_runs"] = len(samples)
+
 
     def solver_stats(self, run):
         """Cells, steps and solver seconds of a finished run, or None."""
@@ -999,7 +1176,14 @@ class FlowRuns(Runs):
                 steps, seconds = solver_log_stats(log)
                 stats = {"cells": cells, "steps": steps, "seconds": seconds,
                          "backend": speed_backend(run), "mode": speed_mode(run["setup"]),
+                         "has_gdl": bool(run["setup"].get("gdl")),
                          "wall_s": run_wall_seconds(run), "overhead_key": overhead_key(run, self.saved_mesh_method(run))}
+                summary_path = case / "analysis" / "summary.json"
+                if summary_path.is_file():
+                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                    stats["steady_converged"] = summary.get("steady_converged")
+                    stats["pressure_drop_band_percent"] = summary.get("pressure_drop_band_percent")
+                    stats["pressure_drop_settled_iteration"] = summary.get("pressure_drop_settled_iteration")
         except (OSError, ValueError, KeyError, TypeError):
             pass
         self.speed_cache[run["id"]] = stats
@@ -1007,7 +1191,7 @@ class FlowRuns(Runs):
 
     def solver_speed(self):
         """Seconds per solver step on this PC by backend and mode, learned from finished runs."""
-        points, iterations, overhead = {}, {}, {}
+        points, iterations, fallback_iterations, overhead = {}, {}, {}, {}
         for run in Runs.list(self):
             if run.get("mesh_only") or run["status"] not in ("complete", "stopped") or run.get("result_source") == "sample":
                 continue
@@ -1024,7 +1208,15 @@ class FlowRuns(Runs):
             if stats["steps"] < 20 or not cfd_case.same_solver_settings(run.get("solver_settings")):
                 continue
             if stats["mode"].startswith("steady") and run["status"] == "complete":
-                iterations.setdefault(stats["mode"], []).append(stats["steps"])
+                fallback_iterations.setdefault(stats["mode"], []).append(stats["steps"])
+                eff = cfd_case.effective_steady_iterations(
+                    stats["steps"], stats.get("steady_converged"),
+                    stats.get("pressure_drop_band_percent"), stats.get("pressure_drop_settled_iteration"),
+                )
+                if eff is not None:
+                    iterations.setdefault(stats["mode"], []).append(eff)
+                    if stats.get("has_gdl") and stats["mode"] == "steady":
+                        iterations.setdefault("steady:gdl", []).append(eff)
             # ClockTime has one-second resolution; short runs say little.
             if stats["seconds"] >= 5:
                 key = (stats["backend"], stats["mode"])
@@ -1032,7 +1224,9 @@ class FlowRuns(Runs):
         speed = {}
         for (backend, mode), values in points.items():
             speed.setdefault(backend, {})[mode] = fit_solver_speed(values)
-        typical = {mode: sorted(values)[len(values) // 2] for mode, values in iterations.items()}
+        typical = {mode: sorted(values)[len(values) // 2] for mode, values in fallback_iterations.items()}
+        for mode, values in iterations.items():
+            typical[mode] = sorted(values)[len(values) // 2]
         # steady_iterations is the laminar median; other models by speed mode key.
         return {"backends": speed, "steady_iterations": typical.get("steady"), "steady_iterations_by_mode": typical,
                 # Seconds = intercept + per_cell * cells, by overhead_key (channel_ui/run-estimate.js overheadSeconds).
@@ -1292,12 +1486,13 @@ class FlowRuns(Runs):
         return (run["status"] in ("complete", "failed") and self.has_mesh(run)
                 and self.saved_mesh_method(run) in flow_setup.MESH_METHODS)
 
-    def start_from_mesh(self, source, setup):
+    def start_from_mesh(self, source, setup, label=None):
         if source.get("setup", {}).get("serpentine") and not setup.get("serpentine"):
             setup = {**setup, "serpentine": dict(source["setup"]["serpentine"])}
         run_id = uuid.uuid4().hex[:12]
         (self.directory / run_id).mkdir()
-        return self.queue_run(run_id, setup, source_mesh_id=source["id"])
+        extra = {"label": label} if label else {}
+        return self.queue_run(run_id, setup, source_mesh_id=source["id"], **extra)
 
     def queue_run(self, run_id, setup, **fields):
         run = {
@@ -1306,8 +1501,12 @@ class FlowRuns(Runs):
             "status": "queued", "stage": "prepare", "error": None,
             **fields,
         }
-        self.update(run)
-        self.pool.submit(self.execute, run.copy())
+        self.forecast(run, setup.pop("_estimate", None))
+        with self.control_lock:
+            self.update(run)
+            self.pending.append(run_id)
+            self.save_order()
+            self.dispatch()
         return run
 
     def log_path(self, run, filename):
@@ -1332,6 +1531,23 @@ class FlowRuns(Runs):
         if not run.get("mesh_only"):
             applied = [row.get("ml_min") for row in run.get("inlet_history", [])] + [run.get("applied_ml_min")]
             detail["reynolds"] = flow_setup.reynolds(run["setup"], applied)
+            detail["mach"] = flow_setup.mach(run["setup"], rates_ml_min=applied)
+            pemfc = run["setup"].get("pemfc")
+            area_mm2 = run["setup"].get("inlet", {}).get("area_mm2")
+            if pemfc and area_mm2:
+                actual_ml_min = run["setup"]["inlet_speed_m_s"] * area_mm2 * 60.0
+                stoich = flow_setup.pemfc_stoichiometry(
+                    run["setup"].get("fluid"),
+                    actual_ml_min,
+                    run["setup"].get("temperature_c", 20.0),
+                    run["setup"].get("reference_pressure_kpa", flow_setup.STD_PRESSURE_KPA),
+                    run["setup"].get("vapor_mole_fraction", 0.0),
+                    run["setup"].get("inlet_flow_ref_c"),
+                    pemfc["active_area_cm2"],
+                    pemfc["current_density_a_cm2"],
+                )
+                if stoich:
+                    detail["pemfc"] = {**pemfc, **stoich}
         if run["status"] == "failed":
             log_name = FLOW_LOGS.get(run.get("stage"))
             log = self.log_path(run, log_name) if log_name in detail["logs"] else None
@@ -1350,6 +1566,7 @@ class FlowRuns(Runs):
                 detail["mesh"] = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
             if run["status"] == "complete" and not run["mesh_only"]:
                 detail["summary"], detail["profile"] = cfd_case.read_results(case)
+                detail["mach"] = flow_setup.mach(run["setup"], speed_m_s=detail["summary"].get("max_speed_m_s"))
                 detail["contours"] = (case / "constant" / "polyMesh" / "faces").is_file()
                 detail["contour_fields"] = flow_contours.available_fields(case / detail["summary"]["time_directory"])
             elif run["status"] == "running" and run.get("frame"):
@@ -1518,8 +1735,59 @@ class FlowRuns(Runs):
                 self.run_command(run, case, "decompose", flow_setup.parallel_command(
                     env, case, run["id"], "prepare", "decomposePar", "-force"), on_line=parts_folder)
                 solver = flow_setup.parallel_command(env, case, run["id"], "run", "foamRun", processes=processes)
+            early_state = {"done": False, "step": None, "current": None, "recent": []}
+            residual_re = re.compile(r"Solving for (Ux|Uy|Uz|p|k|omega), Initial residual = ([^,\s]+)")
+
+            def early_stop_line(line):
+                if early_state["done"]:
+                    return
+                m_time = STEADY_TIME.match(line)
+                if m_time:
+                    prev_step, prev_row = early_state["step"], early_state["current"]
+                    if prev_step is not None and prev_row is not None:
+                        if int(m_time[1]) != prev_step + 1:
+                            early_state["recent"].clear()
+                            prev_row = {}
+                        early_state["recent"].append(prev_row)
+                        if len(early_state["recent"]) > cfd_case.EARLY_STOP_RESIDUAL_WINDOW:
+                            early_state["recent"].pop(0)
+                        if (prev_step >= cfd_case.EARLY_STOP_MIN_ITERATIONS
+                                and prev_step % 10 == 0
+                                and not (case.parent / "stop.request").exists()
+                                and not (case.parent / "finish.request").exists()):
+                            work_dir = parallel["parts"] if parallel else case
+                            try:
+                                dp_hist = cfd_case.pressure_drop_history(work_dir, setup["rho"])
+                            except OSError:
+                                dp_hist = {}
+                            hit = cfd_case.should_early_stop(
+                                early_state["recent"], {i: v for i, v in dp_hist.items() if i <= prev_step},
+                                flow_setup.flow_model(setup)) if prev_step in dp_hist else None
+                            if hit:
+                                early_state["done"] = True
+                                cfd_case.write_json(case / "early_converged.json", {**hit, "residuals": early_state["recent"]})
+                                (case / "flowformStop").touch()
+                    early_state["step"] = int(m_time[1])
+                    early_state["current"] = {}
+                    return
+                m_res = residual_re.search(line)
+                if m_res and early_state["current"] is not None:
+                    try:
+                        val = float(m_res[2])
+                    except ValueError:
+                        val = math.inf
+                    field = m_res[1]
+                    if not math.isfinite(val) or val < 0:
+                        early_state["current"][field] = math.inf
+                    else:
+                        early_state["current"][field] = max(val, early_state["current"].get(field, 0.0))
+
             if setup.get("live"):
                 self.live_solve(run, case, solver, parallel)
+            elif setup["mode"] == "steady":
+                self.run_command(run, case, "foamRun", solver, on_line=early_stop_line)
+                if early_state["done"]:
+                    (case / "flowformStop").unlink(missing_ok=True)
             else:
                 self.run_command(run, case, "foamRun", solver)
             if parallel:
@@ -1543,9 +1811,12 @@ class FlowRuns(Runs):
             self.check_stop(run)
             finish_requested = (case.parent / "finish.request").exists()
             if finish_requested:
-                end = float(cfd_case.latest_time(case).name)
-                if end < setup["end_time_s"] and not math.isclose(end, setup["end_time_s"], rel_tol=1e-8):
-                    analysis_setup = {**setup, "end_time_s": end}
+                if setup["mode"] == "transient":
+                    end = float(cfd_case.latest_time(case).name)
+                    if end < setup["end_time_s"] and not math.isclose(end, setup["end_time_s"], rel_tol=1e-8):
+                        analysis_setup = {**setup, "end_time_s": end}
+                        run["finished_early"] = True
+                else:
                     run["finished_early"] = True
                 (case / "flowformStop").unlink(missing_ok=True)
             self.update(run, stage="postprocess", inlet_open=False)
@@ -1630,7 +1901,11 @@ class FlowRuns(Runs):
             if not run["mesh_only"]:
                 self.solve_case(run, case, setup)
             self.check_stop(run)
-            self.update(run, status="complete", finished_at=datetime.now(timezone.utc).isoformat())
+            run["finished_at"] = datetime.now(timezone.utc).isoformat()
+            run["actual_s"] = run_wall_seconds(run)
+            if run.get("predicted_s") and run["actual_s"]:
+                run["prediction_error_pct"] = round(100 * (run["predicted_s"] / run["actual_s"] - 1), 1)
+            self.update(run, status="complete")
             if not run["mesh_only"]:
                 compact_case(case)
         except RunStopped:
@@ -1672,6 +1947,9 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, value, status=200):
         data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_data(data, "application/json; charset=utf-8", status)
+
+    def send_binary(self, payload, status=200):
+        self.send_data(payload, "application/octet-stream", status)
 
     def local_request(self):
         port = self.server.server_port
@@ -1783,7 +2061,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/flow/runs":
             runs = store.list(archived=parse_qs(query).get("archived") == ["1"])
             brief = getattr(store, "brief", None)
-            self.send_json({"runs": [dict(run, brief=brief(run), thumbnail=store.thumbnail_version(run)) for run in runs] if brief else runs})
+            queue = {}
+            if hasattr(store, "pending"):
+                with store.control_lock:
+                    queue = {"order": store.pending[:], "paused": store.paused}
+            self.send_json({"queue": queue, "runs": [dict(run, brief=brief(run), thumbnail=store.thumbnail_version(run)) for run in runs] if brief else runs})
             return
         match = re.fullmatch(r"/api/flow/runs/([^/]+)(?:/(.+))?", path)
         run = store.get(match[1]) if match else None
@@ -1926,18 +2208,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "이 실행에 표시할 메쉬가 없습니다."}, 404)
             return
         try:
-            params = parse_qs(query, keep_blank_values=True, max_num_fields=3)
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=5)
             axis = params.get("axis", [None])[0]
             fraction = float(params.get("fraction", ["0.5"])[0])
             clip = params.get("clip", ["0"])[0]
+            fmt = params.get("format", ["json"])[0]
+            draft = params.get("draft", ["0"])[0]
             if (axis not in (None, "x", "y", "z") or not 0 <= fraction <= 1 or clip not in ("0", "1")
-                    or set(params) - {"axis", "fraction", "clip"} or any(len(values) != 1 for values in params.values())):
+                    or fmt not in ("json", "bin") or draft not in ("0", "1")
+                    or set(params) - {"axis", "fraction", "clip", "format", "draft"}
+                    or any(len(values) != 1 for values in params.values())):
                 raise ValueError
             clip = clip == "1"
+            draft = draft == "1"
         except ValueError:
             self.send_json({"error": "단면 축과 위치를 확인하세요."}, 400)
             return
         try:
+            if fmt == "bin" and axis is not None and not clip:
+                payload = (mesh_preview.preview_binary(mesh_file[0], axis, fraction, draft=draft) if mesh_file
+                           else mesh_preview.preview_polymesh_binary(poly, axis, fraction, draft=draft))
+                self.send_binary(payload)
+                return
             result = (mesh_preview.preview(mesh_file[0], axis, fraction, clip) if mesh_file
                       else mesh_preview.preview_polymesh(poly, axis, fraction, clip))
         except ValueError as error:
@@ -1951,17 +2243,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "완료된 유동해석 결과를 선택하세요."}, 404)
             return
         try:
-            params = parse_qs(query, keep_blank_values=True, max_num_fields=5)
+            params = parse_qs(query, keep_blank_values=True, max_num_fields=7)
             requested_time = params.get("time", [None])[0]
             field = params.get("field", ["pressure"])[0]
             axis = params.get("axis", [None])[0]
             fraction = float(params.get("fraction", ["0.5"])[0])
             vectors = params.get("vectors", [None])[0]
+            fmt = params.get("format", ["json"])[0]
+            draft = params.get("draft", ["0"])[0]
             if (field not in flow_contours.FIELDS or axis not in (None, "x", "y", "z") or not 0 <= fraction <= 1
                     or vectors not in (None, *flow_contours.VECTOR_DENSITIES)
-                    or set(params) - {"field", "axis", "fraction", "time", "vectors"}
+                    or fmt not in ("json", "bin") or draft not in ("0", "1")
+                    or set(params) - {"field", "axis", "fraction", "time", "vectors", "format", "draft"}
                     or any(len(values) != 1 for values in params.values())):
                 raise ValueError
+            draft = draft == "1"
         except ValueError:
             self.send_json({"error": "표시 물리량, 단면 축과 위치를 확인하세요."}, 400)
             return
@@ -1984,16 +2280,31 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("저장된 해석 시점이 없습니다.")
                 instant, rate = requested_time, rates[requested_time]
             mesh = flow_contours.load(case, instant, run["setup"]["rho"], cells, bool(live or requested_time))
+            extra_meta = {
+                "time_directory": instant,
+                "frame_ml_min": rate,
+                "source": run.get("result_source", "openfoam"),
+            }
+            limits_override = (
+                timeline["limits"][field]
+                if requested_time is not None and field in timeline["limits"]
+                else None
+            )
+            if fmt == "bin" and axis is not None:
+                payload = flow_contours.preview_binary(
+                    mesh, field, axis, fraction, vector_density=vectors,
+                    extra_meta=extra_meta, limits_override=limits_override, draft=draft,
+                )
+                self.send_binary(payload)
+                return
             result = flow_contours.preview(mesh, field, axis, fraction, vector_density=vectors)
-            if requested_time is not None and field in timeline["limits"]:
+            if limits_override is not None:
                 # Pressure and speed share a scale across the saved times.
-                result["minimum"], result["maximum"] = timeline["limits"][field]
+                result["minimum"], result["maximum"] = limits_override
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.send_json({"error": f"컨투어 결과를 읽을 수 없습니다. {error}"}, 422)
             return
-        result["time_directory"] = instant
-        result["frame_ml_min"] = rate
-        result["source"] = run.get("result_source", "openfoam")
+        result.update(extra_meta)
         self.send_json(result)
 
     def send_path_pressure(self, store, run):
@@ -2157,6 +2468,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok": True})
 
     def handle_post(self):
+        if self.path == "/api/flow/manage":
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                if self.headers.get_content_type() != "application/json" or not 0 < size <= 65536:
+                    raise ValueError("JSON 요청을 확인하세요.")
+                body = json.loads(self.rfile.read(size))
+                if not isinstance(body, dict):
+                    raise ValueError("요청 형식을 확인하세요.")
+                self.server.flow_runs.manage(body)
+                self.send_json({"ok": True})
+            except (OSError, ValueError, TypeError, RecursionError) as exc:
+                self.send_json({"error": str(exc)}, 400)
+            return
         if self.path == "/api/flow/environment/setup":
             self.start_solver_setup()
             return
@@ -2451,6 +2775,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             setup = flow_setup.apply_conditions(source["setup"], changes)
+            setup["_estimate"] = changes.get("_estimate")
         except ValueError as error:
             self.send_json({"error": str(error)}, 400)
             return
@@ -2474,6 +2799,34 @@ class Handler(BaseHTTPRequestHandler):
                         if key in config: config[key]=max(2,math.ceil(config[key]/factor))
                     runs.append(store.start(config, step)["id"])
                 self.send_json({"ids":runs}, 202)
+                return
+            if changes.get("flow_sweep_speeds_m_s") is not None:
+                if setup["mode"] != "steady":
+                    self.send_json({"error": "유량 묶음 실행은 정상 해석에서만 지원합니다."}, 400)
+                    return
+                raw_speeds = changes["flow_sweep_speeds_m_s"]
+                speeds = flow_setup.parse_flow_sweep(raw_speeds)
+                raw_labels = changes.get("flow_sweep_labels")
+                label_by_speed = {}
+                if isinstance(raw_labels, list) and len(raw_labels) == len(raw_speeds):
+                    for s_raw, lbl in zip(raw_speeds, raw_labels):
+                        if isinstance(s_raw, (int, float)) and isinstance(lbl, str) and lbl.strip():
+                            label_by_speed[float(s_raw)] = lbl.strip()
+                group = uuid.uuid4().hex[:12]
+                base_name = source.get("label") or source["setup"].get("project_name") or source["id"]
+                queued = []
+                for speed in speeds:
+                    item_changes = {
+                        k: v for k, v in changes.items()
+                        if k not in ("flow_sweep_speeds_m_s", "flow_sweep_labels")
+                    }
+                    item_changes["inlet_speed_m_s"] = speed
+                    item_setup = flow_setup.apply_conditions(source["setup"], item_changes)
+                    item_setup["flow_sweep_group"] = group
+                    item_setup["_estimate"] = changes.get("_estimate")
+                    tag = label_by_speed.get(speed, f"{speed:.3g} m/s")
+                    queued.append(store.start_from_mesh(source, item_setup, label=f"{base_name} · {tag}"))
+                self.send_json({"ids": [r["id"] for r in queued], "sweep_group": group, "run": queued[0]}, 202)
                 return
             run = store.start_from_mesh(source, setup)
         except ValueError as error:
@@ -2519,6 +2872,7 @@ class Handler(BaseHTTPRequestHandler):
                     result["ports"] = flow_setup.match_ports(document["previousPorts"], result["domain"]["faces"])
             elif self.path == "/api/flow/runs":
                 setup, refs = flow_setup.parse(document)
+                setup["_estimate"] = document.get("_estimate")
                 store = self.server.flow_runs
                 env = flow_setup.environment(store.demo)
                 if not env["mesh_ready"] or (not setup["mesh_only"] and not env["ready"]):

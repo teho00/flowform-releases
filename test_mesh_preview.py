@@ -102,3 +102,35 @@ class MeshPreviewTests(unittest.TestCase):
             preview(self.path, "z", float("nan"))
         with self.assertRaisesRegex(ValueError, "Gmsh 메쉬 파일"):
             preview(self.path)
+
+    def test_binary_preview_matches_json_section_counts_and_clip_keeps_low_side(self):
+        import json
+        import struct
+        import numpy as np
+        from mesh_preview import preview_binary
+
+        cube = mesh_text(
+            ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)),
+            ((1, 1, 5, 8, 4), (2, 2, 3, 7, 6), (3, 1, 2, 6, 5), (3, 4, 8, 7, 3),
+             (3, 1, 4, 3, 2), (3, 5, 6, 7, 8)),
+            ((1, 2, 3, 4, 5, 6, 7, 8),),
+        )
+        self.path.write_text(cube, encoding="ascii")
+        as_json = preview(self.path, "x", 0.5)
+        raw = preview_binary(self.path, "x", 0.5)
+        meta_len = struct.unpack("<I", raw[:4])[0]
+        meta = json.loads(raw[4:4 + meta_len].decode("utf-8"))
+        offset = 4 + meta_len + ((-meta_len) % 4)
+        pts = np.frombuffer(raw, dtype=np.float32, count=meta["n_points"] * 3, offset=offset)
+        offset += pts.nbytes
+        tris = np.frombuffer(raw, dtype=np.uint32, count=meta["n_tri_indices"], offset=offset)
+        offset += tris.nbytes
+        edges = np.frombuffer(raw, dtype=np.uint32, count=meta["n_edge_indices"], offset=offset)
+        self.assertEqual(meta["section_cells"], as_json["section_cells"])
+        self.assertEqual(len(tris) // 3, len(as_json["section"]))
+        self.assertEqual(len(edges) // 2, len(as_json["section_edges"]))
+        self.assertAlmostEqual(meta["section_position_mm"], as_json["section_position_mm"])
+        clipped = preview(self.path, "x", 0.5, clip=True)
+        self.assertIn("inlet", clipped["patches"])
+        self.assertEqual(len(clipped["patches"]["inlet"]), 1)
+        self.assertEqual(len(clipped["patches"].get("outlet", [])), 0)

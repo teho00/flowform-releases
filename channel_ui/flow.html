@@ -77,6 +77,9 @@
                   <span><i class="port-color outlet" aria-hidden="true"></i>Outlet (출구 면)</span>
                   <select id="outlet-face" required></select>
                 </label>
+                <details id="face-preview"><summary>면 목록 미리보기 · 현재 경계 역할에 지정</summary>
+                  <div id="face-list"></div>
+                </details>
                 <div class="field gdl-face-field">
                   <label class="check-field"><input type="checkbox" id="gdl-enabled"><i class="port-color gdl" aria-hidden="true"></i>GDL Contact Face (GDL 접촉 면 · 다공층)</label>
                   <select id="gdl-face" aria-label="GDL Contact Face (GDL 접촉 면)" disabled></select>
@@ -240,8 +243,27 @@
                     <option value="actual">As Is (입력 그대로)</option>
                   </select>
                 </label>
+                <label class="field" id="inlet-flow-ref-field" hidden>Standard Condition (유량 표준상태)
+                  <select id="inlet-flow-ref">
+                    <option value="" selected>Actual T (셀 온도 그대로 · ccm)</option>
+                    <option value="0">0 °C, 1 atm (STP · sccm)</option>
+                    <option value="20">20 °C, 1 atm (sccm)</option>
+                    <option value="25">25 °C, 1 atm (sccm)</option>
+                  </select>
+                </label>
                 <p class="subtle" id="inlet-equivalent" hidden></p>
+                <details class="pemfc-stoich-box" id="pemfc-stoich-box" open hidden>
+                  <summary>PEMFC Stoichiometry (당량비 · 소모율 계산)</summary>
+                  <div class="pemfc-stoich-grid">
+                    <label class="field">활성면적 (cm²)<input type="number" id="pemfc-area" min="0.001" step="any" value="1"></label>
+                    <label class="field">전류밀도 (A/cm²)<input type="number" id="pemfc-current" min="0.001" step="any" value="1"></label>
+                    <label class="field">목표 λ<input type="number" id="pemfc-target-lambda" min="0.1" step="0.1" value="2"></label>
+                    <button type="button" id="pemfc-apply-lambda" class="ghost">유량에 적용</button>
+                  </div>
+                  <p class="subtle" id="pemfc-stoich-note" role="status"></p>
+                </details>
                 <p class="subtle reynolds-note" id="reynolds-note" role="status" hidden></p>
+                <p class="subtle reynolds-note" id="mach-note" role="status" hidden></p>
                 <div class="field-pair outlet-controls">
                   <label class="field">Outlet Condition (출구 조건)
                     <select id="outlet-mode">
@@ -332,6 +354,7 @@
               </section>
             </div>
             <p id="estimate-summary" class="estimate-summary" hidden></p>
+            <div class="work-queue" id="setup-review" hidden></div>
             <div class="run-actions">
               <button id="mesh-button" type="submit" class="primary" disabled>메쉬 생성</button>
               <button id="solve-button" type="submit" class="primary" disabled>메쉬 생성 후 해석</button>
@@ -345,6 +368,13 @@
             <h2 id="history-title">Run History (실행 기록)</h2>
             <label class="history-toggle"><input type="checkbox" id="archived-runs"> 삭제된 기록 보기</label>
           </div>
+          <section class="work-queue" aria-label="해석 대기열">
+            <div class="work-tools"><strong id="queue-count">Queue · 대기열</strong>
+              <button id="queue-toggle">일시정지</button><button id="queue-cancel" disabled>선택 대기 취소</button>
+              <span class="subtle" id="queue-end"></span>
+            </div>
+            <div id="queue-list"></div>
+          </section>
           <div class="history-storage">
             <span id="storage-summary" class="subtle"></span>
             <button type="button" id="storage-compact" hidden title="완료된 실행에서 결과 화면이 읽지 않는 중간 시점 폴더를 지웁니다. 결과·컨투어·메쉬는 그대로입니다.">Clean Up (기록 정리)</button>
@@ -354,8 +384,26 @@
             <button type="button" role="tab" id="history-tab-solve" data-history-tab="solve" aria-selected="true">Simulation Runs (유동해석) <span class="tab-count" id="history-solve-count">0</span></button>
             <button type="button" role="tab" id="history-tab-mesh" data-history-tab="mesh" aria-selected="false">Mesh Runs (메쉬 생성) <span class="tab-count" id="history-mesh-count">0</span></button>
           </div>
+          <div class="work-tools" id="work-tools">
+            <select id="group-mode" aria-label="그룹"><option value="date">날짜별</option><option value="project">프로젝트별</option><option value="batch">유량·메쉬 묶음별</option><option value="all">그룹 없음</option></select>
+            <select id="work-sort" aria-label="정렬"><option value="date">최근순</option><option value="pressure">차압 높은 순</option><option value="cells">셀 수 많은 순</option></select>
+            <label><input type="checkbox" id="star-only"> ★ 즐겨찾기</label>
+            <select id="keep-mode" aria-label="보관"><option value="">모든 기록</option><option value="yes">보관함</option><option value="no">보관 제외</option></select>
+            <button id="keep-picked" disabled>선택 보관</button><button id="unkeep-picked" disabled>보관 해제</button>
+            <button class="primary" id="pair-open" disabled>컨투어 비교 0/2</button>
+          </div>
+          <details id="extra-filters"><summary>상세 조건 · 유체, 메쉬, 수렴, 기간</summary>
+            <div class="work-tools">
+              <select id="filter-project" aria-label="프로젝트"></select><select id="filter-fluid" aria-label="유체"></select><select id="filter-mesh" aria-label="메쉬"></select>
+              <select id="filter-gdl"><option value="">GDL 전체</option><option value="yes">GDL 적용</option><option value="no">GDL 없음</option></select>
+              <select id="filter-result"><option value="">수렴 전체</option><option>수렴</option><option>차압 안정</option><option>미수렴</option><option>판정 불가</option></select>
+              <label>셀 수 <input type="number" min="0" id="min-cells" placeholder="최소"> ~ <input type="number" min="0" id="max-cells" placeholder="최대"></label>
+              <label>기간 <input type="date" id="date-from"> ~ <input type="date" id="date-to"></label>
+              <button id="filter-reset">초기화</button>
+            </div>
+          </details>
           <div class="history-filters" role="search" aria-label="실행 기록 찾기">
-            <input type="search" id="history-search" placeholder="이름·프로젝트·메쉬·ID 검색" aria-label="실행 기록 검색">
+            <input type="search" id="history-search" placeholder="이름·메모·프로젝트·메쉬·ID 검색" aria-label="실행 기록 검색">
             <select id="history-kind" aria-label="해석 방식">
               <option value="">All Modes (전체 방식)</option>
               <option value="steady">Steady (정상)</option>
@@ -364,6 +412,8 @@
             <select id="history-state" aria-label="실행 상태">
               <option value="">모든 상태</option>
               <option value="complete">완료</option>
+              <option value="running">실행 중</option><option value="queued">대기</option>
+              <option value="failed">실패</option><option value="stopped">중지</option>
               <option value="problem">실패·중지</option>
               <option value="active">진행·대기 중</option>
             </select>
@@ -390,6 +440,13 @@
             </div>
           </div>
           <p id="design-compare-help" class="subtle">실행 기록에서 완료된 유동해석의 <strong>비교</strong>를 체크하면 형상, 유량, 메쉬, 압력차, Re를 한 표로 봅니다. 처음 고른 실행이 기준(차이 0%)입니다.</p>
+          <div id="design-compare-pq-wrap" class="chart-section" hidden>
+            <h3 id="design-compare-pq-title">ΔP–Q Curve (압력차–유량 곡선)</h3>
+            <div class="chart-wrap">
+              <svg id="design-compare-pq-chart" viewBox="0 0 700 260" role="img" aria-labelledby="design-compare-pq-title"></svg>
+              <div class="chart-tip" hidden></div>
+            </div>
+          </div>
           <div id="design-compare-data" class="comparison" aria-live="polite"></div>
           <p id="design-compare-basis" class="subtle" hidden></p>
           <ul id="design-compare-notes" class="estimate-warnings" hidden></ul>
@@ -522,6 +579,22 @@
                       <input type="range" id="mesh-wireframe-opacity" min="0" max="100" step="5" value="40">
                       <output id="mesh-wireframe-opacity-value" for="mesh-wireframe-opacity">40 %</output>
                     </label>
+                    <label class="inline-select">Slice Mode (단면 반응)
+                      <select id="mesh-slice-mode" aria-label="메쉬 단면 반응 모드">
+                        <option value="standard">표준 (60fps)</option>
+                        <option value="fast">빠른 드래그 (저사양)</option>
+                        <option value="preload">사전 캐시 (최고 부드러움)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="slice-sweep-controls">
+                    <button type="button" id="mesh-sweep-play" class="ghost">스윕 재생</button>
+                    <label class="inline-select">길이
+                      <input type="number" id="mesh-sweep-seconds" min="1" max="30" step="1" value="6" aria-label="메쉬 스윕 길이(초)">초
+                    </label>
+                    <label class="check-field"><input type="checkbox" id="mesh-sweep-loop"> 왕복</label>
+                    <button type="button" id="mesh-sweep-export" class="ghost">WebM 저장</button>
+                    <span id="mesh-sweep-status" class="muted" role="status"></span>
                   </div>
                 </div>
                 <div class="domain-viewport mesh-viewport">
@@ -601,6 +674,7 @@
                   <li data-stage="foamRun"><span>솔버 실행</span><small>대기</small></li>
                   <li data-stage="postprocess"><span>후처리</span><small>대기</small></li>
                 </ol>
+                <p class="subtle" id="initial-prediction" hidden></p>
                 <dl id="run-timing" class="metrics run-timing" hidden>
                   <div><dt>Elapsed Time (경과 시간)</dt><dd id="run-elapsed">—</dd></div>
                   <div id="run-remaining-card"><dt>Estimated Time Left (예상 남은 시간)</dt><dd id="run-remaining">—</dd></div>
@@ -758,6 +832,22 @@
                       <label for="contour-position">단면 위치</label>
                       <input type="range" id="contour-position" min="0" max="1000" value="500">
                       <output id="contour-position-value" for="contour-position"></output>
+                      <label class="inline-select">Slice Mode (단면 반응)
+                        <select id="contour-slice-mode" aria-label="컨투어 단면 반응 모드">
+                          <option value="standard">표준 (60fps)</option>
+                          <option value="fast">빠른 드래그 (저사양)</option>
+                          <option value="preload">사전 캐시 (최고 부드러움)</option>
+                        </select>
+                      </label>
+                      <div class="slice-sweep-controls">
+                        <button type="button" id="contour-sweep-play" class="ghost">스윕 재생</button>
+                        <label class="inline-select">길이
+                          <input type="number" id="contour-sweep-seconds" min="1" max="30" step="1" value="6" aria-label="컨투어 스윕 길이(초)">초
+                        </label>
+                        <label class="check-field"><input type="checkbox" id="contour-sweep-loop"> 왕복</label>
+                        <button type="button" id="contour-sweep-export" class="ghost">WebM 저장</button>
+                        <span id="contour-sweep-status" class="muted" role="status"></span>
+                      </div>
                     </div>
                     <div class="domain-viewport mesh-viewport">
                       <canvas id="contour-canvas" role="img" aria-label="유동 컨투어"></canvas>
@@ -813,6 +903,7 @@
                 <div class="section-head">
                   <h2 id="results-title">Simulation Results (유동해석 결과)</h2>
                   <div class="downloads">
+                    <button type="button" class="secondary-button" id="open-sweep-compare" hidden>이 유량 묶음 ΔP–Q 보기</button>
                     <a id="csv-link" class="download" download hidden>CSV 다운로드</a>
                     <a id="case-link" class="download" download hidden>OpenFOAM Case (케이스 zip)</a>
                   </div>
@@ -821,6 +912,7 @@
                 <p id="early-result-note" class="notice" hidden></p>
                 <p class="subtle" id="convergence-note" hidden></p>
                 <p class="subtle reynolds-note" id="reynolds-result-note" role="status" hidden></p>
+                <p class="subtle reynolds-note" id="mach-result-note" role="status" hidden></p>
                 <p class="subtle" id="aero-note" role="status" hidden></p>
                 <section id="result-readouts" class="result-readouts" aria-label="해석 결과 요약" hidden>
                   <dl class="metrics result-pressure" id="pressure-data"></dl>
@@ -1033,8 +1125,36 @@
             <option value="actual">As Is (입력 그대로)</option>
           </select>
         </label>
+        <label class="field" id="saved-inlet-flow-ref-field" hidden>Standard Condition (유량 표준상태)
+          <select id="saved-inlet-flow-ref">
+            <option value="" selected>Actual T (셀 온도 그대로 · ccm)</option>
+            <option value="0">0 °C, 1 atm (STP · sccm)</option>
+            <option value="20">20 °C, 1 atm (sccm)</option>
+            <option value="25">25 °C, 1 atm (sccm)</option>
+          </select>
+        </label>
         <p class="subtle" id="saved-inlet-equivalent" hidden></p>
+        <details class="pemfc-stoich-box" id="saved-pemfc-stoich-box" open hidden>
+          <summary>PEMFC Stoichiometry (당량비 · 소모율 계산)</summary>
+          <div class="pemfc-stoich-grid">
+            <label class="field">활성면적 (cm²)<input type="number" id="saved-pemfc-area" min="0.001" step="any" value="1"></label>
+            <label class="field">전류밀도 (A/cm²)<input type="number" id="saved-pemfc-current" min="0.001" step="any" value="1"></label>
+            <label class="field">목표 λ<input type="number" id="saved-pemfc-target-lambda" min="0.1" step="0.1" value="2"></label>
+            <button type="button" id="saved-pemfc-apply-lambda" class="ghost">유량에 적용</button>
+          </div>
+          <p class="subtle" id="saved-pemfc-stoich-note" role="status"></p>
+        </details>
+        <div class="flow-sweep-box" id="saved-flow-sweep-wrap">
+          <label class="check-field"><input type="checkbox" id="saved-flow-sweep-enabled">Flow Sweep (유량 묶음 실행 · ΔP–Q 곡선)</label>
+          <div id="saved-flow-sweep-fields" hidden>
+            <label class="field">유량·속도 목록 <span id="saved-flow-sweep-unit" class="subtle"></span>
+              <input type="text" id="saved-flow-sweep-values" placeholder="예: 100, 150, 200, 250, 300" autocomplete="off">
+            </label>
+            <p class="subtle" id="saved-flow-sweep-note" role="status"></p>
+          </div>
+        </div>
         <p class="subtle reynolds-note" id="saved-reynolds-note" role="status" hidden></p>
+        <p class="subtle reynolds-note" id="saved-mach-note" role="status" hidden></p>
         <div class="field-pair outlet-controls">
           <label class="field">Outlet Condition (출구 조건)
             <select id="saved-outlet-mode">

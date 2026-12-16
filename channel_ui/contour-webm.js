@@ -56,6 +56,17 @@ function webm(frames, config, durationMs) {
 
 export const webmAvailable = () => typeof VideoEncoder !== 'undefined' && typeof VideoFrame !== 'undefined';
 
+export function sweepPlan(seconds, fps = 24, bounce = false) {
+  const duration = Math.min(30, Math.max(1, Number(seconds) || 6));
+  const total = Math.max(2, Math.round(duration * fps));
+  const stepMs = 1000 / fps;
+  const fractions = Array.from({length: total}, (_, i) => {
+    const t = i / (total - 1);
+    return bounce ? 1 - Math.abs(2 * t - 1) : t;
+  });
+  return {fps, stepMs, samples: Array.from({length: total}, (_, i) => i), fractions};
+}
+
 export async function encodeWebm(canvas, plan, render, signal) {
   const config = {codec: 'vp8', width: canvas.width, height: canvas.height, framerate: plan.fps,
     bitrate: 2_500_000, hardwareAcceleration: 'prefer-software'};

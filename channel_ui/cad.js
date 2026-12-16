@@ -166,14 +166,55 @@ async function responseFor(url, state) {
   return response;
 }
 
+const backupKey = autosaveKey + '-backup';
+let lastGood = null;
+
+function saveStatus(message, tone = 'ok') {
+  const badge = byId('cad-save');
+  badge.hidden = false;
+  badge.dataset.tone = tone;
+  badge.textContent = message;
+}
+
 function saveLocally(state) {
+  saveStatus('저장 중', '');
   try {
-    localStorage.setItem(autosaveKey, JSON.stringify(state));
+    const next = JSON.stringify(state);
+    // Only rotate documents that the CAD kernel has successfully opened.
+    if (lastGood && lastGood !== next) localStorage.setItem(backupKey, lastGood);
+    localStorage.setItem(autosaveKey, next);
+    lastGood = next;
+    saveStatus('저장됨 ' + new Date().toLocaleTimeString('ko-KR', {hour12: false}));
     return true;
   } catch {
-    try { localStorage.removeItem(autosaveKey); } catch { /* Storage may be disabled. */ }
+    saveStatus('저장 실패 · 파일로 저장하세요', 'error');
     return false;
   }
+}
+
+async function restoreSavedCad() {
+  let damaged = false;
+  for (const key of [autosaveKey, backupKey]) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const saved = JSON.parse(raw);
+      if (saved?.version !== 1 || !Array.isArray(saved.operations)) throw new Error();
+      if (!await changeDocument(removeEmptySketches(saved), 'restore')) {
+        damaged = true;
+        continue;
+      }
+      lastGood = raw;
+      if (key === backupKey) {
+        showMessage('마지막 백업을 복원했습니다. 복원된 내용을 확인하고 파일로 저장하세요.');
+        saveStatus('백업 복원됨', '');
+      } else saveStatus('저장본 복원됨');
+      return;
+    } catch {
+      damaged = true;
+    }
+  }
+  if (damaged) saveStatus('복원 실패 · 프로젝트 파일을 열어 주세요', 'error');
 }
 
 function renderModelInfo() {
@@ -2349,7 +2390,7 @@ function editFeature(index) {
   enableModelTools();
 }
 
-function restoreModel(state, geometry, interaction) {
+function restoreModel(state, geometry, interaction, restoring) {
   const firstPart = !model.part && geometry.part;
   const firstDomain = !model.domain && geometry.domain;
   const channelChanged = state.domainSerpentine !== documentState.domainSerpentine;
@@ -2403,7 +2444,7 @@ function restoreModel(state, geometry, interaction) {
   if (firstDomain || channelChanged) byId('view-layer').value = state.domainSerpentine ? 'domain' : 'both';
   viewport?.setFocus(model.domain ? byId('view-layer').value : 'part');
   onPick(null);
-  saveLocally(documentState);
+  if (!restoring) saveLocally(documentState);
   renderModelInfo();
   setTool('extrude', {reset: true});
   renderSketchWorkspace();
@@ -2428,7 +2469,7 @@ async function changeDocument(next, action = 'edit', interaction = null) {
       past = [...past, documentState].slice(-historyLimit);
       future = [];
     }
-    restoreModel(next, geometry, interaction);
+    restoreModel(next, geometry, interaction, action === 'restore');
     success = true;
   } catch (error) {
     invalidFeatureIndex = Number.isInteger(error.operationIndex) ? error.operationIndex : null;
@@ -2940,12 +2981,7 @@ async function initialize() {
     if (!ready) {
       showMessage(status.message || 'CAD 커널 설치 방법은 README를 확인하세요.');
     } else {
-      let saved;
-      try { saved = JSON.parse(localStorage.getItem(autosaveKey)); }
-      catch { /* A blank workbench remains available. */ }
-      if (saved?.version === 1 && Array.isArray(saved.operations) && saved.operations.length) {
-        await changeDocument(removeEmptySketches(saved), 'restore');
-      }
+      await restoreSavedCad();
       await openRemoteCadDocument();
     }
   } catch (error) {
