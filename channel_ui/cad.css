@@ -78,16 +78,16 @@ h1, h2, p, dl, dd, ol { margin: 0; }
   grid-template-columns: minmax(185px, 218px) minmax(290px, 1fr) minmax(238px, 296px);
   min-height: 645px;
   height: calc(100vh - 139px);
-  gap: 12px;
+  gap: 8px;
   min-width: 0;
-  padding: 12px clamp(10px, 1.5vw, 22px) 16px;
+  padding: 8px clamp(10px, 1.5vw, 22px) 10px;
 }
 .pane, .scene { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
 .pane { overflow-y: auto; scrollbar-width: thin; }
-.pane-heading, .scene-header { display: flex; align-items: center; justify-content: space-between; min-height: 47px; gap: 8px; padding: 9px 13px; border-bottom: 1px solid var(--line); }
+.pane-heading, .scene-header { display: flex; align-items: center; justify-content: space-between; min-height: 36px; gap: 8px; padding: 5px 10px; border-bottom: 1px solid var(--line); }
 .pane h1, .pane h2 { font-size: .93rem; }
 .pane .secondary { line-height: 1.5; word-break: keep-all; }
-.part-card, .pane-section { padding: 13px; }
+.part-card, .pane-section { padding: 9px 10px; }
 .part-card > p { margin-bottom: 10px; color: var(--accent); font-size: .84rem; font-weight: 650; }
 .model-stats { display: grid; gap: 7px; font-size: .77rem; }
 .model-stats > div { display: grid; gap: 2px; }
@@ -225,7 +225,7 @@ h1, h2, p, dl, dd, ol { margin: 0; }
 .dimension-fields { display: grid; gap: 7px; }
 .dimension-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 9px; }
 .dimension-actions .primary { width: auto; margin: 0; }
-.scene-footer { display: flex; justify-content: space-between; gap: 9px; min-height: 30px; padding: 6px 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: .75rem; }
+.scene-footer { display: flex; justify-content: space-between; gap: 9px; min-height: 24px; padding: 3px 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: .74rem; }
 
 .inspector-detail { padding: 12px 13px 0; color: var(--muted); font-size: .82rem; line-height: 1.55; }
 .sketch-inspector { display: grid; gap: 8px; border-top: 0; }

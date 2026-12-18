@@ -1840,6 +1840,14 @@ byId('filter-reset').onclick=()=>{
   historySort.key='date';historySort.ascending=false;
   showHistory(historyRuns);
 };
+byId('extra-filters-toggle')?.addEventListener('click',()=>{
+  const panel=byId('extra-filters-panel'), btn=byId('extra-filters-toggle');
+  if(!panel||!btn)return;
+  const open=panel.hidden;
+  panel.hidden=!open;
+  btn.setAttribute('aria-expanded',String(open));
+  btn.textContent='상세 조건 '+(open?'▴':'▾');
+});
 let queueSignature='', liveEta=null;
 function predictionText(r){
   if(!r.predicted_s)return '';
@@ -1859,6 +1867,13 @@ function renderQueue(queue,runs) {
   toggle.textContent=paused?'대기열 재개':'일시정지';
   toggle.onclick=()=>manage(paused?'resume':'pause');
   byId('queue-count').textContent='Queue · 실행 '+running.length+' / 대기 '+waiting.length+(paused?' · 일시정지':'');
+  const queueBox=byId('work-queue-box'), idleChip=byId('queue-idle-chip');
+  const queueActive=running.length>0||waiting.length>0||paused;
+  if(queueBox) queueBox.hidden=!queueActive;
+  if(idleChip){
+    idleChip.hidden=queueActive;
+    idleChip.textContent='대기열 0';
+  }
   const rows=[...running,...waiting];
   let at=Date.now(), known=true, total=0;
   const move=(id,index)=>{
@@ -2054,14 +2069,14 @@ async function saveThumbnail(run, viewport, canvas, status) {
 
 const historyColumns = [
   {label: '미리보기', width: '56px'},
-  {label: '이름', key: 'name'},
-  {label: '상태', key: 'status', width: '9%'},
-  {label: '모드', key: 'mode', width: '9%'},
-  {label: '셀 수', key: 'cells', width: '10%'},
-  {label: 'ΔP (Pa)', key: 'pressure', width: '9%'},
-  {label: '최대 속도 (m/s)', key: 'speed', width: '12%'},
-  {label: '날짜', key: 'date', width: '11%'},
-  {label: '동작', width: '196px'},
+  {label: '이름', key: 'name', width: '210px'},
+  {label: '상태', key: 'status', width: '74px'},
+  {label: '모드', key: 'mode', width: '64px'},
+  {label: '셀 수', key: 'cells', width: '76px'},
+  {label: 'ΔP (Pa)', key: 'pressure', width: '72px'},
+  {label: '최대 속도 (m/s)', key: 'speed', width: '98px'},
+  {label: '날짜', key: 'date', width: '84px'},
+  {label: '동작', width: '256px'},
 ];
 let historySort = {key: 'date', ascending: false};
 
