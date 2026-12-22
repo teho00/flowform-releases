@@ -267,6 +267,10 @@ html:has(> .flow-workspace) { scrollbar-gutter: auto; }
 @media (max-width: 1440px) {
   .studio-head .step-name small { display: none; }
 }
+/* The number gives way before the step name is cut. */
+@media (min-width: 901px) and (max-width: 1180px) {
+  .studio-head .step-index { display: none; }
+}
 @media (max-width: 900px) {
   .studio-head { flex-wrap: wrap; }
   .studio-head .section-jumps { order: 3; flex-basis: 100%; justify-content: flex-start; overflow-x: auto; }
@@ -518,3 +522,15 @@ body:not([data-step="history"]) .sidebar #history-list { max-height: 330px; over
 #refine-three { margin:8px 0; }
 #project-name { width: min(65%, 130px); padding:4px; background:var(--field); color:var(--text); border:1px solid var(--line); border-radius:4px; }
 .field textarea { background:var(--field); color:var(--text); border:1px solid var(--line); resize:vertical; }
+
+/* Activity bar (activity.js): what the app is waiting for, and for how long. */
+.activity-bar { position: fixed; top: 62px; left: 50%; z-index: 2000; display: flex; align-items: center; gap: 8px; box-sizing: border-box; min-height: 34px; max-width: calc(100vw - 24px); padding: 4px 11px 6px; overflow: hidden; border: 1px solid #314761; border-radius: 8px; background: #0b121c; color: var(--text, #edf3fb); font-size: .76rem; font-weight: 600; transform: translateX(-50%); pointer-events: none; }
+.activity-bar[hidden] { display: none; }
+.activity-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-bar.compact .activity-text { display: none; }
+.activity-track { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; overflow: hidden; background: var(--raised, #1a2635); }
+.activity-track i { position: absolute; top: 0; bottom: 0; left: 0; width: 38%; border-radius: 2px; background: var(--accent, #91c3fc); animation: activity-slide 1.15s ease-in-out infinite; }
+.activity-time { flex: none; margin-left: auto; white-space: nowrap; color: var(--muted, #a6b6c9); font-weight: 400; font-variant-numeric: tabular-nums; }
+.activity-bar.determinate .activity-track i { animation: none; transition: width .15s linear; }
+@keyframes activity-slide { from { transform: translateX(-100%); } to { transform: translateX(265%); } }
+@media (prefers-reduced-motion: reduce) { .activity-track i { animation-duration: 2.6s; } }

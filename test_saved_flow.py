@@ -471,7 +471,7 @@ class SavedMeshFlowTest(unittest.TestCase):
         solver = ParallelSolver(live=True)
         with patch.object(flow_setup, "physical_cores", return_value=4), \
                 local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
-            status, accepted = self.start(url, solver_processes=2, save_count=4,
+            status, accepted = self.start(url, solver_processes=2, save_count=4, save_vorticity=True,
                                           flow_schedule=[{"time_s": 0.025, "ml_min": 45}])
             self.assertEqual(status, 202, accepted)
             detail = self.wait_for_run(url, accepted["id"])
@@ -488,6 +488,8 @@ class SavedMeshFlowTest(unittest.TestCase):
         self.assertEqual(reconstructs[-1], ["reconstructPar", "-latestTime"])
         self.assertIn(["reconstructPar", "-time", "0.025", "-fields", "(p U vorticity Q)"], reconstructs)
         self.assertTrue(all((case / "live" / frame / "Q.npz").is_file() for frame in frames))
+        self.assertTrue(all((case / "live" / frame / "vorticityMag.npz").is_file() for frame in frames))
+        self.assertTrue(all(not (case / "live" / frame / "vorticity.npz").exists() for frame in frames))
         self.assertIn("value uniform (1.25 0 0)", (case / "0" / "U").read_text(encoding="utf-8"))
 
     def live_case(self, run_id):
@@ -499,7 +501,7 @@ class SavedMeshFlowTest(unittest.TestCase):
     def test_even_save_times_share_one_solver_run(self):
         solver = FoamRunEmulator()
         with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
-            status, accepted = self.start(url, save_count=4)
+            status, accepted = self.start(url, save_count=4, save_vorticity=True)
             self.assertEqual(status, 202, accepted)
             detail = self.wait_for_run(url, accepted["id"])
             route = f"{RUNS_PATH}/{accepted['id']}"
@@ -560,7 +562,7 @@ class SavedMeshFlowTest(unittest.TestCase):
 
         solver = FoamRunEmulator(after_write)
         with local_server(self.runs_dir, solver_available=True, capture=solver.capture) as url:
-            status, accepted = self.start(url, save_count=4)
+            status, accepted = self.start(url, save_count=4, save_vorticity=True)
             self.assertEqual(status, 202, accepted)
             changed.update(url=url, path=f"{RUNS_PATH}/{accepted['id']}")
             started.set()

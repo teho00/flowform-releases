@@ -316,13 +316,25 @@
                     <select id="save-mode" disabled>
                       <option value="auto">Auto (자동)</option>
                       <option value="count" disabled>By Count (저장 개수)</option>
-                      <option value="video">Video (영상용 120장)</option>
+                      <option value="video">Video (영상용 · 길이 × FPS)</option>
                       <option value="interval">By Interval (저장 간격)</option>
                     </select>
                   </label>
                   <label class="field">Save From (저장 시작 시각) · s
                     <input type="number" id="save-start" min="0" step="any" value="0" required disabled>
                   </label>
+                  <div class="field-pair save-video-fields" id="save-video-fields" hidden>
+                    <label class="field">Video Length (영상 길이 · s)
+                      <input type="number" id="save-video-seconds" min="1" max="60" step="any" value="5" disabled>
+                    </label>
+                    <label class="field">Target FPS (목표 FPS)
+                      <select id="save-video-fps" disabled>
+                        <option value="15">15 fps</option>
+                        <option value="24" selected>24 fps (권장)</option>
+                        <option value="30">30 fps</option>
+                      </select>
+                    </label>
+                  </div>
                   <label class="field" id="save-count-field" hidden>컨투어 저장 개수
                     <input type="number" id="save-count" min="1" max="200" step="1" value="20" required disabled>
                   </label>
@@ -330,6 +342,7 @@
                     <input type="number" id="save-interval" min="0.000000001" step="any" required disabled>
                   </label>
                   <p id="save-preview" class="subtle" hidden></p>
+                  <label class="check-field save-vorticity-field"><input type="checkbox" id="save-vorticity" disabled> 와류 필드 (Vorticity · Q) 함께 저장 <small class="subtle">(용량 +54%)</small></label>
                   <div class="inlet-schedule">
                     <button type="button" id="schedule-toggle" class="secondary-button schedule-toggle" aria-expanded="false" aria-controls="schedule-fields">Inlet Flow Schedule (입구 유량 변경)</button>
                     <fieldset id="schedule-fields" class="schedule-fields" aria-labelledby="schedule-toggle" hidden disabled>
@@ -890,18 +903,24 @@
                               <label for="playback-length">Playback Length (재생 길이)
                                 <input type="number" id="playback-length" min="1" max="60" step="any" value="5"> s
                               </label>
+                              <label for="playback-fps">Target FPS (목표 FPS)
+                                <input type="number" id="playback-fps" min="0.5" max="30" step="0.5" value="24"> fps
+                              </label>
                               <label for="playback-timing">Timing (시간 배분)
                                 <select id="playback-timing">
                                   <option value="physical">Simulation Time (해석 시간 비례)</option>
                                   <option value="uniform">Equal Scenes (장면 균등)</option>
                                 </select>
                               </label>
+                              <label for="playback-interpolate" title="저장된 두 장면의 값을 섞어 사이를 채웁니다. 해석 결과가 아닌 보기용 그림입니다.">
+                                <input type="checkbox" id="playback-interpolate"> Interpolate Scenes (장면 보간 · 보기용)
+                              </label>
                               <button type="button" id="export-contour">Download WebM (영상 저장)</button>
                             </div>
                             <p id="playback-details" class="subtle" aria-live="polite"></p>
                           </div>
                         </details>
-                        <p id="playback-status" class="subtle" role="status" hidden></p>
+                        <p id="playback-status" class="subtle" role="status"></p>
                       </div>
                     </div>
                   </div>
@@ -920,13 +939,14 @@
                 </div>
                 <p id="sample-result-note" class="notice" hidden></p>
                 <p id="early-result-note" class="notice" hidden></p>
-                <p class="subtle" id="convergence-note" hidden></p>
-                <p class="subtle reynolds-note" id="reynolds-result-note" role="status" hidden></p>
-                <p class="subtle reynolds-note" id="mach-result-note" role="status" hidden></p>
-                <p class="subtle" id="aero-note" role="status" hidden></p>
                 <section id="result-readouts" class="result-readouts" aria-label="해석 결과 요약" hidden>
-                  <dl class="metrics result-pressure" id="pressure-data"></dl>
-                  <dl class="facts result-facts" id="field-data"></dl>
+                  <div class="setup-tabs result-tabs" id="result-view" role="tablist" aria-label="결과 유형">
+                    <button type="button" role="tab" data-result-type="external" aria-controls="result-headline"><span>External Flow</span><small>풍동 · 외부 유동</small></button>
+                    <button type="button" role="tab" data-result-type="channel" aria-controls="result-headline"><span>Channel Flow</span><small>유로 · 내부 유동</small></button>
+                  </div>
+                  <dl class="metrics result-headline" id="result-headline"></dl>
+                  <ul class="result-checks" id="result-checks" aria-label="신뢰성 확인"></ul>
+                  <ul class="result-warnings" id="result-warnings" role="status"></ul>
                 </section>
                 <section id="results-path-pressure" class="chart-section" aria-labelledby="path-pressure-heading" hidden>
                   <div class="section-head">
@@ -976,15 +996,16 @@
                 <span id="trace-steps" class="subtle"></span>
               </div>
               <div class="trace-tools">
-                <label class="field">Signal (신호)
+                <label class="field trace-signal">Signal (신호)
                   <select id="trace-signal"><option value="pressure_drop_pa">Pressure Drop (입출구 압력차)</option></select>
                 </label>
                 <label class="field">Analysis Start (분석 시작) · s
                   <input type="number" id="trace-start" min="0" step="any" value="0">
                 </label>
-                <label class="field">Reference Length (기준 길이 L) · mm
+                <label class="field" id="trace-length-field" hidden>Length L (기준 길이) · mm
                   <input type="number" id="trace-length" min="0" step="any" placeholder="St 계산용">
                 </label>
+                <label class="trace-lock" title="분석 시작이 바뀌어도 지금 세로축 범위를 그대로 둡니다. 끄면 분석 구간에 맞춥니다."><input type="checkbox" id="trace-lock"> Lock Y-Axis (세로축 고정)</label>
               </div>
               <div class="trace-compare" id="trace-compare" hidden>
                 <div class="trace-compare-tools">
@@ -1026,6 +1047,10 @@
               </section>
               <p class="subtle">그래프를 누르면 그 시각부터 분석합니다. 시작 직후의 과도 구간을 빼야 주기·진폭이 정확합니다.</p>
             </section>
+            <details class="dashboard-detail" id="result-details" hidden>
+              <summary>Details (상세 수치)</summary>
+              <dl class="facts result-facts" id="field-data"></dl>
+            </details>
             <div id="result-residuals"></div>
             <details class="dashboard-detail" id="mesh-compare" hidden>
               <summary>같은 조건의 정상 해석 비교</summary>
@@ -1218,13 +1243,25 @@
             <select id="saved-save-mode" disabled>
               <option value="auto">Auto (자동)</option>
               <option value="count" disabled>By Count (저장 개수)</option>
-              <option value="video">Video (영상용 120장)</option>
+              <option value="video">Video (영상용 · 길이 × FPS)</option>
               <option value="interval">By Interval (저장 간격)</option>
             </select>
           </label>
           <label class="field">Save From (저장 시작 시각) · s
             <input type="number" id="saved-save-start" min="0" step="any" value="0" required disabled>
           </label>
+          <div class="field-pair save-video-fields" id="saved-save-video-fields" hidden>
+            <label class="field">Video Length (영상 길이 · s)
+              <input type="number" id="saved-save-video-seconds" min="1" max="60" step="any" value="5" disabled>
+            </label>
+            <label class="field">Target FPS (목표 FPS)
+              <select id="saved-save-video-fps" disabled>
+                <option value="15">15 fps</option>
+                <option value="24" selected>24 fps (권장)</option>
+                <option value="30">30 fps</option>
+              </select>
+            </label>
+          </div>
           <label class="field" id="saved-save-count-field" hidden>컨투어 저장 개수
             <input type="number" id="saved-save-count" min="1" max="200" step="1" value="20" required disabled>
           </label>
@@ -1232,6 +1269,7 @@
             <input type="number" id="saved-save-interval" min="0.000000001" step="any" required disabled>
           </label>
           <p id="saved-save-preview" class="subtle" hidden></p>
+          <label class="check-field save-vorticity-field"><input type="checkbox" id="saved-save-vorticity" disabled> 와류 필드 (Vorticity · Q) 함께 저장 <small class="subtle">(용량 +54%)</small></label>
           <div class="inlet-schedule">
             <button type="button" id="saved-schedule-toggle" class="secondary-button schedule-toggle" aria-expanded="false" aria-controls="saved-schedule-fields">Inlet Flow Schedule (입구 유량 변경)</button>
             <fieldset id="saved-schedule-fields" class="schedule-fields" aria-labelledby="saved-schedule-toggle" hidden disabled>

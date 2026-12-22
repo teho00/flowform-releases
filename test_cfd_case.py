@@ -5,6 +5,9 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
 
 import cfd_case
 
@@ -249,6 +252,24 @@ class CfdCaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "단면 축"):
             mesh_preview.preview_polymesh(mesh, "w")
 
+    def test_drag_stability_tells_settled_oscillating_and_drifting_runs_apart(self):
+        wave = [0.354 + 0.007 * math.sin(i / 5) for i in range(600)]
+        self.assertEqual(cfd_case.drag_stability(wave)["cd_state"], "oscillating")
+        self.assertAlmostEqual(cfd_case.drag_stability(wave)["cd_band_percent"], 3.95, delta=0.1)
+        self.assertEqual(cfd_case.drag_stability([0.3 + i / 10000 for i in range(600)])["cd_state"], "drifting")
+        self.assertEqual(cfd_case.drag_stability([1.0048] * 300)["cd_state"], "settled")
+        self.assertEqual(cfd_case.drag_stability([1.0048] * 150)["cd_state"], "short")
+
+    def test_automatic_colour_range_ignores_only_far_peaks(self):
+        import flow_contours
+
+        # 2,000 cells up to 30 m/s with one 97 m/s cell: the peak would paint the rest in one colour.
+        values = [30 * i / 1999 for i in range(2000)]
+        low, high = flow_contours.without_peaks(flow_contours.core_range([*values, 97.0], 0.0, 97.0), 0.0, 97.0)
+        self.assertEqual(low, 0.0)
+        self.assertTrue(29 < high <= 30)
+        self.assertEqual(flow_contours.without_peaks(flow_contours.core_range(values, 0.0, 30.0), 0.0, 30.0), (0.0, 30.0))
+
     def test_contour_quantities_beyond_pressure_and_speed(self):
         import flow_contours
         self.fixture("5")
@@ -267,6 +288,16 @@ class CfdCaseTests(unittest.TestCase):
         (time / "vorticity").write_text("internalField nonuniform List<vector> 2((0 3 4)(0 0 2));", encoding="utf-8")
         (time / "wallShearStress").write_text("internalField uniform (0 0 0);", encoding="utf-8")
         self.assertIn("vorticity", flow_contours.available_fields(time))
+        # The binary surface (what the window plays back) shows the same polygons and values as the JSON one.
+        for name in ("speed", "pressure"):
+            plain, packed = flow_contours.preview(mesh, name), []
+            with patch.object(flow_contours, "pack_binary_payload", lambda meta, arrays: packed.extend([meta, *arrays])):
+                flow_contours.surface_binary(mesh, name)
+            meta, points, offsets, indices, values = packed
+            self.assertEqual(meta["count"], plain["count"])
+            self.assertEqual([indices[a:b].tolist() for a, b in zip(offsets, offsets[1:])], plain["polygons"])
+            np.testing.assert_allclose(points, plain["points_mm"], rtol=1e-6)
+            np.testing.assert_allclose(values, plain["values"], rtol=1e-6)
         surface = flow_contours.preview(mesh, "vorticity")
         self.assertEqual((surface["minimum"], surface["maximum"], surface["unit"]), (2.0, 5.0, "1/s"))
         self.assertFalse(surface["clipped"])  # Too few cells for a percentile scale.

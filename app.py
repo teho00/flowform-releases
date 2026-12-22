@@ -4,14 +4,18 @@ import argparse
 import base64
 import binascii
 import hashlib
+import heapq
 import csv
+import itertools
 import json
 import math
 import os
 import queue
 import re
 import secrets
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -21,11 +25,12 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 from statistics import median
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZIP_DEFLATED, ZipFile
 
+import cad_files
 import cad_model
 import cfd_case
 import cfd_mesh  # Limits only; meshing runs cfd_mesh.py in its own process.
@@ -87,7 +92,10 @@ STATIC = {
     "/run-estimate.js": ("run-estimate.js", "text/javascript; charset=utf-8"),
     "/fluid-properties.js": ("fluid-properties.js", "text/javascript; charset=utf-8"),
     "/app-shell.js": ("app-shell.js", "text/javascript; charset=utf-8"),
+    "/activity.js": ("activity.js", "text/javascript; charset=utf-8"),
 }
+CAD_FILE_ROUTES = ("/api/cad/file/open-project", "/api/cad/file/save-project",
+                   "/api/cad/file/import-step", "/api/cad/file/export-step")
 CAD_EXPORTS = {"/api/cad/export/part.step": "part", "/api/cad/export/domain.step": "domain"}
 CAD_REQUEST_LIMIT = 6 * 1024 * 1024
 RUN_ID = re.compile(r"[0-9a-f]{12}")
@@ -1189,12 +1197,13 @@ class FlowRuns(Runs):
         self.speed_cache[run["id"]] = stats
         return stats
 
-    def solver_speed(self):
+    def solver_speed(self, between=lambda: None):
         """Seconds per solver step on this PC by backend and mode, learned from finished runs."""
         points, iterations, fallback_iterations, overhead = {}, {}, {}, {}
         for run in Runs.list(self):
             if run.get("mesh_only") or run["status"] not in ("complete", "stopped") or run.get("result_source") == "sample":
                 continue
+            between()
             stats = self.solver_stats(run)
             if not stats:
                 continue
@@ -1296,7 +1305,8 @@ class FlowRuns(Runs):
                 return
             with TemporaryDirectory(dir=frames) as temporary:
                 pending_snapshot = Path(temporary)
-                flow_contours.write_frame(folder, pending_snapshot, (*FRAME_FIELDS, *OPTIONAL_FRAME_FIELDS),
+                frame_fields = (*FRAME_FIELDS, *OPTIONAL_FRAME_FIELDS) if setup.get("save_vorticity") else FRAME_FIELDS
+                flow_contours.write_frame(folder, pending_snapshot, frame_fields,
                                           mesh["cells"], patches, owners)
                 pending_snapshot.replace(snapshot)
             run.setdefault("inlet_history", []).append({"end_time_s": float(folder.name), "ml_min": applied})
@@ -1920,16 +1930,74 @@ class FlowRuns(Runs):
             self.update(run, status="failed", error=str(error), finished_at=datetime.now(timezone.utc).isoformat())
 
 
-def configure_runs(server, directory, demo, *, flow_demo=None):
+def configure_runs(server, directory, demo, *, flow_demo=None, cad_projects=None):
+    # STEP files uploaded from the CAD page live in the project folder next to the run archive.
+    cad_model.configure_step_store(cad_projects if cad_projects is not None else Path(directory).parent / "cad-projects")
     server.runs = Runs(directory, demo)
     server.flow_runs = FlowRuns(directory / "flow", demo if flow_demo is None else flow_demo)
 
 
+# Reading a mesh, a field or a solver log is seconds of Python work. Side by side these requests only
+# slow each other down, read the same mesh several times and hold up the run list, so they take turns.
+HEAVY_ACTIONS = {"mid-profile", "residuals", "quality-map", "mesh-preview", "contour", "history", "aero",
+                 "path-pressure", "timeline", "comparison"}
+
+
+class Turns:
+    """A lock that goes to the lowest rank first, then in order of arrival."""
+
+    def __init__(self):
+        self.changed, self.waiting, self.arrivals, self.busy = Condition(), [], itertools.count(), False
+
+    def acquire(self, rank):
+        with self.changed:
+            ticket = (rank, next(self.arrivals))
+            heapq.heappush(self.waiting, ticket)
+            self.changed.wait_for(lambda: not self.busy and self.waiting[0] == ticket)
+            heapq.heappop(self.waiting)
+            self.busy = True
+
+    def release(self):
+        with self.changed:
+            self.busy = False
+            self.changed.notify_all()
+
+
+HEAVY_WORK = Turns()
+
+
 class Handler(BaseHTTPRequestHandler):
+    heavy = False
+
     def log_message(self, format, *args):
         pass
 
+    def begin_heavy(self, rank=1):
+        """Wait for the turn (the contour on screen first, 0; activity.js sends them in the same order); False if the page has gone meanwhile (another run was opened)."""
+        HEAVY_WORK.acquire(rank)
+        self.heavy = True
+        try:
+            gone = select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK)
+        except (OSError, ValueError):
+            gone = True
+        if gone:
+            self.end_heavy()
+            self.close_connection = True
+        return not gone
+
+    def pass_turn(self, rank=3):
+        """Between two parts of a long read: whoever waits goes first."""
+        if self.heavy and HEAVY_WORK.waiting:
+            HEAVY_WORK.release()
+            HEAVY_WORK.acquire(rank)
+
+    def end_heavy(self):
+        if self.heavy:
+            self.heavy = False
+            HEAVY_WORK.release()
+
     def send_data(self, data, content_type, status=200, filename=None):
+        self.end_heavy()  # A slow reader must not hold the turn.
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -1978,8 +2046,14 @@ class Handler(BaseHTTPRequestHandler):
                 refresh = parse_qs(url.query).get("refresh") == ["1"]
                 health = flow_setup.environment(flow_runs.demo, refresh=True) if refresh else flow_setup.environment(flow_runs.demo)
                 script = None if flow_runs.demo else solver_setup_script()
+                if not self.begin_heavy():
+                    return
+                try:
+                    speed = flow_runs.solver_speed(lambda: self.pass_turn(1))
+                finally:
+                    self.end_heavy()
                 self.send_json({
-                    **health, "solver_speed": flow_runs.solver_speed(),
+                    **health, "solver_speed": speed,
                     "installed": not flow_runs.demo and os.environ.get("FLOWFORM_INSTALLED") == "1",
                     "solver_setup": solver_setup_status(script) if script else None,
                 })
@@ -2021,13 +2095,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"rows": self.server.flow_runs.design_comparison(ids)})
                 return
             if path == "/api/flow/storage":
-                self.send_json(self.server.flow_runs.storage())
+                if self.begin_heavy(2):
+                    try:
+                        self.send_json(self.server.flow_runs.storage())
+                    finally:
+                        self.end_heavy()
                 return
             if path == "/api/flow/runs" or path.startswith("/api/flow/runs/"):
-                self.send_flow_run(path, url.query)
+                action = path.rsplit("/", 1)[1]
+                if action in HEAVY_ACTIONS and not self.begin_heavy(
+                        0 if action in ("contour", "mesh-preview", "timeline") else 1):
+                    return
+                try:
+                    self.send_flow_run(path, url.query)
+                finally:
+                    self.end_heavy()
                 return
             if path == "/api/cad/status":
-                self.send_json(cad_model.status())
+                self.send_json({**cad_model.status(), "native_files": cad_files.available()})
+                return
+            step_download = re.fullmatch(r"/api/cad/step/([0-9a-f]{32})", path)
+            if step_download:
+                try:
+                    self.send_data(cad_model.read_step(step_download[1]), "model/step")
+                except (ValueError, OSError) as error:
+                    self.send_json({"error": str(error)}, 404)
                 return
             if path == "/api/runs":
                 self.send_json({"runs": store.list()})
@@ -2125,7 +2217,8 @@ class Handler(BaseHTTPRequestHandler):
                         data = store.mesh_comparison(run)
                     else:
                         mesh = json.loads((case / "mesh.json").read_text())
-                        data = flow_contours.timeline(case, run["setup"]["rho"], mesh["cells"], mesh["inlet_area_mm2"])
+                        data = flow_contours.timeline(case, run["setup"]["rho"], mesh["cells"], mesh["inlet_area_mm2"],
+                                                      self.pass_turn)
                     self.send_json(data)
                 except (OSError, KeyError, ValueError) as error:
                     self.send_json({"error": str(error)}, 422)
@@ -2154,7 +2247,14 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_json({"error": "분석 시작 시각을 숫자로 입력하세요."}, 400)
             return
-        history = cfd_case.transient_history(store.directory / run["id"] / "case", run["setup"]["rho"], run["setup"])
+        # The latest finished run stays in memory: reading 35,000 steps takes seconds, and opening
+        # a run or choosing another signal asks for the same history again.
+        case = store.directory / run["id"] / "case"
+        key_read, history = getattr(self.server, "history_read", (None, None))
+        if key_read != (case, run.get("finished_at")) or run["status"] in ("running", "queued"):
+            history = cfd_case.transient_history(case, run["setup"]["rho"], run["setup"])
+            if history is not None and run["status"] not in ("running", "queued"):
+                self.server.history_read = (case, run.get("finished_at")), history
         if history is None:
             self.send_json({"available": False, "running": run["status"] in ("running", "queued")})
             return
@@ -2274,7 +2374,7 @@ class Handler(BaseHTTPRequestHandler):
                 if run["status"] != "complete":
                     raise ValueError("완료된 실행의 저장 시점을 선택하세요.")
                 area = json.loads((case / "mesh.json").read_text())["inlet_area_mm2"]
-                timeline = flow_contours.timeline(case, run["setup"]["rho"], cells, area)
+                timeline = flow_contours.timeline(case, run["setup"]["rho"], cells, area, self.pass_turn)
                 rates = {frame["time"]: frame["ml_min"] for frame in timeline["frames"]}
                 if requested_time not in rates:
                     raise ValueError("저장된 해석 시점이 없습니다.")
@@ -2290,7 +2390,11 @@ class Handler(BaseHTTPRequestHandler):
                 if requested_time is not None and field in timeline["limits"]
                 else None
             )
-            if fmt == "bin" and axis is not None:
+            if fmt == "bin" and axis is None:
+                self.send_binary(flow_contours.surface_binary(
+                    mesh, field, extra_meta=extra_meta, limits_override=limits_override))
+                return
+            if fmt == "bin":
                 payload = flow_contours.preview_binary(
                     mesh, field, axis, fraction, vector_density=vectors,
                     extra_meta=extra_meta, limits_override=limits_override, draft=draft,
@@ -2300,7 +2404,9 @@ class Handler(BaseHTTPRequestHandler):
             result = flow_contours.preview(mesh, field, axis, fraction, vector_density=vectors)
             if limits_override is not None:
                 # Pressure and speed share a scale across the saved times.
-                result["minimum"], result["maximum"] = limits_override
+                low, high, lowest, highest = limits_override
+                result.update(minimum=low, maximum=high, range_minimum=lowest, range_maximum=highest,
+                              clipped=low > lowest or high < highest)
         except (OSError, ValueError, KeyError, TypeError) as error:
             self.send_json({"error": f"컨투어 결과를 읽을 수 없습니다. {error}"}, 422)
             return
@@ -2483,6 +2589,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/flow/environment/setup":
             self.start_solver_setup()
+            return
+        if self.path == "/api/cad/step-upload":
+            self.upload_step()
+            return
+        if self.path in CAD_FILE_ROUTES:
+            self.cad_file_request()
             return
         if self.path in ("/api/cad/model", "/api/cad/domain-subtract-preview", "/api/flow/domain", "/api/flow/runs") or self.path in CAD_EXPORTS:
             self.cad_request()
@@ -2837,6 +2949,118 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(run, 202)
 
+    def upload_step(self):
+        """Store the request body (a raw STEP file) in the project folder and return its id."""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if self.headers.get_content_type() != "application/octet-stream":
+            self.send_json({"error": "STEP 파일을 그대로 보내야 합니다."}, 415)
+            return
+        try:
+            self.send_json(cad_model.save_step(self.rfile, length))
+        except ValueError as error:
+            self.send_json({"error": str(error)}, 400)
+        except OSError:
+            self.send_json({"error": "프로젝트 폴더에 STEP 파일을 저장하지 못했습니다. 디스크 공간을 확인하세요."}, 500)
+
+    def cad_file_request(self):
+        """Open / save CAD work files and STEP files through the Windows file dialog (cad_files.py)."""
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = 0
+        if self.headers.get_content_type() != "application/json" or not 0 < size <= CAD_REQUEST_LIMIT:
+            self.send_json({"error": "요청 형식을 확인하세요."}, 400)
+            return
+        try:
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise ValueError
+        except (ValueError, RecursionError):
+            self.send_json({"error": "요청 JSON을 읽을 수 없습니다."}, 400)
+            return
+        if not cad_files.available():
+            self.send_json({"error": "이 환경에서는 파일 선택 창을 쓸 수 없습니다."}, 501)
+            return
+        try:
+            result = self.cad_file_action(body)
+        except cad_files.Conflict as error:
+            self.send_json({"error": str(error), "conflict": True}, 409)
+            return
+        except cad_files.Lost as error:
+            self.send_json({"error": str(error), "lost": True}, 410)
+            return
+        except cad_files.Busy as error:
+            self.send_json({"error": str(error)}, 409)
+            return
+        except (cad_files.FileError, ValueError) as error:
+            self.send_json({"error": str(error)}, 400)
+            return
+        except OSError as error:
+            self.send_json({"error": f"파일을 읽거나 쓰지 못했습니다. 다른 프로그램이 파일을 쓰고 있지 않은지, 디스크 공간이 있는지 확인하세요. ({error.strerror or error})"}, 500)
+            return
+        self.send_json(result)
+
+    def cad_file_action(self, body):
+        route = self.path.rsplit("/", 1)[1]
+        if route == "open-project":
+            path = cad_files.pick("open", "project")
+            if path is None:
+                return {"cancelled": True}
+            path = cad_files.checked(path, "project", exists=True)
+            document, digest, warnings = cad_files.read_project(path)
+            token = cad_files.grant(path, "project", digest)
+            return {"token": token, "name": path.name, "document": document, "warnings": warnings}
+        if route == "save-project":
+            document = body.get("document")
+            if not isinstance(document, dict):
+                raise cad_files.FileError("저장할 CAD 문서가 없습니다.")
+            token = None if body.get("saveAs") else body.get("token")
+            if token:
+                entry = cad_files.granted(token, "project")
+                path, expected = entry["path"], entry["sha"]
+            else:
+                title = str(document.get("projectName") or "").strip()
+                name = "".join(ch for ch in title if ch not in '\\/:*?"<>|')[:60] or "part"
+                path = cad_files.pick("save", "project", name + ".flowform", cad_files.folder_of(body.get("token")))
+                if path is None:
+                    return {"cancelled": True}
+                path, expected = cad_files.checked(path, "project", exists=False), None
+                token = cad_files.grant(path, "project")
+            digest = cad_files.write_project(path, document, expected)
+            cad_files.remember(token, digest)
+            return {"token": token, "name": path.name}
+        if route == "import-step":
+            path = cad_files.pick("open", "step")
+            if path is None:
+                return {"cancelled": True}
+            path = cad_files.checked(path, "step", exists=True)
+            operation, digest = cad_files.import_step(path)
+            return {"operation": operation, "name": path.name, "token": cad_files.grant(path, "step", digest)}
+        # export-step
+        target = body.get("target")
+        if target not in ("part", "domain"):
+            raise cad_files.FileError("내보낼 대상을 확인하세요.")
+        state = cad_model.status()
+        if not state["ready"]:
+            raise cad_files.FileError(state["message"])
+        document = body.get("document")
+        data = cad_model.export_step(document, target)
+        if body.get("overwrite"):
+            entry = cad_files.granted(body.get("token"), "step")
+            digest = cad_files.write_step(entry["path"], data, expected_sha=entry["sha"], backup=True)
+            cad_files.remember(body["token"], digest)
+            return {"name": entry["path"].name, "token": body["token"], "backup": entry["path"].name + ".bak"}
+        suggested = ("part" if target == "part" else "fluid-domain") + ".step"
+        path = cad_files.pick("save", "step", suggested)
+        if path is None:
+            return {"cancelled": True}
+        path = cad_files.checked(path, "step", exists=False)
+        digest = cad_files.write_step(path, data)
+        return {"name": path.name, "token": cad_files.grant(path, "step", digest)}
+
     def cad_request(self):
         if self.headers.get_content_type() != "application/json":
             self.send_json({"error": "CAD 프로젝트를 JSON으로 보내야 합니다."}, 415)
@@ -2849,7 +3073,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "CAD 프로젝트 데이터가 비었습니다."}, 400)
             return
         if size > CAD_REQUEST_LIMIT + (4096 if self.path == "/api/flow/runs" else 0):
-            self.send_json({"error": "CAD 프로젝트가 너무 큽니다. STEP 파일은 4 MiB까지 불러올 수 있습니다."}, 413)
+            self.send_json({"error": "CAD 프로젝트가 너무 큽니다. 문서에 직접 들어 있는 STEP은 4 MiB까지입니다. STEP 가져오기로 다시 올려 주세요."}, 413)
             return
         try:
             document = json.loads(self.rfile.read(size))
@@ -2902,6 +3126,7 @@ class Handler(BaseHTTPRequestHandler):
                 if mg_n:
                     setup["moving_ground_faces"] = list(faces[offset:offset + mg_n])
                 setup["cad_revision"] = cad_model.revision(document["document"])
+                setup["cad_inputs"] = cad_model.step_inputs(document["document"])
                 serpentine = cad_model.serpentine_setup(document["document"])
                 if serpentine is not None:
                     setup["serpentine"] = serpentine
@@ -2930,19 +3155,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_data(result, "model/step", filename=f"{target}.step")
 
 
+class Server(ThreadingHTTPServer):
+    # The default of 5 waiting connections refuses part of a page load (about 15 modules at once)
+    # while the server is busy reading a large result, which leaves the page blank.
+    request_queue_size = 128
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000, help="loopback port (default: 8000)")
     parser.add_argument("--runs-dir", type=Path, default=ROOT / "runs", help="run archive directory")
+    parser.add_argument("--cad-projects-dir", type=Path, default=None,
+                        help="project folder for uploaded STEP files (default: cad-projects next to --runs-dir)")
     parser.add_argument("--demo", action="store_true", help="use labeled synthetic data without OpenFOAM")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
 
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        server = Server(("127.0.0.1", args.port), Handler)
         with server:
-            configure_runs(server, args.runs_dir, args.demo)
+            configure_runs(server, args.runs_dir, args.demo, cad_projects=args.cad_projects_dir)
             if os.environ.get("FLOWFORM_INSTALLED") == "1" and os.environ.get("FLOWFORM_PROFILE_DIR"):
                 profile = Path(os.environ["FLOWFORM_PROFILE_DIR"])
                 profile.mkdir(parents=True, exist_ok=True)

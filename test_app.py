@@ -23,12 +23,14 @@ APP = Path(__file__).resolve().with_name("app.py")
 
 
 @contextmanager
-def running_server(runs_dir, *, demo=False):
-    args = [sys.executable, str(APP), "--port", "0", "--runs-dir", str(runs_dir)]
+def running_server(runs_dir, *, demo=False, extra_env=None):
+    args = [sys.executable, str(APP), "--port", "0", "--runs-dir", str(runs_dir),
+            "--cad-projects-dir", str(Path(runs_dir) / "cad-projects")]
     if demo:
         args.append("--demo")
     environment = os.environ.copy()
     environment.pop("WM_PROJECT_VERSION", None)
+    environment.update(extra_env or {})
 
     startup = queue.Queue(maxsize=1)
     with tempfile.TemporaryFile(mode="w+b") as stderr:
@@ -101,6 +103,33 @@ class AppIntegrationTest(unittest.TestCase):
             with self.assertRaises(HTTPError) as unavailable:
                 urlopen(request, timeout=5)
             self.assertEqual(unavailable.exception.code, 404)
+
+    def test_heavy_requests_take_turns_and_do_not_hold_up_the_run_list(self):
+        import app
+        from unittest import mock
+
+        reads = []
+        with tempfile.TemporaryDirectory() as temporary:
+            httpd = app.Server(("127.0.0.1", 0), app.Handler)
+            app.configure_runs(httpd, Path(temporary), demo=True)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            server = f"http://127.0.0.1:{httpd.server_port}"
+            try:
+                with mock.patch.object(httpd.flow_runs, "storage", side_effect=lambda: reads.append(1) or {}):
+                    app.HEAVY_WORK.acquire(0)
+                    try:
+                        with self.assertRaises(TimeoutError):  # This page leaves before its turn comes.
+                            urlopen(server + "/api/flow/storage", timeout=0.3)
+                        self.assertEqual(get_json(server, "/api/flow/runs")[0], 200)
+                    finally:
+                        app.HEAVY_WORK.release()
+                    self.assertEqual(get_json(server, "/api/flow/storage"), (200, {}))
+                    self.assertEqual(len(reads), 1)
+            finally:
+                httpd.shutdown()
+                httpd.runs.pool.shutdown()
+                httpd.flow_runs.pool.shutdown()
+                httpd.server_close()
 
     def test_run_thumbnail_upload_and_download(self):
         # One small WebP, plus a legacy SVG that must not satisfy the GET.

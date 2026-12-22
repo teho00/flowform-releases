@@ -1,5 +1,7 @@
 """Replay dimensioned CAD operations with Open CASCADE (millimetres)."""
 
+import re
+import shutil
 from base64 import b64decode
 from binascii import Error as Base64Error
 from dataclasses import dataclass, field
@@ -8,6 +10,7 @@ from math import hypot, isfinite, pi
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
+from uuid import uuid4
 
 try:
     from OCP.Bnd import Bnd_Box
@@ -49,7 +52,13 @@ else:
     KERNEL_READY = True
 
 
-MAX_STEP_BYTES = 4 * 1024 * 1024
+MAX_STEP_BYTES = 4 * 1024 * 1024  # Legacy: STEP embedded in the document as base64 ("step").
+# STEP uploaded to the project folder (document refers to it by "stepId") has no size cap; the
+# free disk space is the limit (an upload must leave this much free).
+STEP_UPLOAD_FREE_MARGIN = 512 * 1024 * 1024
+STEP_ID = re.compile(r"[0-9a-f]{32}")
+STEP_MAGIC = b"ISO-10303-21;"
+_step_store = None
 MAX_OPERATIONS = 64
 MIN_VOLUME = 1e-13
 MAX_TRIANGLES = 150_000
@@ -484,7 +493,87 @@ def require_solid(shape, message):
     bounds_of(shape)
 
 
+def configure_step_store(directory):
+    """Set the project folder that holds uploaded STEP files (<directory>/step/<id>.step)."""
+    global _step_store
+    _step_store = Path(directory) if directory is not None else None
+
+
+def step_file(step_id):
+    """Path of a stored STEP file; the id is validated so it can never leave the folder."""
+    if not isinstance(step_id, str) or not STEP_ID.fullmatch(step_id):
+        raise ValueError("STEP 파일 식별자가 올바르지 않습니다. STEP 가져오기를 다시 하세요.")
+    if _step_store is None:
+        raise ValueError("프로젝트 폴더가 준비되지 않았습니다.")
+    return _step_store / "step" / f"{step_id}.step"
+
+
+def save_step(stream, length):
+    """Store an uploaded STEP (read from `stream`) in the project folder; returns its id.
+
+    The id is the first 128 bits of the content's SHA-256, so uploading the same file twice
+    reuses one copy and a result record can name the exact geometry it was built from.
+    """
+    if length <= 0:
+        raise ValueError("STEP 파일이 비었습니다.")
+    if _step_store is None:
+        raise ValueError("프로젝트 폴더가 준비되지 않았습니다.")
+    folder = _step_store / "step"
+    folder.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(folder).free
+    if free < length + STEP_UPLOAD_FREE_MARGIN:
+        raise ValueError(f"프로젝트 폴더의 디스크 여유 공간이 부족합니다 (여유 {free // 1024 // 1024:,} MiB, "
+                         f"필요 {(length + STEP_UPLOAD_FREE_MARGIN) // 1024 // 1024:,} MiB). 공간을 확보한 뒤 다시 시도하세요.")
+    temporary = folder / f"upload-{uuid4().hex}.tmp"
+    digest, head, remaining = sha256(), b"", length
+    try:
+        with temporary.open("wb") as output:
+            while remaining:
+                chunk = stream.read(min(1 << 20, remaining))
+                if not chunk:
+                    raise ValueError("STEP 파일 전송이 중간에 끊겼습니다. 다시 시도하세요.")
+                if len(head) < 64:
+                    head += chunk[:64 - len(head)]
+                digest.update(chunk)
+                output.write(chunk)
+                remaining -= len(chunk)
+        if not head.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(STEP_MAGIC):
+            raise ValueError("STEP 형식의 .step 또는 .stp 파일을 선택하세요.")
+        step_id = digest.hexdigest()[:32]
+        final = folder / f"{step_id}.step"
+        if final.exists():
+            temporary.unlink()
+        else:
+            temporary.replace(final)
+        return {"stepId": step_id, "bytes": length, "sha256": digest.hexdigest()}
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def step_inputs(document):
+    """The STEP files a document was built from, for the run record (id = first 32 hex of the SHA-256)."""
+    found = []
+    for operation in document.get("operations", []) if isinstance(document, dict) else []:
+        if isinstance(operation, dict) and operation.get("type") == "import" and isinstance(operation.get("stepId"), str):
+            source = operation.get("source") if isinstance(operation.get("source"), dict) else {}
+            found.append({"name": str(operation.get("name") or "")[:120], "step_id": operation["stepId"],
+                          "sha256": source.get("sha256")})
+    return found
+
+
+def read_step(step_id):
+    try:
+        return step_file(step_id).read_bytes()
+    except FileNotFoundError:
+        raise ValueError("프로젝트 폴더에서 STEP 파일을 찾지 못했습니다. 저장한 CAD 작업 파일(.cad.json)을 다시 열어 주세요.") from None
+
+
 def step_body(operation):
+    if operation.get("stepId") is not None:
+        path = step_file(operation["stepId"])
+        if not path.is_file():
+            raise ValueError("프로젝트 폴더에서 STEP 파일을 찾지 못했습니다. 저장한 CAD 작업 파일(.cad.json)을 다시 열어 주세요.")
+        return step_solids(path)
     encoded = operation.get("step")
     if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_STEP_BYTES + 2) // 3):
         raise ValueError("STEP 파일은 최대 4 MiB까지 불러올 수 있습니다.")
@@ -494,16 +583,20 @@ def step_body(operation):
         raise ValueError("STEP 파일의 데이터를 읽지 못했습니다.") from error
     if len(data) > MAX_STEP_BYTES:
         raise ValueError("STEP 파일은 최대 4 MiB까지 불러올 수 있습니다.")
-    if not data.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"ISO-10303-21;"):
+    if not data.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(STEP_MAGIC):
         raise ValueError("STEP 형식의 .step 또는 .stp 파일을 선택하세요.")
 
     with TemporaryDirectory(prefix="openfoam-cad-step-") as directory:
         filename = Path(directory) / "model.step"
         filename.write_bytes(data)
-        reader = STEPControl_Reader()
-        if reader.ReadFile(str(filename)) != IFSelect_RetDone or reader.TransferRoots() == 0:
-            raise ValueError("STEP 파일에서 형상을 불러오지 못했습니다.")
-        shape = reader.OneShape()
+        return step_solids(filename)
+
+
+def step_solids(filename):
+    reader = STEPControl_Reader()
+    if reader.ReadFile(str(filename)) != IFSelect_RetDone or reader.TransferRoots() == 0:
+        raise ValueError("STEP 파일에서 형상을 불러오지 못했습니다.")
+    shape = reader.OneShape()
     solids = solids_of(shape)
     if not solids:
         raise ValueError("STEP 파일에 닫힌 솔리드가 없습니다.")

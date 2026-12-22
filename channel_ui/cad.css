@@ -71,6 +71,8 @@ h1, h2, p, dl, dd, ol { margin: 0; }
 .tool-group + .tool-group { padding-left: 13px; border-left: 1px solid var(--line); }
 .tool-group button { white-space: nowrap; }
 .tool-icon { display: inline-block; min-width: 1rem; margin-inline-end: 4px; color: var(--accent); font-size: 1rem; vertical-align: middle; }
+.message[data-tone="info"] { border-color: #3f7f6b; background: var(--ok-field); color: var(--ok); }
+.message[data-tone="warn"] { border-color: #8a7a3a; background: #2a2614; color: #e3cf7a; }
 .message { margin: 12px 16px 0; padding: 9px 12px; border: 1px solid #8a5364; border-radius: 7px; background: var(--error-field); color: var(--error); font-size: .86rem; overflow-wrap: anywhere; }
 
 .workbench {

@@ -1,11 +1,13 @@
 """Display OpenFOAM cell and boundary fields on the solved polyMesh."""
 
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
+import json
 import math
 import re
 import threading
+from time import sleep
 
 import numpy as np
 
@@ -94,28 +96,83 @@ def tetra_orthogonality(case, cells):
     return worst
 
 
-@lru_cache(maxsize=12)
-def timeline(case, rho, cells, area):
-    """Index immutable snapshots after the run ends; use one scale for all frames."""
+def core_range(internal, lowest, highest):
+    """The range holding 99.8 % of the cells (the full range when there are too few to tell)."""
+    if len(internal) < 1000:
+        return lowest, highest
+    low, high = np.percentile(np.asarray(internal, dtype=float), (0.1, 99.9))
+    return float(low), float(high)
+
+
+def without_peaks(core, lowest, highest):
+    """Automatic colour range: leave out an end that a few cells push far beyond the rest.
+
+    A sharp edge or a start-up jet can be three times the speed of all other cells, which would paint the
+    whole flow in one colour. An end is cut only when it lies more than half the core span outside it, so
+    ordinary channel flows keep their exact minimum and maximum.
+    """
+    low, high = core
+    margin = (high - low) / 2
+    if margin <= 0:
+        return lowest, highest
+    return (low if low - lowest > margin else lowest), (high if highest - high > margin else highest)
+
+
+_timelines, _timelines_reading = {}, defaultdict(threading.Lock)
+
+
+def timeline(case, rho, cells, area, between=None):
+    """Index immutable snapshots after the run ends; use one scale for all frames.
+
+    between() runs after every scene: the server lets other requests in there. A caller that holds the
+    server's turn must pass it, or two requests for the same run would wait for each other.
+    """
+    key, reading = (case, rho, cells, area), _timelines_reading[case]
+    while not reading.acquire(blocking=between is None):
+        between()
+        sleep(.02)
+    try:
+        if key not in _timelines:
+            result = _read_timeline(case, rho, cells, area, between or (lambda: None))
+            while len(_timelines) >= 12:
+                _timelines.pop(next(iter(_timelines)), None)
+            _timelines[key] = result
+        return _timelines[key]
+    finally:
+        reading.release()
+
+
+def _read_timeline(case, rho, cells, area, between):
     folder = case / "live"
     times = sorted((p for p in folder.iterdir() if p.is_dir() and
                     re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", p.name)
                     and all(field_path(p, name).is_file() for name in ("p", "U"))),
                    key=lambda p: float(p.name)) if folder.is_dir() else []
-    frames, limits = [], {}
-    if times:
+    # Every saved scene is read for this (10 s and more), so the first result is kept with the case.
+    stored = case / "analysis" / "timeline.json"
+    key = {"version": 1, "times": [time.name for time in times], "rho": rho, "cells": cells, "area": area}
+    frames, spans, limits = [], {}, None
+    try:
+        kept = json.loads(stored.read_text(encoding="utf-8"))
+        if kept["key"] == key:
+            frames, limits = kept["frames"], kept["limits"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    if times and limits is None:
         poly = case / "constant/polyMesh"
         patches = cfd_case.boundary_patches(poly / "boundary")
         owners = cfd_case.labels(poly / "owner")
         _, areas = cfd_case.mesh_geometry(case)
         for time in times:
+            between()
             drop = None
             for field in BASE_FIELDS:
                 internal, boundary = read_field(time, FIELDS[field], cells, rho, patches, owners)
                 arrays = [internal, *boundary.values()]
                 lo, hi = min(map(min, arrays)), max(map(max, arrays))
-                previous = limits.get(field, (lo, hi))
-                limits[field] = min(lo, previous[0]), max(hi, previous[1])
+                span = (*core_range(internal, lo, hi), lo, hi)
+                previous = spans.get(field, span)
+                spans[field] = tuple(pick(a, b) for pick, a, b in zip((min, max, min, max), previous, span))
                 if field == "pressure":
                     def mean(patch):
                         weights = [a for _, a in areas[patch]]
@@ -124,6 +181,17 @@ def timeline(case, rho, cells, area):
                 if field == "speed":
                     # The workspace prescribes one uniform normal velocity on the inlet.
                     frames.append({"time": time.name, "ml_min": boundary["inlet"][0] * area * 60, "pressure_drop_pa": drop})
+    # (colour low, colour high, lowest, highest) over all saved times.
+    if limits is None:
+        limits = {name: [*without_peaks(span[:2], *span[2:]), *span[2:]] for name, span in spans.items()}
+        if times:
+            try:
+                stored.parent.mkdir(exist_ok=True)
+                temporary = stored.with_suffix(".tmp")
+                temporary.write_text(json.dumps({"key": key, "frames": frames, "limits": limits}), encoding="utf-8")
+                temporary.replace(stored)
+            except (OSError, ValueError):
+                pass
     fields = set(FIELDS) if times else set()
     for time in times:
         fields.intersection_update(available_fields(time))
@@ -141,6 +209,7 @@ class MeshGeometry:
     cells: int
     section_index: object = None
     fast_index: object = None
+    surface_layouts: dict = field(default_factory=dict)
     shared: object = None
 
     points = property(lambda self: self.shared.points_list() if self.shared is not None else self._points)
@@ -232,16 +301,18 @@ def read_field(time, spec, cells, rho, patches, owners):
         internal, boundary = cached[0]
         return internal.tolist(), {name: values.tolist() for name, values in boundary.items()}
     if path.suffix == ".npz":
+        is_scalar_mag = path.name == "vorticityMag.npz"
         with np.load(path, allow_pickle=False) as field:
             expected = {"internal": cells, **{name: size for name, (_, size) in patches.items() if size}}
             parsed = {}
             for name, size in expected.items():
-                shape = (size, 3) if spec.kind == "vector" else (size,)
+                shape = (size,) if (is_scalar_mag or spec.kind != "vector") else (size, 3)
                 array = field[name] if name in field else None
                 if array is None or array.shape != shape or array.dtype != np.float32:
                     raise ValueError("저장 장면의 필드와 메쉬가 일치하지 않습니다.")
-                parsed[name] = array.tolist()
-        values, boundary = convert_field(parsed.pop("internal"), parsed, spec, rho)
+                parsed[name] = array.astype(float) if is_scalar_mag else convert_array(array, spec, rho)
+        boundary = {name: array.tolist() for name, array in parsed.items()}
+        values = boundary.pop("internal")
     else:
         values, boundary = parse_field(path, spec, cells, rho, patches, owners)
     _remember_field(key, values, boundary)
@@ -254,6 +325,10 @@ def parse_field(path, spec, cells, rho, patches, owners):
 
 
 def field_path(time, name):
+    if name == "vorticity":
+        mag = time / "vorticityMag.npz"
+        if mag.is_file():
+            return mag
     compressed = time / (name + ".npz")
     return compressed if compressed.is_file() else time / name
 
@@ -267,13 +342,19 @@ def write_frame(source, snapshot, fields, cells, patches, owners):
             continue
         values, boundary = raw_field(path, kinds[name], cells, patches, owners)
         with np.errstate(over="ignore"):
-            arrays = {key: np.asarray(data, dtype=np.float32)
-                      for key, data in {"internal": values, **boundary}.items()}
+            if name == "vorticity":
+                arrays = {key: np.linalg.norm(np.asarray(data, dtype=np.float32), axis=-1).astype(np.float32, copy=False)
+                          for key, data in {"internal": values, **boundary}.items()}
+                target = snapshot / "vorticityMag.npz"
+            else:
+                arrays = {key: np.asarray(data, dtype=np.float32)
+                          for key, data in {"internal": values, **boundary}.items()}
+                target = snapshot / (name + ".npz")
         if not all(np.isfinite(values).all() for values in arrays.values()):
             # Retain the original precision if a field is outside float32's range.
             (snapshot / name).write_bytes(path.read_bytes())
             continue
-        np.savez_compressed(snapshot / (name + ".npz"), **arrays)
+        np.savez_compressed(target, **arrays)
 
 
 def raw_field(path, kind, cells, patches, owners):
@@ -303,6 +384,20 @@ def convert_field(values, boundary, spec, rho):
     ):
         raise ValueError("컨투어에 표시할 필드에 유한하지 않은 값이 있습니다.")
     return values, boundary
+
+
+def convert_array(array, spec, rho):
+    """convert_field for one saved float32 array: same rules as converter(), without a Python loop."""
+    data = array.astype(float)
+    if spec.op == "magnitude":
+        data = np.sqrt(np.einsum("ij,ij->i", data, data))
+    elif isinstance(spec.op, int):
+        data = data[:, spec.op]
+    if spec.to_pa:
+        data = data * rho
+    if not np.isfinite(data).all():
+        raise ValueError("컨투어에 표시할 필드에 유한하지 않은 값이 있습니다.")
+    return data
 
 
 def field_data(mesh, name):
@@ -488,6 +583,9 @@ def field_range(mesh, field):
         clipped = low < high and (low > lowest or high < highest)
         if not clipped:
             low, high = lowest, highest
+    elif FIELDS[field] is None or not FIELDS[field].surface_only:
+        low, high = without_peaks(core_range(internal, lowest, highest), lowest, highest)
+        clipped = low > lowest or high < highest
     result = (low, high, lowest, highest, clipped)
     mesh.ranges[field] = result
     return result
@@ -630,6 +728,54 @@ def preview(mesh, field, axis=None, fraction=0.5, vector_density=None):
     return result
 
 
+def surface_layout(mesh, sizes):
+    """Polygons of the wall surface and which boundary value each one shows; the same for every saved time.
+
+    sizes: ((patch, face count), ...) of the field, whose patch values are joined in that order.
+    """
+    cached = mesh.geometry.surface_layouts.get(sizes)
+    if cached is not None:
+        return cached
+    samples, at = PreviewSample(SURFACE_LIMIT), 0
+    for name, size in sizes:
+        if name not in INTERFACE_PATCHES:
+            start, _ = mesh.patches[name]
+            for offset, face in enumerate(mesh.faces[start:start + size]):
+                samples.append((face, at + offset))
+        at += size
+    used, picks, offsets, flat = {}, [], [0], []
+    for face, pick in samples.items:
+        flat.extend(used.setdefault(node, len(used)) for node in face)
+        offsets.append(len(flat))
+        picks.append(pick)
+    points = mesh.points
+    layout = (np.asarray([points[node] for node in used], dtype=np.float32).reshape(-1, 3),
+              np.asarray(offsets, dtype=np.uint32), np.asarray(flat, dtype=np.uint32),
+              np.asarray(picks, dtype=np.int64), samples.count, samples.truncated)
+    mesh.geometry.surface_layouts[sizes] = layout
+    return layout
+
+
+def surface_binary(mesh, field, extra_meta=None, limits_override=None):
+    """preview(axis=None) in the binary layout of preview_binary."""
+    boundary = field_data(mesh, field)[1]
+    points, offsets, indices, picks, count, truncated = surface_layout(
+        mesh, tuple((name, len(values)) for name, values in boundary.items()))
+    joined = np.concatenate([np.asarray(values, dtype=np.float32) for values in boundary.values()])
+    low, high, lowest, highest, clipped = field_range(mesh, field)
+    if limits_override is not None:
+        low, high, lowest, highest = limits_override
+        clipped = low > lowest or high < highest
+    meta = {
+        "bounds_mm": mesh.bounds, "minimum": low, "maximum": high, "unit": UNITS[field],
+        "clipped": clipped, "range_minimum": lowest, "range_maximum": highest,
+        "position_mm": None, "count": count, "truncated": truncated,
+        "n_points": len(points), "n_polys": len(picks), "n_poly_indices": len(indices),
+        **(extra_meta or {}),
+    }
+    return pack_binary_payload(meta, [points, offsets, indices, joined[picks]])
+
+
 def preview_binary(mesh, field, axis, fraction=0.5, vector_density=None, extra_meta=None, limits_override=None, draft=False):
     """Binary slice payload for planar contours (zero-copy TypedArrays on the client)."""
     if axis is None or axis not in ("x", "y", "z"):
@@ -645,7 +791,8 @@ def preview_binary(mesh, field, axis, fraction=0.5, vector_density=None, extra_m
     values_f32 = internal_f32[layout.cell_ids] if layout.cell_ids.size else np.empty(0, dtype=np.float32)
     low, high, lowest, highest, clipped = field_range(mesh, field)
     if limits_override is not None:
-        low, high = limits_override
+        low, high, lowest, highest = limits_override
+        clipped = low > lowest or high < highest
     meta = {
         "bounds_mm": mesh.bounds,
         "minimum": low,

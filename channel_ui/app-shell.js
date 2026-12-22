@@ -46,8 +46,11 @@ function initWorkLamp() {
     decompose: '병렬 분할', foamRun: '솔버 실행', fields: '후처리', reconstruct: '결과 합치기', postprocess: '후처리',
   };
 
+  // One request at a time: a busy server must not collect a new one every three seconds.
+  let asking = false;
   async function refreshLamp() {
-    if (document.hidden) return;
+    if (document.hidden || asking) return;
+    asking = true;
     try {
       const response = await fetch('/api/flow/runs', {cache: 'no-store'});
       if (!response.ok) return;
@@ -67,7 +70,7 @@ function initWorkLamp() {
         lamp.href = '/flow?step=run';
         lamp.title = '현재 실행 중인 작업이 없습니다';
       }
-    } catch { /* Ignore transient polling errors. */ }
+    } catch { /* Ignore transient polling errors. */ } finally { asking = false; }
   }
 
   refreshLamp();

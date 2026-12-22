@@ -379,6 +379,15 @@ class RuntimeSetupTest(unittest.TestCase):
             flow_setup.parse_conditions(dict(body, save_start_s=1))
         with self.assertRaisesRegex(ValueError, "고정 솔버 스텝"):
             flow_setup.parse_conditions(dict(body, time_step_mode="fixed", save_start_s=0.81))
+        video = flow_setup.parse_conditions(dict(body, time_step_mode="adaptive", save_count=120,
+                                                 video_seconds=5, video_fps=24))
+        self.assertEqual(video["video_seconds"], 5)
+        self.assertEqual(video["video_fps"], 24)
+        self.assertNotIn("save_vorticity", video)
+        vort = flow_setup.parse_conditions(dict(body, time_step_mode="adaptive", save_vorticity=True))
+        self.assertTrue(vort["save_vorticity"])
+        with self.assertRaisesRegex(ValueError, "타겟 FPS"):
+            flow_setup.parse_conditions(dict(body, time_step_mode="adaptive", video_fps=60))
 
     def test_surface_refinement_target_and_slip_refs(self):
         base = {

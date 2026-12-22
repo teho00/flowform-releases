@@ -75,13 +75,13 @@ Type: files; Name: "{autodesktop}\FlowForm (설치판).lnk"
 
 [Run]
 #ifdef IntegratedSetup
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\app\setup-integrated.ps1"""; WorkingDir: "{app}"; StatusMsg: "OpenFOAM v14 ..."; Flags: nowait
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\app\setup-integrated.ps1"""; WorkingDir: "{app}"; StatusMsg: "OpenFOAM v14 ..."; Flags: nowait; Check: not IsFlowFormUpdate
 #else
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\app\setup-openfoam.ps1"""; Description: "{cm:SetupSolver}"; Flags: postinstall skipifsilent nowait; Check: NeedsOpenFOAM
 Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\installed_launch.py"""; WorkingDir: "{app}"; Description: "{cm:LaunchApp}"; Flags: postinstall skipifsilent nowait
-
-Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\installed_launch.py"""; WorkingDir: "{app}"; Flags: nowait; Check: IsFlowFormUpdate
 #endif
+; 앱에서 받은 업데이트는 OpenFOAM 설치 도우미를 다시 실행하지 않고 앱만 엽니다.
+Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\app\installed_launch.py"""; WorkingDir: "{app}"; Flags: nowait; Check: IsFlowFormUpdate
 
 [Code]
 function IsFlowFormUpdate: Boolean;

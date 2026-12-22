@@ -226,6 +226,62 @@ class CadIntegrationTest(unittest.TestCase):
                         self.assertEqual(status, 200, result)
                         self.assertAlmostEqual(result["part"]["volume"], volume)
 
+    def test_step_upload_to_project_folder(self):
+        operation = {"type": "extrude", "profile": "circle", "x": 3, "y": 4, "z": 0,
+                     "radius": 2, "height": 2}
+        with tempfile.TemporaryDirectory(prefix="openfoam-cad-test-") as temporary:
+            with running_server(Path(temporary)) as server:
+                request = Request(server + "/api/cad/export/part.step", data=encode(document(operation)),
+                                  headers={"Content-Type": "application/json"})
+                with urlopen(request, timeout=20) as response:
+                    step = response.read()
+
+                def upload(data, content_type="application/octet-stream"):
+                    try:
+                        with urlopen(Request(server + "/api/cad/step-upload", data=data,
+                                             headers={"Content-Type": content_type}), timeout=20) as reply:
+                            return reply.status, json.load(reply)
+                    except HTTPError as error:
+                        return error.code, json.load(error)
+
+                status, stored = upload(step)
+                self.assertEqual(status, 200, stored)
+                step_id = stored["stepId"]
+                self.assertEqual(upload(step)[1]["stepId"], step_id)  # Same content, same copy.
+                self.assertEqual(len(list((Path(temporary) / "cad-projects" / "step").glob("*"))), 1)
+
+                imported = {"type": "import", "name": "stored.step", "stepId": step_id}
+                status, result = get_json(server, MODEL, data=encode(document(imported)))
+                self.assertEqual(status, 200, result)
+                self.assertAlmostEqual(result["part"]["volume"], 8 * math.pi)
+                with urlopen(server + f"/api/cad/step/{step_id}", timeout=20) as reply:
+                    self.assertEqual(reply.read(), step)
+
+                self.assertEqual(upload(b"not a step file")[0], 400)
+                self.assertEqual(upload(b"{}", "application/json")[0], 415)
+                for bad in ("../../etc/passwd", "0" * 32, "A" * 32):
+                    with self.subTest(step_id=bad):
+                        status, result = get_json(server, MODEL, data=encode(document(
+                            {"type": "import", "name": "x.step", "stepId": bad})))
+                        self.assertEqual(status, 400, result)
+                        self.assertTrue(result["error"])
+
+    def test_step_upload_checks_free_disk_space(self):
+        import io
+        from unittest import mock
+        import cad_model
+        with tempfile.TemporaryDirectory(prefix="openfoam-cad-test-") as temporary:
+            cad_model.configure_step_store(temporary)
+            try:
+                body = b"ISO-10303-21;\nHEADER;\n"
+                with mock.patch.object(cad_model.shutil, "disk_usage", return_value=mock.Mock(free=1024)):
+                    with self.assertRaisesRegex(ValueError, "여유 공간"):
+                        cad_model.save_step(io.BytesIO(body), len(body))
+                self.assertEqual(list((Path(temporary) / "step").glob("*")), [])
+                self.assertEqual(len(cad_model.save_step(io.BytesIO(body), len(body))["stepId"]), 32)
+            finally:
+                cad_model.configure_step_store(None)
+
     def test_invalid_geometry_is_reported(self):
         with tempfile.TemporaryDirectory(prefix="openfoam-cad-test-") as temporary:
             with running_server(Path(temporary)) as server:

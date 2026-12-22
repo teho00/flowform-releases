@@ -585,6 +585,16 @@ def parse_conditions(body):
             if body.get("save_interval_s") is not None:
                 raise ValueError("컨투어 저장 개수와 저장 간격 중 하나를 지정하세요.")
             setup["save_count"] = save_count
+        video_seconds = body.get("video_seconds")
+        video_fps = body.get("video_fps")
+        if video_seconds is not None:
+            setup["video_seconds"] = number({"v": video_seconds}, "v", "영상 길이 (s)", minimum=1, maximum=60)
+        if video_fps is not None:
+            if type(video_fps) is not int or video_fps not in (15, 24, 30):
+                raise ValueError("타겟 FPS는 15, 24, 30 중 하나로 선택하세요.")
+            setup["video_fps"] = video_fps
+        if body.get("save_vorticity"):
+            setup["save_vorticity"] = True
         if body.get("save_interval_s") is not None:
             interval = number(body,"save_interval_s","결과 저장 간격 (s)",minimum=1e-9,maximum=end)
             span = end - (first_step * step if fixed_steps and start else start)
@@ -940,7 +950,7 @@ def apply_conditions(saved, changes):
     if "step_count" not in changes and "time_step_s" not in changes and "requested_step_count" in saved:
         conditions["step_count"] = saved["requested_step_count"]
     setup = parse_conditions(conditions)
-    transient_keys = ("live", "flow_schedule", "probe_points_mm", "save_start_s", "save_interval_s", "save_count", "step_count", "requested_step_count", "time_step_mode")
+    transient_keys = ("live", "flow_schedule", "probe_points_mm", "save_start_s", "save_interval_s", "save_count", "video_seconds", "video_fps", "save_vorticity", "step_count", "requested_step_count", "time_step_mode")
     result = {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group", "flow_sweep_group")}, **setup, "mesh_only": False}
     check_gdl(result)
     return result

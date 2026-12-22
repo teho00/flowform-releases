@@ -1,3 +1,4 @@
+import {withActivity} from '/activity.js';
 const SVG = 'http://www.w3.org/2000/svg';
 const CM_PER_INCH = 2.54;
 const DPI = 600;
@@ -210,7 +211,11 @@ export function publicationSvg(spec, widthCm) {
   return new XMLSerializer().serializeToString(root);
 }
 
-async function pngAt600Dpi(blob, widthCm) {
+function pngAt600Dpi(blob, widthCm) {
+  return withActivity('600 dpi PNG를 만드는 중', () => pngAt600DpiImage(blob, widthCm), {delay: 200});
+}
+
+async function pngAt600DpiImage(blob, widthCm) {
   const widthPx = Math.round(widthCm * DPI / CM_PER_INCH);
   const heightPx = Math.round(widthCm * 0.75 * DPI / CM_PER_INCH);
   const url = URL.createObjectURL(blob);

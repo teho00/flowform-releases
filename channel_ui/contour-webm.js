@@ -1,3 +1,4 @@
+import {withActivity} from '/activity.js';
 // WebM subset for the app's constant-rate, single VP8 track, using EBML elements
 // from https://www.matroska.org/technical/elements.html.
 const encoderText = new TextEncoder();
@@ -67,7 +68,11 @@ export function sweepPlan(seconds, fps = 24, bounce = false) {
   return {fps, stepMs, samples: Array.from({length: total}, (_, i) => i), fractions};
 }
 
-export async function encodeWebm(canvas, plan, render, signal) {
+export function encodeWebm(...args) {
+  return withActivity('영상을 만드는 중', (activity) => encodeWebmFrames(...args, activity), {delay: 200});
+}
+
+async function encodeWebmFrames(canvas, plan, render, signal, activity) {
   const config = {codec: 'vp8', width: canvas.width, height: canvas.height, framerate: plan.fps,
     bitrate: 2_500_000, hardwareAcceleration: 'prefer-software'};
   if (!(await VideoEncoder.isConfigSupported(config)).supported) {
@@ -93,6 +98,7 @@ export async function encodeWebm(canvas, plan, render, signal) {
       signal.throwIfAborted();
       if (failure) throw failure;
       await render(index, slot);
+      activity?.progress((slot + 1) / plan.samples.length);
       signal.throwIfAborted();
       const timestamp = Math.round(slot * plan.stepMs * 1000);
       const end = Math.round((slot + 1) * plan.stepMs * 1000);

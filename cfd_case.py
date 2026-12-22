@@ -211,7 +211,7 @@ runTimeModifiable no;
     fields ({field});
 }}
 """ for name, patch, operation, field in surface)
-    if transient and setup.get("live"):
+    if transient and setup.get("live") and setup.get("save_vorticity"):
         monitors += "".join(f"""{name}
 {{
     type {name};
@@ -1563,6 +1563,30 @@ def external_flow(setup):
                                           "moving_ground_faces", "has_moving_ground"))
 
 
+CD_WINDOW = 200
+CD_BAND_LIMIT_PERCENT = 1.0
+
+
+def drag_stability(values):
+    """Whether the drag coefficient of a steady run settled over its last CD_WINDOW iterations.
+
+    The solver stops on residuals and pressure drop, which can be flat while the wake still swings.
+    100 iterations are too few: a car run changed 1.0 % in them on its way from 0.33 to 0.354.
+    An unsettled run either oscillates about a constant mean (more iterations do not help) or drifts.
+    """
+    if len(values) < CD_WINDOW:
+        return {"cd_state": "short", "cd_iterations": len(values)}
+    tail = values[-CD_WINDOW:]
+    half = CD_WINDOW // 2
+    low, high, mean = min(tail), max(tail), math.fsum(tail) / CD_WINDOW
+    band = 100 * (high - low) / abs(mean) if mean else None
+    shift = abs(math.fsum(tail[half:]) - math.fsum(tail[:half])) / half
+    state = ("settled" if band is not None and band <= CD_BAND_LIMIT_PERCENT
+             else "oscillating" if shift <= 0.25 * (high - low) else "drifting")
+    return {"cd_state": state, "cd_iterations": CD_WINDOW, "cd_band_percent": band,
+            "cd_tail_mean": mean, "cd_tail_min": low, "cd_tail_max": high}
+
+
 def aerodynamics(case, setup, start=None):
     """Compute drag/lift/lateral forces (N), frontal area (m²), blockage (%), y+ and Cd/Cl on body."""
     series = read_body_force_series(case)
@@ -1641,6 +1665,9 @@ def aerodynamics(case, setup, start=None):
             avg_end_s=window[-1][0],
             avg_samples=len(window),
         )
+    elif denom > 0:
+        result.update(drag_stability([math.fsum((a + b) * c for a, b, c in zip(fp, fv, d_dir)) / denom
+                                      for _, fp, fv in series]))
     if yplus:
         result.update(
             yplus_min=yplus["min"],

@@ -1,3 +1,4 @@
+import {beginActivity} from '/activity.js';
 import { createViewport, DOMAIN_COMPONENT_PALETTE, formatCount, formatDisplayNumber as formatNumber, formatVolume, sectionEntry } from '/cad-view.js';
 import {
   buildSketchChannel, editConnectedSketchCurve, recoverSketchChannels, roundSketchCorner, splitSketchCurve, trimSketchSegment,
@@ -10,7 +11,10 @@ const serpentineDefaults = {type: 'serpentine', width: 10, length: 10, channel: 
   extension: 2, parallel: 1, turn: 'square', radius: null, port: 'side', portDiameter: null};
 const autosaveKey = 'openfoam-cad-project-v1';
 const historyLimit = 30;
-const stepSizeLimit = 4 * 1024 * 1024;
+// Uploaded STEP files are kept in the project folder on the server and the document only holds
+// their id, so there is no size cap (the server checks the free disk space). A saved .cad.json
+// embeds the STEP files as base64 so one file carries the whole project; the browser can only read
+// such a file up to its string limit (a few hundred MB), which readProject reports.
 const referencePlanes = {
   xy: {origin: [0, 0, 0], x: [1, 0, 0], y: [0, 1, 0]},
   yz: {origin: [0, 0, 0], x: [0, 1, 0], y: [0, 0, 1]},
@@ -49,7 +53,8 @@ let past = [];
 let future = [];
 let editIndex = null;
 let serpentineIndex = null;
-let selectedFace = null;
+let selectedFace = null;     // The face picked last.
+let selectedFaces = [];      // All picked faces (Ctrl/Shift+click adds or removes one), in one layer.
 let activeSketchId = null;
 let draftSketch = null;
 let lastEditedSketchId = null;
@@ -96,9 +101,10 @@ let domainSubtractPending = null;
 let domainSubtractKey = '';
 let domainSubtractDragging = false;
 
-function showMessage(message) {
+function showMessage(message, tone = 'error') {
   byId('cad-message').textContent = message;
   byId('cad-message').hidden = !message;
+  byId('cad-message').dataset.tone = tone;
 }
 
 function enableModelTools() {
@@ -148,9 +154,26 @@ function enableModelTools() {
   byId('scene-job').hidden = !busy;
 }
 
-function setBusy(value) {
+// The activity bar (activity.js) says what the page is doing and for how long. It appears only after
+// a short delay so quick edits do not flash it.
+let busyActivity = null;
+
+function setBusyLabel(label) {
+  busyActivity?.label(label);
+  byId('scene-job').textContent = label + '…';
+}
+
+function setBusy(value, label = '작업 중') {
+  const wasBusy = busy;
   busy = value;
   enableModelTools();
+  if (value) {
+    if (!wasBusy) busyActivity = beginActivity(label, {delay: 250});
+    setBusyLabel(label);
+  } else {
+    busyActivity?.end();
+    busyActivity = null;
+  }
 }
 
 async function responseFor(url, state) {
@@ -168,6 +191,62 @@ async function responseFor(url, state) {
 
 const backupKey = autosaveKey + '-backup';
 let lastGood = null;
+
+// Work file (.flowform) and STEP file handling. With native_files (Windows app) the server shows the
+// file dialog and keeps the chosen path behind a token; without it the page falls back to browser
+// downloads / uploads.
+let nativeFiles = false;
+let fileBinding = null;    // {token, name}: the work file this document is saved to
+let stepSource = null;     // {token, name}: the STEP imported in this session (for "원본 STEP 덮어쓰기")
+let savedSnapshot = JSON.stringify(emptyDocument());
+let leaving = false;
+
+const isDirty = () => JSON.stringify(documentState) !== savedSnapshot;
+
+const bindingKey = 'openfoam-cad-binding-v1';
+
+function loadBinding() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(bindingKey));
+    if (saved && typeof saved.savedSnapshot === 'string') {
+      fileBinding = saved.fileBinding;
+      stepSource = saved.stepSource;
+      savedSnapshot = saved.savedSnapshot;
+    }
+  } catch { /* No saved binding. */ }
+}
+
+function updateFileLabel() {
+  try { sessionStorage.setItem(bindingKey, JSON.stringify({fileBinding, stepSource, savedSnapshot})); }
+  catch { /* Not essential. */ }
+  const pill = byId('cad-file');
+  const dirty = isDirty();
+  const empty = documentState.operations.length === 0;
+  pill.textContent = (fileBinding?.name || (empty ? '새 문서' : '저장 안 된 문서')) + (dirty && !empty ? ' ●' : '');
+  pill.title = dirty && !empty ? '저장하지 않은 변경이 있습니다 (Ctrl+S)' : '';
+  pill.dataset.tone = dirty && !empty ? '' : 'ok';
+  byId('save-project-as').hidden = !nativeFiles;
+  byId('overwrite-step').hidden = !nativeFiles || !stepSource;
+}
+
+function confirmDiscard() {
+  return !documentState.operations.length || !isDirty()
+    || confirm('저장하지 않은 변경이 있습니다. 저장하지 않고 계속할까요?');
+}
+
+async function fileRequest(url, body = {}) {
+  const response = await fetch(url, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const failure = new Error(result.error || `서버 요청에 실패했습니다 (${response.status}).`);
+    failure.conflict = Boolean(result.conflict);
+    failure.lost = Boolean(result.lost);
+    throw failure;
+  }
+  return result;
+}
 
 function saveStatus(message, tone = 'ok') {
   const badge = byId('cad-save');
@@ -516,23 +595,62 @@ function renderFeatures() {
   selectBody(bodies.some((part) => part.id === selectedBodyId) ? selectedBodyId : null);
 }
 
-function onPick(face) {
+function formatPickedArea(mm2) {
+  if (mm2 >= 1e6) return formatNumber(mm2 / 1e6) + ' m²';
+  if (mm2 >= 1e4) return formatNumber(mm2 / 100) + ' cm²';
+  return formatNumber(mm2) + ' mm²';
+}
+
+const faceKey = (face) => (face.layer ?? 'part') + ':' + face.id;
+
+// Total area of the picked faces from the preview triangles (a curved face is slightly under-counted).
+function pickedArea(faces) {
+  let total = 0;
+  for (const face of faces) {
+    const mesh = model?.[face.layer ?? 'part']?.faces?.find((candidate) => candidate.id === face.id);
+    const c = mesh?.positions ?? [];
+    for (let i = 0; i + 8 < c.length; i += 9) {
+      const abx = c[i + 3] - c[i], aby = c[i + 4] - c[i + 1], abz = c[i + 5] - c[i + 2];
+      const acx = c[i + 6] - c[i], acy = c[i + 7] - c[i + 1], acz = c[i + 8] - c[i + 2];
+      total += Math.hypot(aby * acz - abz * acy, abz * acx - abx * acz, abx * acy - aby * acx) / 2;
+    }
+  }
+  return total;
+}
+
+// `additive` (Ctrl, Shift or ⌘ + click) adds the face to the selection or, if it is already in it,
+// removes it; a click on empty space then keeps the selection. A plain click selects only that face.
+function onPick(face, {additive = false} = {}) {
   selectedTreeNode = null;
+  if (additive) {
+    if (face) {
+      const same = selectedFaces.filter((picked) => (picked.layer ?? 'part') === (face.layer ?? 'part'));
+      selectedFaces = same.some((picked) => faceKey(picked) === faceKey(face))
+        ? same.filter((picked) => faceKey(picked) !== faceKey(face))
+        : [...same, face];
+    }
+  } else {
+    selectedFaces = face ? [face] : [];
+  }
+  face = selectedFaces.at(-1) ?? null;
   selectedFace = face;
-  viewport?.setSelection(face?.id ?? null);
+  viewport?.setSelection(selectedFaces.map((picked) => picked.id));
   selectBody(face?.layer === 'part' ? face.body_id : null);
   syncTreeSelection();
-  const isHorizontal = Number.isFinite(face?.plane_z);
-  byId('face-info').textContent = face
-    ? (isHorizontal ? `선택한 면  ·  Z ${formatNumber(face.plane_z)} mm` : selectedSketchPlane() ? '선택한 평면 면' : '선택한 곡면')
-    : '선택된 면 없음';
+  const isHorizontal = Number.isFinite(face?.plane_z) && selectedFaces.length === 1;
+  byId('face-info').textContent = selectedFaces.length > 1
+    ? `면 ${selectedFaces.length}개 선택 · 합계 ${formatPickedArea(pickedArea(selectedFaces))} · H 숨기기 · Esc 해제`
+    : face
+      ? (isHorizontal ? `선택한 면  ·  Z ${formatNumber(face.plane_z)} mm` : selectedSketchPlane() ? '선택한 평면 면' : '선택한 곡면')
+      : '선택된 면 없음';
   byId('use-face').disabled = !isHorizontal;
   byId('new-sketch-face').disabled = !ready || busy || !viewport || Boolean(activeSketchId) || !selectedSketchPlane();
   byId('delete-element').disabled = !ready || busy || !(selectedSketchEntity || activeSketchRegion);
 }
 
 function selectedSketchPlane() {
-  return selectedFace?.layer === 'domain' ? null : selectedFace?.plane ?? null;
+  // A sketch plane needs exactly one face; with several picked there is no single plane.
+  return selectedFaces.length > 1 || selectedFace?.layer === 'domain' ? null : selectedFace?.plane ?? null;
 }
 
 function sketchNormal({x, y}) {
@@ -2445,6 +2563,7 @@ function restoreModel(state, geometry, interaction, restoring) {
   viewport?.setFocus(model.domain ? byId('view-layer').value : 'part');
   onPick(null);
   if (!restoring) saveLocally(documentState);
+  updateFileLabel();
   renderModelInfo();
   setTool('extrude', {reset: true});
   renderSketchWorkspace();
@@ -2453,12 +2572,18 @@ function restoreModel(state, geometry, interaction, restoring) {
 async function changeDocument(next, action = 'edit', interaction = null) {
   if (busy || !ready) return false;
   clearDirectPreview();
-  setBusy(true);
+  setBusy(true, '형상 계산 중');
   showMessage('');
   let success = false;
   try {
     const response = await responseFor('/api/cad/model', next);
     const geometry = await response.json();
+    setBusyLabel('화면에 그리는 중');
+    // A big model blocks the page while it is drawn; show the bar first, since a timer could not fire then.
+    const drawn = [geometry.part, geometry.domain].reduce((sum, body) => sum + (body?.faces ?? [])
+      .reduce((count, face) => count + (face.positions?.length ?? 0), 0), 0);
+    if (drawn > 300000) busyActivity?.now();
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)));  // Let the bar paint first.
     if (action === 'undo') {
       past = past.slice(0, -1);
       future = [...future, documentState];
@@ -2526,21 +2651,144 @@ function encodeFile(file) {
   });
 }
 
+// Send a STEP file to the server's project folder; resolves to its id (the same file gives the same id).
+async function uploadStep(blob) {
+  const response = await fetch('/api/cad/step-upload', {
+    method: 'POST', headers: {'Content-Type': 'application/octet-stream'}, body: blob,
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `STEP 파일을 올리지 못했습니다 (${response.status}).`);
+  return result.stepId;
+}
+
 async function importStep(file) {
   if (!/\.(step|stp)$/i.test(file.name)) throw new Error('STEP 파일(.step 또는 .stp)을 선택하세요.');
-  if (file.size > stepSizeLimit) throw new Error('4 MiB 이내의 STEP 파일을 선택하세요.');
-  const operation = {type: 'import', name: file.name, step: await encodeFile(file)};
+  setBusy(true, 'STEP 파일을 올리는 중');
+  showMessage('STEP 파일을 프로젝트 폴더에 저장하는 중입니다.');
+  let stepId;
+  try { stepId = await uploadStep(file); }
+  finally { setBusy(false); showMessage(''); }
+  const operation = {type: 'import', name: file.name, stepId};
   return changeDocument({...emptyDocument(), operations: [operation]}, 'edit', {id: null});
 }
 
+// Project file <-> live document. The file embeds each STEP as base64 ("step"); the live document
+// only refers to the copy in the project folder ("stepId").
+async function embedSteps(state) {
+  const operations = [];
+  for (const operation of state.operations) {
+    if (typeof operation.stepId !== 'string') { operations.push(operation); continue; }
+    const response = await fetch(`/api/cad/step/${operation.stepId}`);
+    if (!response.ok) throw new Error('프로젝트 폴더에서 STEP 파일을 찾지 못했습니다. STEP 가져오기를 다시 하세요.');
+    const {stepId, ...rest} = operation;
+    operations.push({...rest, step: await encodeFile(await response.blob())});
+  }
+  return {...state, operations};
+}
+
+async function storeSteps(state) {
+  const operations = [];
+  for (const operation of state.operations) {
+    if (typeof operation.step !== 'string') { operations.push(operation); continue; }
+    const blob = await (await fetch(`data:application/octet-stream;base64,${operation.step}`)).blob();
+    const {step, ...rest} = operation;
+    operations.push({...rest, stepId: await uploadStep(blob)});
+  }
+  return {...state, operations};
+}
+
+async function legacySaveProject() {
+  if (busy) return;
+  setBusy(true, '저장 파일을 만드는 중');
+  showMessage('');
+  try {
+    const state = await embedSteps(documentState);
+    download(new Blob([JSON.stringify(state, null, 2)], {type: 'application/json'}), 'part.cad.json');
+  } catch (error) {
+    showMessage(error.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function openProjectFile() {
+  if (!nativeFiles) { byId('project-file').click(); return; }
+  if (busy || !ready || !confirmDiscard()) return;
+  setBusy(true, '작업 파일을 여는 중 (파일 선택 창 확인)');
+  showMessage('');
+  let result;
+  try { result = await fileRequest('/api/cad/file/open-project'); }
+  catch (error) { showMessage(error.message); return; }
+  finally { setBusy(false); }
+  if (result.cancelled) return;
+  if (await changeDocument(removeEmptySketches(result.document), 'edit', {id: null})) {
+    fileBinding = {token: result.token, name: result.name};
+    stepSource = null;
+    savedSnapshot = JSON.stringify(documentState);
+    updateFileLabel();
+    if (result.warnings?.length) showMessage(result.warnings.join(' '), 'warn');
+  }
+}
+
+async function saveProject(saveAs = false) {
+  if (!nativeFiles) return legacySaveProject();
+  if (busy || !ready || !documentState.operations.length) return;
+  setBusy(true, '작업 파일을 저장하는 중');
+  showMessage('');
+  try {
+    const request = {document: documentState, token: fileBinding?.token, saveAs};
+    let result;
+    try { result = await fileRequest('/api/cad/file/save-project', request); }
+    catch (error) {
+      // The server forgot the file (it restarted): ask for a new location instead of failing.
+      if (error.lost) result = await fileRequest('/api/cad/file/save-project', {...request, saveAs: true});
+      else if (!error.conflict || !confirm(error.message + '\n\n[확인] 다른 이름으로 저장   [취소] 저장하지 않음')) throw error;
+      else result = await fileRequest('/api/cad/file/save-project', {...request, saveAs: true});
+    }
+    if (result.cancelled) return;
+    fileBinding = {token: result.token, name: result.name};
+    savedSnapshot = JSON.stringify(documentState);
+    updateFileLabel();
+  } catch (error) {
+    showMessage(error.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function importStepFile() {
+  if (!nativeFiles) { byId('step-file').click(); return; }
+  if (busy || !ready || !confirmDiscard()) return;
+  setBusy(true, 'STEP 파일을 읽는 중 (파일 선택 창 확인)');
+  showMessage('');
+  let result;
+  try { result = await fileRequest('/api/cad/file/import-step'); }
+  catch (error) { showMessage(error.message); return; }
+  finally { setBusy(false); }
+  if (result.cancelled) return;
+  if (await changeDocument({...emptyDocument(), operations: [result.operation]}, 'edit', {id: null})) {
+    fileBinding = null;
+    stepSource = {token: result.token, name: result.name};
+    savedSnapshot = JSON.stringify(emptyDocument());
+    updateFileLabel();
+  }
+}
+
 async function readProject(file) {
-  if (file.size > 6 * 1024 * 1024) throw new Error('CAD 작업 파일이 너무 큽니다.');
   let state;
   try { state = JSON.parse(await file.text()); }
-  catch { throw new Error('CAD 작업 파일의 JSON을 읽을 수 없습니다.'); }
+  catch (error) {
+    throw new Error(error instanceof RangeError || file.size > 400 * 1024 * 1024
+      ? 'CAD 작업 파일이 너무 커서 브라우저가 읽을 수 없습니다. STEP 파일을 따로 가져오기로 불러오세요.'
+      : 'CAD 작업 파일의 JSON을 읽을 수 없습니다.');
+  }
   if (state?.version !== 1 || !Array.isArray(state.operations)) {
     throw new Error('이 앱에서 저장한 CAD 작업 파일을 선택하세요.');
   }
+  setBusy(true, '작업 파일을 읽는 중');
+  showMessage('STEP 파일을 프로젝트 폴더에 저장하는 중입니다.');
+  try { state = await storeSteps(state); }
+  finally { setBusy(false); showMessage(''); }
   return changeDocument(removeEmptySketches(state), 'edit', {id: null});
 }
 
@@ -2553,9 +2801,29 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function exportStep(target) {
+async function exportStepNative(target, overwrite = false) {
   if (busy || !ready) return;
-  setBusy(true);
+  if (overwrite && !confirm(`원본 STEP '${stepSource.name}'을(를) 지금 부품 형상으로 덮어씁니다.\n\n` +
+    '• STEP에는 편집 이력(스케치·절삭 순서)이 저장되지 않습니다. 이력을 남기려면 먼저 [저장]으로 작업 파일을 저장하세요.\n' +
+    `• 원래 파일은 '${stepSource.name}.bak'으로 한 벌 남깁니다.\n\n덮어쓸까요?`)) return;
+  setBusy(true, 'STEP을 내보내는 중');
+  showMessage('');
+  try {
+    const result = await fileRequest('/api/cad/file/export-step',
+      {target, document: documentState, overwrite, token: overwrite ? stepSource.token : undefined});
+    if (result.cancelled) return;
+    showMessage(overwrite ? `덮어썼습니다. 이전 파일은 ${result.backup}에 있습니다.` : `${result.name}(으)로 내보냈습니다.`, 'info');
+  } catch (error) {
+    showMessage(error.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function exportStep(target) {
+  if (nativeFiles) return exportStepNative(target);
+  if (busy || !ready) return;
+  setBusy(true, 'STEP을 내보내는 중');
   showMessage('');
   try {
     const response = await responseFor(`/api/cad/export/${target}.step`, documentState);
@@ -2752,17 +3020,28 @@ byId('serpentine-form').oninput = (event) => {
   showSerpentineCount();
 };
 byId('serpentine-form').onsubmit = applySerpentine;
-byId('new-project').onclick = () => {
+byId('new-project').onclick = async () => {
+  if (!confirmDiscard()) return;
   closeSerpentine();
-  return changeDocument(emptyDocument(), 'edit', {id: null});
+  if (await changeDocument(emptyDocument(), 'edit', {id: null})) {
+    fileBinding = null;
+    stepSource = null;
+    savedSnapshot = JSON.stringify(documentState);
+    updateFileLabel();
+  }
 };
-byId('import-step').onclick = () => byId('step-file').click();
-byId('open-project').onclick = () => byId('project-file').click();
-byId('save-project').onclick = () => download(new Blob([JSON.stringify(documentState, null, 2)], {type: 'application/json'}), 'part.cad.json');
+byId('import-step').onclick = importStepFile;
+byId('open-project').onclick = openProjectFile;
+byId('save-project').onclick = () => saveProject(false);
+byId('save-project-as').onclick = () => saveProject(true);
+byId('overwrite-step').onclick = () => exportStepNative('part', true);
 byId('export-part').onclick = () => exportStep('part');
 byId('export-domain').onclick = () => exportStep('domain');
 byId('open-flow').onclick = () => {
-  if (saveLocally(documentState)) location.assign('/flow');
+  if (saveLocally(documentState)) {
+    leaving = true;
+    location.assign('/flow');
+  }
   else showMessage('이 브라우저의 저장 공간에 모델을 넘길 수 없습니다. CAD 프로젝트를 저장하고 유동해석 화면에서 열어 주세요.');
 };
 byId('undo').onclick = () => moveInHistory('undo');
@@ -2829,8 +3108,9 @@ function applyHiddenFaces() {
 }
 
 function hideSelectedFace() {
-  if (!selectedFace?.ref || activeSketchId) return false;
-  hiddenFaceRefs.add((selectedFace.layer ?? 'part') + ':' + selectedFace.ref);
+  const faces = selectedFaces.filter((face) => face.ref);
+  if (!faces.length || activeSketchId) return false;
+  for (const face of faces) hiddenFaceRefs.add((face.layer ?? 'part') + ':' + face.ref);
   onPick(null);
   applyHiddenFaces();
   return true;
@@ -2907,8 +3187,23 @@ function escapeStep(target, input) {
   return false;
 }
 
+// Moving between the CAD and CFD pages keeps the document (autosave), so only closing or reloading warns.
+document.addEventListener('click', (event) => {
+  if (event.target instanceof Element && event.target.closest('a[href^="/"]')) leaving = true;
+});
+window.addEventListener('beforeunload', (event) => {
+  if (leaving || !documentState.operations.length || !isDirty()) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
+
 window.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.isComposing || event.key === 'Process') return;
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+    event.preventDefault();
+    if (!event.repeat) saveProject(event.shiftKey);
+    return;
+  }
   const input = event.target instanceof HTMLElement &&
     (event.target.matches('input, textarea, select') || event.target.isContentEditable);
   if (event.key === 'Escape') {
@@ -2976,12 +3271,21 @@ async function initialize() {
     const status = await (await responseFor('/api/cad/status')).json();
     const badge = byId('cad-status');
     ready = status.ready;
+    nativeFiles = Boolean(status.native_files);
+    updateFileLabel();
     badge.textContent = ready ? (status.kernel || 'CAD 커널 준비됨') : 'CAD 커널 미설치';
     badge.dataset.tone = ready ? 'ok' : 'error';
     if (!ready) {
       showMessage(status.message || 'CAD 커널 설치 방법은 README를 확인하세요.');
     } else {
+      loadBinding();
       await restoreSavedCad();
+      if (!documentState.operations.length) {
+        fileBinding = null;
+        stepSource = null;
+        savedSnapshot = JSON.stringify(documentState);
+      }
+      updateFileLabel();
       await openRemoteCadDocument();
     }
   } catch (error) {
@@ -3022,6 +3326,7 @@ async function pollRemoteCommands() {
           const cmd = item.command ?? {};
           if (cmd.cad_document) await openRemoteCadDocument(cmd.cad_document);
           else if (cmd.page === 'flow' || cmd.step || cmd.run_id) {
+            leaving = true;
             location.href = '/flow' + (cmd.run_id ? '?run=' + encodeURIComponent(cmd.run_id) : '');
             return;
           }

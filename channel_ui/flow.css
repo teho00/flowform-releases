@@ -83,7 +83,7 @@
 .contour-roles .check-field[hidden] { display: none; }
 .gdl-face-field select:disabled { opacity: .55; }
 #gdl-note[data-tone="warning"], .fluid-note[data-tone="warning"], #mesh-method-note[data-tone="warning"],
-#layer-note[data-tone="warning"], #mesh-layer-note[data-tone="warning"], #aero-note[data-tone="warning"], #blockage-preview[data-tone="warning"] { color: var(--warning); }
+#layer-note[data-tone="warning"], #mesh-layer-note[data-tone="warning"], #blockage-preview[data-tone="warning"] { color: var(--warning); }
 .run-error-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .view-buttons button, .secondary-button, .ghost, .history-storage button, .trace-compare button,
 .flow-workspace :is(#run-management, .schedule-fields, #mesh-compare, .face-hide-tools) button, .stop-button {
@@ -219,7 +219,9 @@
 }
 .contour-title { flex: none; justify-content: space-between; margin-bottom: 6px; }
 .contour-title h3 { margin: 0; font-size: 1rem; }
-#frame-time { color: var(--accent); font: 550 .78rem var(--mono); }
+.contour-toolbar .contour-title { flex-wrap: nowrap; min-width: 0; }
+/* One line of steady width: a longer time label must not rewrap the toolbar or resize the 3D view during playback. */
+#frame-time { min-width: 7.6rem; overflow: hidden; color: var(--accent); font: 550 .78rem var(--mono); text-overflow: ellipsis; white-space: nowrap; }
 #frame-time:empty, #contour-status:empty { display: none; }
 .results-split #contour-controls { position: relative; gap: 6px; }
 .contour-toolbar { flex: none; position: relative; z-index: 3; }
@@ -298,6 +300,7 @@
 .contour-ticks span { position: absolute; top: 0; transform: translateX(-50%); padding-top: 4px; font-size: .66rem; line-height: 1; color: var(--muted, #9fb3c6); white-space: nowrap; }
 .contour-ticks span::before { content: ''; position: absolute; top: 0; left: 50%; width: 1px; height: 3px; background: currentColor; }
 .contour-playback {
+  min-width: 0;
   position: relative;
   display: flex;
   align-items: center;
@@ -309,14 +312,14 @@
 .contour-playback #frame-index { margin: 0; accent-color: var(--accent); }
 .contour-playback .contour-menu-body { inset: auto 0 calc(100% + 5px) auto; }
 .contour-playback .playback-options label { display: inline-flex; align-items: center; gap: 5px; }
-.contour-playback #playback-status { flex: 1 0 100%; }
+.contour-playback #playback-status { flex: 1 0 100%; width: 0; min-width: 0; max-width: 100%; height: 1.5em; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #contour-status { flex: none; margin: 4px 0 0; font-size: .75rem; }
 .mesh-readouts {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   margin-block: 10px 12px;
 }
-.mesh-readouts dd { font-size: clamp(.95rem, 1.55vw, 1.28rem); white-space: nowrap; overflow-wrap: normal; }
+.mesh-readouts dd { font-size: clamp(.95rem, 1.55vw, 1.28rem); }
 .mesh-solve-inline { width: auto; min-height: 28px; margin: 0; padding: 3px 10px; font-size: .76rem; }
 #mesh-solve-availability:empty { display: none; }
 .split-page { min-width: 0; width: 100%; }
@@ -530,9 +533,7 @@ body[data-step]:not([data-step="setup"]) .setup-split-handle { display: none; }
 .estimate-summary { margin: 6px 0 0; color: var(--accent); font-size: .83rem; font-variant-numeric: tabular-nums; }
 .estimate-summary[data-tone="warning"] { color: var(--warning); }
 #saved-run-estimate { margin-bottom: 4px; }
-#convergence-note { margin-top: 8px; }
-#convergence-note[data-tone="warning"], .solver-diagnostic-warning { margin-top: 8px; color: var(--warning); }
-#convergence-note[data-tone="ok"] { color: var(--muted); }
+.solver-diagnostic-warning { margin-top: 8px; color: var(--warning); }
 .axis-select { display: flex; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 7px; color: var(--muted); font-size: .85rem; }
 .axis-select select { width: auto; max-width: 100%; }
 #velocity-chart .velocity-point { fill: var(--chart-cfd); fill-opacity: .44; }
@@ -756,7 +757,7 @@ body[data-step="setup"] .domain-viewport canvas { height: 100%; }
 }
 #history-list .history-detail {
   width: 100%;
-  min-width: 960px;
+  min-width: 1034px;
   border-collapse: separate;
   border-spacing: 0;
   table-layout: fixed;
@@ -942,12 +943,19 @@ body[data-step="history"] .flow-layout .panel { padding: 12px 16px; }
 
 .environment { margin-top: 24px; }
 .environment summary .badge { margin-inline-start: .55rem; }
-.inlet-schedule, .field-pair > #time-step-preview, .field-pair > #saved-time-step-preview { grid-column: 1 / -1; }
+.inlet-schedule, .field-pair > #time-step-preview, .field-pair > #saved-time-step-preview, .field-pair > .save-video-fields, .field-pair > .save-vorticity-field, .field-pair > #save-preview, .field-pair > #saved-save-preview { grid-column: 1 / -1; }
+.save-video-fields { margin-bottom: 4px; }
+.save-vorticity-field { font-size: .8rem; color: var(--muted); }
+.save-vorticity-field input { accent-color: var(--accent); }
+#playback-fps { width: 4.5rem; }
 .field-pair > .probe-field, .field-pair > .probe-note { grid-column: 1 / -1; }
 .probe-field textarea { resize: vertical; font-family: var(--mono); line-height: 1.4; }
 .probe-note { margin: -4px 0 0; }
-.trace-tools { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 11px; margin-bottom: 10px; }
-.trace-tools .field { margin-bottom: 0; }
+.trace-tools { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 11px; margin-bottom: 10px; }
+.trace-tools .field { flex: 0 0 172px; margin-bottom: 0; white-space: nowrap; }
+.trace-tools .trace-signal { flex: 1 1 210px; min-width: 0; }
+.trace-lock { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; font-size: .82rem; white-space: nowrap; }
+.trace-lock input { width: auto; margin: 0; }
 .trace-analysis { margin-top: 10px; }
 .trace-compare { margin-bottom: 10px; }
 .trace-compare-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
@@ -965,7 +973,6 @@ body[data-step="history"] .flow-layout .panel { padding: 12px 16px; }
 .trace-response p { margin: 6px 0; }
 #trace-plot .trace-compare-line { fill: none; stroke-width: 1.6; }
 #trace-plot .trace-change-line { stroke: var(--line-strong, var(--muted)); stroke-dasharray: 4 4; }
-@media (max-width: 760px) { .trace-tools { grid-template-columns: 1fr; } }
 .schedule-toggle { padding: 5px 8px; text-align: start; }
 .schedule-toggle::before { content: "+"; margin-inline-end: .45rem; color: var(--accent); }
 .schedule-toggle[aria-expanded="true"] { border-color: var(--accent-line); color: var(--accent); }
@@ -987,15 +994,32 @@ body[data-step="history"] .flow-layout .panel { padding: 12px 16px; }
 #run-management { margin: 4px 0 10px; padding: 0; border: 0; background: none; font-size: .78rem; color: var(--muted); }
 #run-version { min-width: 0; overflow-wrap: anywhere; }
 #results-data .chart-section { margin-top: 10px; padding-top: 10px; }
-.result-pressure { grid-template-columns: minmax(0, 1.45fr) repeat(2, minmax(0, 1fr)); }
-.flow-workspace :is(.result-pressure, .mesh-readouts) > div:first-child {
+/* Two columns; with an odd count the first value takes the whole row. */
+.flow-layout .result-headline { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 8px; }
+.result-headline > div:first-child:nth-last-child(odd) { grid-column: 1 / -1; }
+/* One row where the panel is wide enough for it. */
+.result-readouts { container-type: inline-size; }
+@container (min-width: 620px) {
+  .flow-layout .result-headline { grid-template-columns: 1.25fr repeat(3, minmax(0, 1fr)); }
+  .flow-layout .result-headline:has(> :last-child:nth-child(3)) { grid-template-columns: 1.25fr repeat(2, minmax(0, 1fr)); }
+  .result-headline > div:first-child:nth-last-child(odd) { grid-column: auto; }
+}
+.flow-workspace .metrics .result-detail { margin-top: 3px; color: var(--muted); font-family: inherit; font-size: .74rem; font-weight: 500; }
+.setup-tabs.result-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.setup-tabs button:disabled { opacity: .45; cursor: default; }
+.result-checks, .result-warnings { margin: 9px 0 0; padding: 0; list-style: none; font-size: .78rem; }
+.result-checks { display: flex; flex-wrap: wrap; gap: 5px; }
+.result-checks li { padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); }
+.result-warnings li { margin-top: 4px; color: var(--muted); }
+.result-checks li[data-tone="warning"] { border-color: var(--warning); color: var(--warning); }
+.result-warnings li[data-tone="warning"] { color: var(--warning); }
+.flow-workspace :is(.result-headline, .mesh-readouts) > div:first-child {
   padding: 14px;
   background: radial-gradient(ellipse at 75% 0%, #1c4864, #10283e 70%);
   border-color: var(--accent-line);
 }
-.flow-workspace :is(.result-pressure, .mesh-readouts) > div:first-child dd { font-size: clamp(1.2rem, 3.5vw, 2.1rem); }
-.result-pressure > div:not(:first-child) { align-content: center; }
-.result-facts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 7px; }
+.flow-workspace :is(.result-headline, .mesh-readouts) > div:first-child dd:not(.result-detail) { font-size: clamp(1.2rem, 3.5vw, 2.1rem); }
+.result-facts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 7px; }
 .result-facts > div { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); }
 .result-facts dd { font-family: var(--mono); overflow-wrap: anywhere; }
 .dashboard-detail { margin-top: 12px; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--field); }
@@ -1084,8 +1108,8 @@ body[data-step="history"] .flow-layout .panel { padding: 12px 16px; }
 @media (max-width: 560px) {
   .contour-playback .playback-scrub { min-width: 130px; }
   .contour-toolbar > .axis-select:first-child { flex-basis: 100%; }
-  .flow-layout :is(.result-pressure, .mesh-readouts) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  :is(.result-pressure, .mesh-readouts) > div:first-child { grid-column: 1 / -1; }
+  .flow-layout .mesh-readouts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .mesh-readouts > div:first-child { grid-column: 1 / -1; }
 }
 
 /* History workflow */

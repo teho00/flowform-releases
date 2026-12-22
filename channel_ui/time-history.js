@@ -19,11 +19,14 @@ const REFRESH_MS = 3000;
 const COMPARE_COLORS = ['#ffbd79', '#c5a6ff', '#f788a4'];
 const titleOf = record => (record.label || record.setup.project_name || '유동해석') + ' · ' + record.id.slice(-6);
 
-export function createTimeHistory(request, {onStartChange} = {}) {
+export function createTimeHistory(request, {onStartChange, opensOnDrag, initialStart} = {}) {
   const panel = byId('results-trace');
   const signal = byId('trace-signal');
   const start = byId('trace-start');
   const length = byId('trace-length');
+  const lengthField = byId('trace-length-field');
+  const lock = byId('trace-lock');
+  let locked = null;  // {signal, lo, hi} while the vertical axis is kept.
   const plot = byId('trace-plot');
   const readouts = byId('trace-analysis');
   const note = byId('trace-note');
@@ -36,7 +39,7 @@ export function createTimeHistory(request, {onStartChange} = {}) {
   const compareNote = byId('trace-compare-note');
   const response = byId('trace-response');
   let candidates = new Map(), selected = new Map(), compared = new Map(), comparisonVersion = 0;
-  let xDomain = [0, 1];
+  let xDomain = [0, 1], shownRange = null;
   let run = null, data = null, loadedKey = '', lastFetch = 0, timer, pending = false, queued = false, probeKey = '';
 
   function units() {
@@ -63,10 +66,10 @@ export function createTimeHistory(request, {onStartChange} = {}) {
       for (const [part, label] of PROBE_PARTS) options.push(new Option(where + ' · ' + label, 'probe' + index + '.' + part));
     });
     signal.replaceChildren(...options);
-    // A wake probe shows shedding best in its transverse velocity.
+    // Flow around a body opens on its drag. Otherwise a wake probe shows shedding best in its transverse velocity.
     // A run opens on it; a later probe list (same run) keeps the user's choice.
     signal.value = !first && [...signal.options].some(o => o.value === chosen) ? chosen
-      : points.length ? 'probe0.uy' : 'pressure_drop_pa';
+      : hasForces && opensOnDrag?.(run) ? 'drag_n' : points.length ? 'probe0.uy' : 'pressure_drop_pa';
   }
 
   function svg(tag, attrs, text) {
@@ -114,6 +117,11 @@ export function createTimeHistory(request, {onStartChange} = {}) {
     if (!finite.length) { setChartPublication(plot, null); return; }
     let lo = Math.min(...finite), hi = Math.max(...finite);
     if (hi === lo) { const pad = Math.abs(hi) * 0.01 || 1; lo -= pad; hi += pad; }
+    // Another signal has another scale: the lock then takes the range it opens with.
+    if (!lock.checked) locked = null;
+    else if (locked?.signal === data.signal) ({lo, hi} = locked);
+    else locked = {signal: data.signal, lo, hi};
+    shownRange = {lo, hi};
     const x = t => LEFT + (RIGHT - LEFT) * (t - minTime) / (xDomain[1] - minTime);
     const y = v => Math.max(TOP - 4, Math.min(BOTTOM + 4, BOTTOM - (BOTTOM - TOP) * (v - lo) / (hi - lo)));
     if (from > 0) svg('rect', {x: x(-primaryOffset), y: TOP,
@@ -261,6 +269,7 @@ export function createTimeHistory(request, {onStartChange} = {}) {
   function showAnalysis() {
     const result = data?.analysis;
     const unit = data && unitOf(data.signal);
+    lengthField.hidden = !result?.frequency_hz;  // Only the Strouhal number needs it.
     if (!result) {
       readouts.replaceChildren();
       note.textContent = data?.missing === data?.steps && data?.steps
@@ -337,6 +346,10 @@ export function createTimeHistory(request, {onStartChange} = {}) {
     if (run) onStartChange?.(run, Number(start.value) || 0);
   };
   length.oninput = showAnalysis;
+  lock.onchange = () => {
+    if (lock.checked && shownRange) locked = {signal: data.signal, ...shownRange};
+    draw();
+  };
   plot.onclick = (event) => {
     if (!data?.time?.length) return;
     const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(plot.getScreenCTM().inverse());
@@ -377,10 +390,11 @@ export function createTimeHistory(request, {onStartChange} = {}) {
       }
       if (!transient) { run = null; data = null; return; }
       if (changed) {
-        data = null; loadedKey = ''; probeKey = '';
+        data = null; loadedKey = ''; probeKey = ''; locked = shownRange = null;
+        lengthField.hidden = true;
         plot.replaceChildren(); setChartPublication(plot, null);
         readouts.replaceChildren(); note.textContent = ''; steps.textContent = '';
-        start.value = 0;
+        start.value = initialStart?.(next) ?? 0;
       }
       run = next;
       load(changed || statusChanged);

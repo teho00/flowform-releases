@@ -1,3 +1,4 @@
+import {withActivity} from '/activity.js';
 import {clearPublicationDownload, downloadPublication, publicationName} from '/publication-export.js';
 import {
   captureLength, formatArea, formatCount, formatDisplayNumber, formatFlowRate, formatVolume,
@@ -148,6 +149,51 @@ export function parseBinaryPayload(buffer) {
   return {meta, buffer, dataOffset};
 }
 
+// Per-vertex normals for a curved face given as a triangle soup, so it shades smoothly instead of
+// showing every triangle (a flat-shaded curved surface looks lumpy). Triangles that meet at one point
+// share an area-weighted normal; a triangle keeps its own normal where the neighbours bend more than
+// SMOOTH_ANGLE_DEG (a real crease). Returns a Float32Array with one normal per input vertex.
+const SMOOTH_ANGLE_DEG = 50;
+const SMOOTH_WELD = 1000;  // Vertices closer than 1/1000 mm count as the same point.
+function smoothVertexNormals(c) {
+  const triangles = c.length / 9;
+  const own = new Float32Array(triangles * 3);
+  const keys = new Array(triangles * 3);
+  const sums = new Map();
+  for (let t = 0; t < triangles; t++) {
+    const i = t * 9;
+    const abx = c[i + 3] - c[i], aby = c[i + 4] - c[i + 1], abz = c[i + 5] - c[i + 2];
+    const acx = c[i + 6] - c[i], acy = c[i + 7] - c[i + 1], acz = c[i + 8] - c[i + 2];
+    const cx = aby * acz - abz * acy, cy = abz * acx - abx * acz, cz = abx * acy - aby * acx;
+    const length = Math.hypot(cx, cy, cz) || 1;
+    own[t * 3] = cx / length;
+    own[t * 3 + 1] = cy / length;
+    own[t * 3 + 2] = cz / length;
+    for (let k = 0; k < 3; k++) {
+      const p = i + k * 3;
+      const key = Math.round(c[p] * SMOOTH_WELD) + ',' + Math.round(c[p + 1] * SMOOTH_WELD) + ',' + Math.round(c[p + 2] * SMOOTH_WELD);
+      keys[t * 3 + k] = key;
+      const sum = sums.get(key);
+      if (sum) { sum[0] += cx; sum[1] += cy; sum[2] += cz; }  // Cross product length = twice the area.
+      else sums.set(key, [cx, cy, cz]);
+    }
+  }
+  const minimum = Math.cos(SMOOTH_ANGLE_DEG * Math.PI / 180);
+  const result = new Float32Array(c.length);
+  for (let t = 0; t < triangles; t++) {
+    for (let k = 0; k < 3; k++) {
+      const sum = sums.get(keys[t * 3 + k]);
+      const length = Math.hypot(sum[0], sum[1], sum[2]);
+      const o = t * 3, p = t * 9 + k * 3;
+      const smooth = length > 0 && (sum[0] * own[o] + sum[1] * own[o + 1] + sum[2] * own[o + 2]) / length > minimum;
+      result[p] = smooth ? sum[0] / length : own[o];
+      result[p + 1] = smooth ? sum[1] / length : own[o + 1];
+      result[p + 2] = smooth ? sum[2] / length : own[o + 2];
+    }
+  }
+  return result;
+}
+
 function uploadMesh(gl, mesh, reuse = null) {
   if (!mesh?.faces.length) {
     if (reuse) {
@@ -182,6 +228,7 @@ function uploadMesh(gl, mesh, reuse = null) {
       }
       continue;
     }
+    const smooth = face.colors ? null : smoothVertexNormals(coordinates);  // Contour colors keep flat cells.
     for (let i = 0; i < coordinates.length; i += 9) {
       const abx = coordinates[i + 3] - coordinates[i];
       const aby = coordinates[i + 4] - coordinates[i + 1];
@@ -198,9 +245,9 @@ function uploadMesh(gl, mesh, reuse = null) {
         vertices[offset] = coordinates[j];
         vertices[offset + 1] = coordinates[j + 1];
         vertices[offset + 2] = coordinates[j + 2];
-        vertices[offset + 3] = nx;
-        vertices[offset + 4] = ny;
-        vertices[offset + 5] = nz;
+        vertices[offset + 3] = smooth ? smooth[j] : nx;
+        vertices[offset + 4] = smooth ? smooth[j + 1] : ny;
+        vertices[offset + 5] = smooth ? smooth[j + 2] : nz;
         offset += 6;
       }
     }
@@ -291,7 +338,8 @@ export function createViewport(canvas, {
   let radius = 25;
   let hasFitModel = false;
   let focus = 'part';
-  let selection = null;
+  let selection = null;  // A face id, or an array of ids (Ctrl+click selects several).
+  const selectedIds = () => Array.isArray(selection) ? selection : selection == null ? [] : [selection];
   let faceHighlights = [];
   let refinementBox = null;
   // 'layer:faceId' keys not drawn or picked (CAD "숨기기"); cleared with setHiddenFaces([]).
@@ -591,8 +639,12 @@ export function createViewport(canvas, {
           face.colors ? shape.colors : null, publication && (face.colors || typeof face.id === 'number' || String(face.id).startsWith('vec-')));
       }
       gl.depthMask(true);
-      const picked = shape.ranges.get(selection);
-      if (picked && !publication) paint(shape.faces, ...picked, gl.TRIANGLES, [1, 0.74, 0.39, 0.9], -0.00012);
+      if (!publication) {
+        for (const id of selectedIds()) {
+          const picked = shape.ranges.get(id);
+          if (picked) paint(shape.faces, ...picked, gl.TRIANGLES, [1, 0.74, 0.39, 0.9], -0.00012);
+        }
+      }
       paint(shape.edges, 0, shape.edgeCount, gl.LINES, publication ? [0.17, 0.19, 0.22, 0.92] : [0.05, 0.12, 0.19, 0.92], -0.00028);
       return;
     }
@@ -617,9 +669,11 @@ export function createViewport(canvas, {
     const active = layer === (focus === 'domain' ? 'domain' : 'part');
     if (active && !publication) {
       const hoverRange = shape.ranges.get(hovered);
-      const selectedRange = shape.ranges.get(selection);
       if (hoverRange) paint(shape.faces, ...hoverRange, gl.TRIANGLES, [0.60, 0.85, 1, 0.86], -0.00012);
-      if (selectedRange) paint(shape.faces, ...selectedRange, gl.TRIANGLES, [1, 0.74, 0.39, 1], -0.00018);
+      for (const id of selectedIds()) {
+        const selectedRange = shape.ranges.get(id);
+        if (selectedRange) paint(shape.faces, ...selectedRange, gl.TRIANGLES, [1, 0.74, 0.39, 1], -0.00018);
+      }
       for (const {id, color} of faceHighlights) {
         const range = shape.ranges.get(id);
         if (range) paint(shape.faces, ...range, gl.TRIANGLES, color, -0.00021);
@@ -2289,7 +2343,7 @@ export function createViewport(canvas, {
         return;
       }
       if (!addsToSelection(event)) onSketchSelect?.(null);
-      onPick?.(pick(event));
+      onPick?.(pick(event), {additive: addsToSelection(event)});
     }
   }
 
@@ -2801,7 +2855,7 @@ export function createViewport(canvas, {
       onPick?.(pick(event));
     } else if (kind === 'pick' && distance < 4) {
       if (!addsToSelection(event)) onSketchSelect?.(null);
-      if (!activeSketch()) onPick?.(pick(event));
+      if (!activeSketch()) onPick?.(pick(event), {additive: addsToSelection(event)});
     } else if (kind === 'pick' && boxSelectable()) {
       const [x, y] = viewPoint(event);
       const [sx, sy] = viewPoint({clientX: drag0.downX, clientY: drag0.downY});
@@ -2994,7 +3048,9 @@ export function createViewport(canvas, {
     }
   }
 
-  async function savePublication(view, details, requestedScale, palette, includeDetails, save) {
+  const savePublication = (...args) => withActivity('논문용 PNG를 만드는 중', () => savePublicationImage(...args), {delay: 200});
+
+  async function savePublicationImage(view, details, requestedScale, palette, includeDetails, save) {
     if (gl.isContextLost()) throw new Error('3D 보기를 다시 열고 캡처해 주세요.');
     const model = palette === 'viridis' ? publicationModel?.(palette) : null;
     const conditions = includeDetails ? (details.lines ?? []).filter(Boolean) : [];
@@ -3191,7 +3247,7 @@ export function createViewport(canvas, {
         schedule();
       }
     },
-    setSelection(faceId) {
+    setSelection(faceId) {  // An id, an array of ids, or null.
       selection = faceId;
       schedule();
     },

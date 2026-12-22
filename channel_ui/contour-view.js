@@ -1,6 +1,7 @@
+import {beginActivity} from '/activity.js';
 import {captureLength, createViewport, formatCount, formatDisplayNumber as format, niceStep, parseBinaryPayload, sectionEntry, shortRunId} from '/cad-view.js';
 
-import {MAX_PLAYBACK_SECONDS, playbackPlan} from '/contour-playback.js';
+import {MAX_PLAYBACK_SECONDS, blendPosition, blendScenes, playbackPlan} from '/contour-playback.js';
 import {encodeWebm, sweepPlan, webmAvailable} from '/contour-webm.js';
 import {setChartPublication} from '/publication-export.js';
 
@@ -404,18 +405,21 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   const slider = byId('frame-index');
   const play = byId('play-frames');
   const length = byId('playback-length');
+  const fpsInput = byId('playback-fps');
   const timingMode = byId('playback-timing');
+  const interpolate = byId('playback-interpolate');
   const details = byId('playback-details');
   const playbackStatus = byId('playback-status');
   const exportButton = byId('export-contour');
   let frames = [], timelineId = null, playback, playbackTimer, exporting;
   let saveStart = 0;
+  let changingInlet = false;  // The inlet flow changes during the run.
   let frameFields = new Set();
   const canScrub = () => frames.length > 0 && frameFields.has(field.value);
 
   function playbackMessage(message = '', warning = false) {
-    playbackStatus.hidden = !message;
-    playbackStatus.textContent = message;
+    // The line keeps its place when empty (flow.css): hiding it would resize the 3D view on every message.
+    playbackStatus.textContent = playbackStatus.title = message;
     playbackStatus.dataset.tone = warning ? 'warning' : '';
   }
 
@@ -429,7 +433,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const enabled = canScrub() && frames.length > 1;
     const plan = selectedPlan();
     slider.disabled = !enabled || !!exporting;
-    length.disabled = timingMode.disabled = !enabled || !!exporting;
+    length.disabled = timingMode.disabled = interpolate.disabled = !enabled || !!exporting;
+    if (fpsInput) fpsInput.disabled = !enabled || !!exporting;
     play.disabled = !plan || !!exporting;
     exportButton.disabled = exporting ? exporting.signal.aborted : !plan || !webmAvailable();
     exportButton.title = enabled && !webmAvailable()
@@ -437,12 +442,21 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     exportButton.textContent = exporting ? 'Cancel Export (영상 저장 취소)' : 'Download WebM (영상 저장)';
     if (plan) {
       const seconds = length.valueAsNumber;
-      const factor = seconds / plan.span;
-      const timing = plan.span > 0 && timingMode.value !== 'uniform' ? ' · 해석 ' + format(plan.span) + ' s · ' +
-        (factor >= 1 ? format(factor) + '배 느리게' : format(1 / factor) + '배 빠르게') : '';
+      if (fpsInput && document.activeElement !== fpsInput) {
+        fpsInput.value = String(Number(plan.fps.toFixed(1)));
+      }
+      const speedRatio = plan.span > 0 ? plan.span / seconds : 0;
+      const speedLabel = speedRatio > 0
+        ? (Math.abs(speedRatio - 1) <= 0.05 ? '1.0× 실시간'
+          : speedRatio < 1 ? format(speedRatio) + '× 슬로모션'
+            : format(speedRatio) + '× 배속')
+        : '';
+      const timing = plan.span > 0 ? ' · 해석 ' + format(plan.span) + ' s · ' + speedLabel : '';
       const target = Math.ceil(seconds * 24);
-      const hint = frames.length < target ? ' · 24 fps로 저장하려면 ' + formatCount(target) + '장 필요' : '';
-      details.textContent = formatCount(frames.length) + '장 저장 · ' + format(plan.fps) + ' fps' + timing + hint;
+      const hint = frames.length < target ? ' · 24 fps 권장 장면 ' + formatCount(target) + '장' : '';
+      const modeHint = timingMode.value === 'uniform' ? ' · 균등 장면' : '';
+      details.textContent = formatCount(frames.length) + '장 저장 · ' + format(plan.fps) + ' fps' + timing + modeHint +
+        (interpolate.checked ? ' · 장면 보간 켬(화면 최대 60 fps, 영상 30 fps) · 사이 그림은 해석 결과가 아닙니다' : hint);
     } else {
       details.textContent = enabled ? '재생 길이를 1~' + MAX_PLAYBACK_SECONDS + '초로 입력하세요.'
         : frames.length === 1 ? '저장 장면이 한 장입니다. 재생과 영상 저장에는 두 장 이상이 필요합니다.'
@@ -453,6 +467,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   function pause() {
     clearTimeout(playbackTimer);
     if (playback) {
+      cancelAnimationFrame(playback.raf);
       stopPrefetch();
       playbackMessage();
     }
@@ -472,11 +487,28 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     graph.append(el);
     return el;
   }
+  // Channel flows read well in mL/min; a wind tunnel would show 12 digits. From 1,000 L/min on, use the unit
+  // the inlet speed was entered in (factors as inletUnits.speed in flow.js), or m³/s for a flow-rate inlet.
+  function inletUnit(mlMin = 0) {
+    if (Math.max(mlMin, ...frames.map(frame => frame.ml_min)) < 1e6) return {unit: 'mL/min', factor: 1, speed: false};
+    const setup = captureRun?.setup ?? {};
+    const perUnit = {'m/s': 1, 'km/h': 1 / 3.6, 'cm/s': 0.01, 'mm/s': 0.001}[setup.inlet_unit ?? 'm/s'];
+    const area = setup.inlet?.area_mm2;
+    return (setup.inlet_kind ?? 'speed') === 'speed' && perUnit && area > 0
+      ? {unit: setup.inlet_unit ?? 'm/s', factor: 60 * area * perUnit, speed: true}
+      : {unit: 'm³/s', factor: 6e7, speed: false};
+  }
+  function inletText(mlMin) {
+    const {unit, factor} = inletUnit(mlMin);
+    return format(mlMin / factor) + ' ' + unit;
+  }
+
   function plotResponse() {
     graph.replaceChildren();
+    const inlet = inletUnit();
     const end = Number(frames.at(-1).time);
-    for (const [key,label,base,color] of [['ml_min','유량 (mL/min)',53,'#81ddd3'],['pressure_drop_pa','압력차 (Pa)',120,'#ffbd79']]) {
-      const values=frames.map(f=>f[key]);
+    for (const [key,label,base,color] of [['ml_min',(inlet.speed ? '입구 속도 (' : '유량 (') + inlet.unit + ')',53,'#81ddd3'],['pressure_drop_pa','압력차 (Pa)',120,'#ffbd79']]) {
+      const values=frames.map(f=>key==='ml_min' ? f[key] / inlet.factor : f[key]);
       const lo=Math.min(...values), hi=Math.max(...values);
       const y=v=>base-32*(v-lo)/(hi-lo||1);
       svg('text',{x:4,y:base-16,fill:color},label);
@@ -494,8 +526,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     svg('line',{id:'response-cursor',x1:responseRight,x2:responseRight,y1:12,y2:125,stroke:'#fff','stroke-dasharray':'3 3'});
     setChartPublication(graph, {name: 'flow-response', project: captureRun?.setup?.project_name || captureRun?.label,
       id: runId, xLabel: 'Time', xUnit: 's', xDomain: [0, end],
-      panels: [['ml_min', 'Inlet Flow', 'mL/min'], ['pressure_drop_pa', 'Pressure Drop', 'Pa']].map(([key, name, unit]) => ({
-        yLabel: name, yUnit: unit, series: [{name, points: frames.map(frame => [Number(frame.time), frame[key]]),
+      panels: [['ml_min', inlet.speed ? 'Inlet Speed' : 'Inlet Flow', inlet.unit], ['pressure_drop_pa', 'Pressure Drop', 'Pa']].map(([key, name, unit]) => ({
+        yLabel: name, yUnit: unit, series: [{name, points: frames.map(frame => [Number(frame.time), key === 'ml_min' ? frame[key] / inlet.factor : frame[key]]),
           step: key === 'ml_min' ? 'before' : null}],
       }))});
   }
@@ -518,7 +550,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       const changes = frames.flatMap((item, i) => i && Math.abs(item.ml_min - frames[i-1].ml_min) > 1e-8 ? [i] : []);
       byId('frame-marks').replaceChildren(...changes.map(i => new Option('', String(i))));
       byId('rate-transitions').textContent = changes.map(i => format(Number(frames[i-1].time)) + ' s부터 ' +
-        format(frames[i].ml_min) + ' mL/min').join(' · ');
+        inletText(frames[i].ml_min)).join(' · ');
+      changingInlet = changes.length > 0;
       byId('playback').hidden = responsePanel.hidden = false;
       syncPlayback();
       draw(false);
@@ -528,10 +561,22 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   }
 
   slider.oninput = () => { pause(); draw(false); };
-  timingMode.onchange = length.oninput = () => {
+  timingMode.onchange = interpolate.onchange = length.oninput = () => {
     if (playback) { pause(); draw(false); }
     syncPlayback();
   };
+  if (fpsInput) {
+    fpsInput.oninput = () => {
+      const fps = fpsInput.valueAsNumber;
+      if (!(fps > 0) || frames.length < 2) return;
+      const clampedFps = Math.min(30, fps);
+      const rawSec = frames.length / clampedFps;
+      const clampedSec = Math.min(MAX_PLAYBACK_SECONDS, Math.max(1, rawSec));
+      length.value = String(Number(clampedSec.toFixed(2)));
+      if (playback) { pause(); draw(false); }
+      syncPlayback();
+    };
+  }
   play.onclick = () => {
     if (exporting) return;
     if (playback) { pause(); draw(false); return; }
@@ -651,8 +696,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     byId('contour-legend-label').textContent = field.selectedOptions[0].textContent;
     const polyCount = data.binary ? data.nPolys : data.polygons.length;
     const valueList = data.binary ? data.valuesF32 : data.values;
-    const below = manual ? valueList.some(value => value < low) : data.clipped;
-    const above = manual ? valueList.some(value => value > high) : data.clipped;
+    const below = manual ? valueList.some(value => value < low) : data.clipped && data.range_minimum < data.minimum;
+    const above = manual ? valueList.some(value => value > high) : data.clipped && data.range_maximum > data.maximum;
     shown.legend = opacity > 0.001 && polyCount ? {low, high, below, above, manual: Boolean(manual)} : null;
     const scale = contourScale(data.unit, low, high);
     const sLow = low / scale.factor;
@@ -670,7 +715,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       const range = byId('contour-range');
       range.hidden = !manual && !data.clipped;
       range.textContent = manual ? '직접 입력한 범위 · 벗어난 값은 양 끝 색 · ' + whole
-        : data.clipped ? '색 범위는 셀 값의 1–99 백분위입니다. ' + whole : '';
+        : data.clipped ? (field.value === 'vorticity' || field.value === 'q' ? '색 범위는 셀 값의 1–99 백분위입니다. '
+          : '극소수 셀(0.1 %)의 극단값은 끝 색으로 표시합니다. ') + whole : '';
       colorsBar.style.background = low === high
         ? 'rgba(' + colorAt(0.5).slice(0, 3).map(component => Math.round(component * 255)).join(', ') + ', 1)'
         : gradient;
@@ -681,9 +727,10 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     return model;
   }
 
-  function sceneTime(data) {
-    return '해석 시간 ' + format(Number(data.time_directory)) + ' s' +
-      (data.frame_ml_min == null ? '' : ' · 입구 ' + format(data.frame_ml_min) + ' mL/min');
+  // short: beside the heading, where a constant inlet would only take the room of the buttons.
+  function sceneTime(data, short = false) {
+    return (short ? 't = ' : '해석 시간 ') + format(Number(data.time_directory)) + ' s' + (data.interpolated ? ' · 보간' : '') +
+      (data.frame_ml_min == null || (short && !changingInlet) ? '' : ' · 입구 ' + inletText(data.frame_ml_min));
   }
 
   function captureLegend(title, unit, {low, high, below, above, manual}, palette, physicalTitle) {
@@ -716,7 +763,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       if (setup.fluid) condition.push('유체 ' + setup.fluid.replaceAll('_', ' '));
       if (Number.isFinite(setup.temperature_c)) condition.push(format(setup.temperature_c) + ' °C');
       const phi = captureRun?.summary?.inlet_phi_m3_s;
-      if (!transient && Number.isFinite(phi)) condition.push('입구 ' + format(Math.abs(phi) * 6e7) + ' mL/min');
+      if (!transient && Number.isFinite(phi)) condition.push('입구 ' + inletText(Math.abs(phi) * 6e7));
     }
     const lines = [geometry + ' · ' + condition.join(' · '), placement + ' · ' + source, transient && sceneTime(data)];
     const scalar = shown.legend;
@@ -788,7 +835,10 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
 
   exportButton.onclick = async () => {
     if (exporting) { exporting.abort(); syncPlayback(); return; }
-    const plan = selectedPlan();
+    const saved = selectedPlan();
+    const blended = interpolate.checked;
+    const uniform = timingMode.value === 'uniform';
+    const plan = saved && blended ? interpolatedPlan(saved) : saved;
     if (!plan || !viewport || !canvas.clientWidth || !canvas.clientHeight) return;
     pause();
     clearTimeout(timer);
@@ -804,7 +854,9 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const currentAxis = axis.value;
     const title = (byId('contour-sample').hidden ? '' : '시험용 데이터 · ') + field.selectedOptions[0].textContent;
     const placement = currentAxis ? entry.label() : '유체 체적 표면';
-    const keys = plan.samples.map(contourParameters);
+    const keys = blended ? frames.map((_, index) => contourParameters(index, {binary: true}))
+      : plan.samples.map(index => contourParameters(index, {binary: true}));
+    const total = plan.samples.length;
     const controller = new AbortController();
     exporting = controller;
     const {signal} = controller;
@@ -823,29 +875,33 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       let previous;
       const blob = await encodeWebm(output, plan, async (index, slot) => {
         if (index !== previous) {
-          const data = await fetchContour(keys[slot], signal);
+          let data;
+          if (blended) {
+            const {from, to, mix} = blendPosition(frames, slot / (total - 1), uniform);
+            data = blendScenes(...await Promise.all([from, to].map(i => fetchContour(keys[i], signal, true))), mix);
+          } else data = await fetchContour(keys[slot], signal, true);
           signal.throwIfAborted();
           shown = {data, axis: currentAxis, wireframe, ports};
           paint();
           viewport.setFocus('domain');
-          byId('frame-time').textContent = sceneTime(data);
+          byId('frame-time').textContent = sceneTime(data, true);
           captureScene(context, data, title, placement);
           previous = index;
         }
-        if (slot % 5 === 0 || slot + 1 === keys.length) {
-          playbackMessage('영상 저장 중 · ' + (slot + 1) + ' / ' + keys.length + '장');
+        if (slot % 5 === 0 || slot + 1 === total) {
+          playbackMessage('영상 저장 중 · ' + (slot + 1) + ' / ' + total + '장');
         }
       }, signal);
       signal.throwIfAborted();
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'FlowForm-' + id + '-' + exportField + '.webm';
+      link.download = 'FlowForm-' + id + '-' + exportField + (blended ? '-interpolated' : '') + '.webm';
       document.body.append(link);
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      playbackMessage('영상 다운로드 · ' + keys.length + '장 · ' + format(plan.fps) + ' fps');
+      playbackMessage('영상 다운로드 · ' + total + '장 · ' + format(plan.fps) + ' fps' + (blended ? ' · 보간 장면 포함' : ''));
     } catch (error) {
       if (runId === id) playbackMessage(signal.aborted ? '영상 저장을 취소했습니다.'
         : '영상을 저장하지 못했습니다. ' + error.message, !signal.aborted);
@@ -935,11 +991,11 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   function contourParameters(index, {omitVectors = false, binary = false, fractionOverride = null, draft = false} = {}) {
     const parameters = new URLSearchParams({field: field.value});
     if (canScrub()) parameters.set('time', frames[index].time);
+    if (binary) parameters.set('format', 'bin');
     if (axis.value) {
       parameters.set('axis', axis.value);
       parameters.set('fraction', fractionOverride ?? selectedFraction());
       if (!omitVectors && vectorsToggle?.checked) parameters.set('vectors', vectorDensity?.value || 'medium');
-      if (binary) parameters.set('format', 'bin');
       if (draft) parameters.set('draft', '1');
     }
     return runId + '/contour?' + parameters;
@@ -967,7 +1023,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       while (cursor < keys.length && !controller.signal.aborted) {
         const key = keys[cursor++];
         try {
-          await fetchContour(key, controller.signal, true);
+          await fetchContour(key, controller.signal, true, true);
         } catch {
           if (controller.signal.aborted) return;
         }
@@ -976,9 +1032,26 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     await Promise.all([worker(), worker()]);
   }
 
-  async function requestContourPayload(key, signal, binary) {
+  // Saved times of one view have the same polygons: keep one copy, so a whole playback fits in the cache.
+  const sharedGeometries = [];  // The last few views, newest first.
+  const sameArray = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
+
+  function shareGeometry(data) {
+    const known = sharedGeometries.find(other => sameArray(other.polyOffsets, data.polyOffsets)
+      && sameArray(other.polyIndices, data.polyIndices) && sameArray(other.pointsF32, data.pointsF32));
+    if (known) {
+      return {...data, pointsF32: known.pointsF32, polyOffsets: known.polyOffsets, polyIndices: known.polyIndices,
+        valuesF32: data.valuesF32.slice(), sharesGeometry: true};
+    }
+    sharedGeometries.unshift(data);
+    sharedGeometries.length = Math.min(4, sharedGeometries.length);
+    return data;
+  }
+
+  // quiet: fetched ahead of time, so the activity bar does not blink for every scene.
+  async function requestContourPayload(key, signal, binary, quiet) {
     if (!binary) return request('/api/flow/runs/' + key, undefined, signal);
-    const response = await fetch('/api/flow/runs/' + key, {signal});
+    const response = await fetch('/api/flow/runs/' + key, quiet ? {signal, activity: false} : {signal});
     if (!response.ok) {
       let message = '컨투어 결과를 읽을 수 없습니다.';
       try {
@@ -999,10 +1072,10 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const polyIndices = new Uint32Array(buffer, off, nIndices);
     off += polyIndices.byteLength;
     const valuesF32 = new Float32Array(buffer, off, nPolys);
-    return {...meta, binary: true, nPoints: nPts, nPolys, pointsF32, polyOffsets, polyIndices, valuesF32};
+    return shareGeometry({...meta, binary: true, nPoints: nPts, nPolys, pointsF32, polyOffsets, polyIndices, valuesF32});
   }
 
-  function fetchContour(key, signal, binary = false) {
+  function fetchContour(key, signal, binary = false, quiet = false) {
     if (contourCache.has(key)) {
       const entry = contourCache.get(key);
       contourCache.delete(key);  // Most recently used last.
@@ -1013,7 +1086,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     if (current && !current.signal.aborted) return current.promise;
     // Cache immutable saved frames and completed runs; live running frames change.
     const cacheable = key.includes('time=') || !liveRun;
-    const promise = requestContourPayload(key, signal, binary).then(data => {
+    const promise = requestContourPayload(key, signal, binary, quiet).then(data => {
       if (!cacheable || signal.aborted) return data;
       const bytes = frameBytes(data);
       if (bytes > CACHE_BYTES) return data;
@@ -1035,6 +1108,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   function frameBytes(data) {
     // Approximate JS arrays and coordinates, including the small outer arrays.
     const vecBytes = data.vectors ? data.vectors.origins_mm.length * 144 : 0;
+    if (data.sharesGeometry) return 1024 + vecBytes + data.valuesF32.byteLength;
     if (data.binary) {
       return 1024 + vecBytes + data.pointsF32.byteLength + data.polyOffsets.byteLength +
         data.polyIndices.byteLength + data.valuesF32.byteLength;
@@ -1043,27 +1117,94 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       data.polygons.reduce((sum, nodes) => sum + nodes.length * 8, 0);
   }
 
+  // One video frame per 1/30 s, whatever the number of saved scenes.
+  function interpolatedPlan({stepMs, samples, span}) {
+    const seconds = stepMs * samples.length / 1000;
+    const count = Math.max(2, Math.round(seconds * 30));
+    return {samples: Array.from({length: count}, (_, slot) => slot), stepMs: seconds * 1000 / count, fps: count / seconds, span};
+  }
+
+  // Draws as often as the screen allows; the clock, not the frame count, decides what is shown.
+  async function playInterpolated(session) {
+    const uniform = timingMode.value === 'uniform';
+    const seconds = session.plan.stepMs * session.plan.samples.length / 1000;
+    const start = Number(frames[0].time), span = Number(frames.at(-1).time) - start;
+    const begin = uniform ? +slider.value / (frames.length - 1) : (Number(frames[+slider.value].time) - start) / span;
+    const signal = prefetchController.signal;
+    const scene = index => fetchContour(contourParameters(index, {binary: true}), signal, true, true);
+    const currentAxis = axis.value;
+    try {
+      const [wireframe, ports] = await Promise.all([currentAxis ? wireframeForRun(runId) : null, portsForRun(runId, gdl)]);
+      let clock = performance.now();
+      const tick = async () => {
+        try {
+          const position = begin + (performance.now() - clock) / 1000 / seconds;
+          const {from, to, mix} = blendPosition(frames, position, uniform);
+          const asked = performance.now();
+          const [a, b] = await Promise.all([scene(from), scene(to)]);
+          if (playback !== session) return;
+          const waited = performance.now() - asked;
+          if (waited > 50) clock += waited;  // Buffering stops the clock instead of skipping scenes.
+          for (let next = to + 1; next <= Math.min(to + LOOKAHEAD, frames.length - 1); next++) scene(next).catch(() => {});
+          slider.value = mix < 0.5 ? from : to;
+          if (position >= 1) { pause(); draw(false); return; }
+          const data = blendScenes(a, b, mix);
+          bounds = data.bounds_mm;
+          shown = {data, axis: currentAxis, wireframe, ports, fieldKey: field.value, fieldTitle: field.selectedOptions[0].textContent};
+          paint();
+          viewport.setFocus('domain');
+          const x = responseX(data.time_directory), cursor = byId('response-cursor');
+          cursor.setAttribute('x1', x); cursor.setAttribute('x2', x);
+          byId('frame-time').textContent = sceneTime(data, true);
+          session.raf = requestAnimationFrame(tick);
+        } catch (error) { fail(error); }
+      };
+      if (playback === session) await tick();
+    } catch (error) { fail(error); }
+    function fail(error) {
+      if (playback !== session || error.name === 'AbortError') return;
+      pause();
+      playbackMessage(error.message, true);
+    }
+  }
+
   async function startPlayback(plan) {
     const startingIndex = +slider.value < frames.length - 1 ? +slider.value : 0;
     const firstSlot = plan.samples.findIndex(index => index >= startingIndex);
-    const session = {plan, slot: firstSlot, firstSlot, start: null};
+    const session = {plan, slot: firstSlot, firstSlot, start: null, blended: interpolate.checked};
     playback = session;
     play.textContent = '일시정지';
     const signal = prefetchController.signal;
-    const indices = [...new Set(plan.samples.slice(firstSlot))];
-    const keys = indices.map(contourParameters);
+    const indices = session.blended ? frames.map((_, index) => index).slice(startingIndex)
+      : [...new Set(plan.samples.slice(firstSlot))];
+    // The same request as draw(), or the frames prepared here would never be used.
+    const keys = indices.map(index => contourParameters(index, {binary: true}));
+    let preparing = null;
     try {
       if (keys.some(key => !contourCache.has(key))) {
         playbackMessage('재생 장면을 준비하는 중…');
-        const first = await fetchContour(keys[0], signal);
+        preparing = beginActivity('재생 장면을 준비하는 중');
+        preparing.progress(0);
+        const first = await fetchContour(keys[0], signal, true, true);
         signal.throwIfAborted();
-        const total = frameBytes(first) * keys.length <= CACHE_BYTES * 0.8 ? keys.length : LOOKAHEAD;
+        // The mesh is counted once: later frames reuse it (shareGeometry).
+        const total = frameBytes(first) + (first.vectors ? frameBytes(first) : first.valuesF32.byteLength + 1024) * keys.length <= CACHE_BYTES * 0.8 ? keys.length : LOOKAHEAD;
         for (let at = 1; at < Math.min(total, keys.length); at += LOOKAHEAD) {
           signal.throwIfAborted();
-          await Promise.all(keys.slice(at, Math.min(at + LOOKAHEAD, total)).map(key => fetchContour(key, signal)));
+          await Promise.all(keys.slice(at, Math.min(at + LOOKAHEAD, total)).map(key => fetchContour(key, signal, true, true)));
+          if (playback !== session) return;
+          preparing.progress(Math.min(at + LOOKAHEAD, total) / total);
+          playbackMessage('재생 장면을 준비하는 중 · ' + Math.round(Math.min(at + LOOKAHEAD, total) / total * 100) + '%');
         }
       }
       if (playback !== session) return;
+      if (session.blended) {
+        slider.value = startingIndex;
+        thumbnailButton.disabled = true;  // Thumbnails show a saved scene.
+        playbackMessage('보간 장면 포함(보기용) · 일시정지하면 저장된 장면 표시');
+        playInterpolated(session);
+        return;
+      }
       playbackMessage();
       slider.value = plan.samples[firstSlot];
       draw(false);
@@ -1071,10 +1212,13 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       if (playback !== session) return;
       pause();
       playbackMessage(error.message, true);
+    } finally {
+      preparing?.end();
     }
   }
 
   function schedulePlayback(session, started) {
+    if (session.blended) return;  // playInterpolated() keeps its own clock.
     const {plan, slot, firstSlot} = session;
     const now = performance.now();
     if (session.start === null) session.start = now;
@@ -1111,7 +1255,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     requestInFlight = controller;
     const started = performance.now();
     const currentAxis = axis.value;
-    const useBinary = Boolean(currentAxis);
+    const useBinary = true;
     const index = +slider.value;
     if (canScrub()) {
       slider.setAttribute('aria-valuetext', format(Number(frames[index].time)) + ' s');
@@ -1120,8 +1264,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const key = contourParameters(index, {omitVectors: interactive, binary: useBinary, draft: draftMode});
     const buffered = contourCache.has(key);
     if (!buffered && !interactive) {
-      if (session) playbackMessage('다음 장면을 불러오는 중…');
-      else status.textContent = '컨투어 불러오는 중';
+      if (!session) status.textContent = '컨투어 불러오는 중';
     }
     const signal = session ? prefetchController.signal : controller.signal;
     try {
@@ -1133,7 +1276,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       if (controller.signal.aborted || (session && playback !== session)) return;
       if (session) {
         const ahead = [...new Set(session.plan.samples.slice(session.slot + 1))].filter(next => next !== index);
-        for (const next of ahead.slice(0, LOOKAHEAD)) fetchContour(contourParameters(next, {binary: useBinary}), signal, useBinary).catch(() => {});
+        for (const next of ahead.slice(0, LOOKAHEAD)) fetchContour(contourParameters(next, {binary: useBinary}), signal, useBinary, true).catch(() => {});
       }
       if(frames.length) {
         const cursor = byId('response-cursor');
@@ -1143,7 +1286,15 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       bounds = data.bounds_mm;
       updatePosition();
       shown = {data, axis: currentAxis, wireframe, ports, fieldKey: field.value, fieldTitle: field.selectedOptions[0].textContent};
-      const model = paint();
+      let drawing = null;
+      if (!interactive && !session && data.count > 150000) {
+        // Drawing a big contour blocks the page: show the bar first, since a timer could not fire then.
+        drawing = beginActivity('컨투어를 화면에 그리는 중');
+        drawing.now();
+        await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve)));
+      }
+      let model;
+      try { model = paint(); } finally { drawing?.end(); }
       if (model.domain || model.wireframe) {
         viewport.setFocus('domain');
         if (resetView) {
@@ -1156,7 +1307,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       const title = field.selectedOptions[0].textContent;
       const placement = currentAxis ? entry.label() : '유체 체적 표면';
       canvas.setAttribute('aria-label', title + ' 컨투어 · ' + placement);
-      byId('frame-time').textContent = transient ? sceneTime(data) : '';
+      byId('frame-time').textContent = transient ? sceneTime(data, true) : '';
       const description = model.domain
         ? (currentAxis ? '단면의 셀 중심값' : '표면의 경계면 값') + ' · ' + formatCount(data.count) + '개'
         : '선택한 위치를 지나는 메쉬 셀이 없습니다.';

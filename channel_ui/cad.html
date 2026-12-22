@@ -15,6 +15,7 @@
   <header class="studio-head">
     <a class="studio-brand" href="/cad" aria-label="FlowForm CAD"><img class="studio-mark" src="/flowform.svg" width="29" height="29" alt="">FlowForm</a>
     <nav aria-label="작업공간"><a href="/cad" aria-current="page">3D CAD</a><a href="/flow">OpenFOAM CFD</a></nav>
+    <span class="status-pill" id="cad-file" role="status">새 문서</span>
     <span class="status-pill" id="cad-save" role="status">새 문서</span>
     <span class="status-pill" id="cad-status" role="status">커널 확인 중</span>
   </header>
@@ -25,9 +26,10 @@
       <button type="button" id="new-project" title="새 프로젝트">새 모델</button>
       <button type="button" id="import-step" title="STEP 솔리드 가져오기">STEP 가져오기</button>
       <button type="button" id="open-project" title="저장한 작업 파일 열기">열기</button>
-      <button type="button" id="save-project" title="편집 이력이 포함된 CAD 작업 파일 저장">저장</button>
+      <button type="button" id="save-project" title="편집 이력이 포함된 CAD 작업 파일 저장 (Ctrl+S)">저장</button>
+      <button type="button" id="save-project-as" title="작업 파일을 다른 이름·위치로 저장 (Ctrl+Shift+S)" hidden>다른 이름으로 저장</button>
       <input type="file" id="step-file" accept=".step,.stp" hidden>
-      <input type="file" id="project-file" accept=".json" hidden>
+      <input type="file" id="project-file" accept=".flowform,.json" hidden>
     </div>
     <div class="tool-group" aria-label="스케치 평면">
       <span class="ribbon-label">작업 모드</span>
@@ -97,6 +99,7 @@
         <summary>STEP 내보내기</summary>
         <button type="button" id="export-part">부품 STEP</button>
         <button type="button" id="export-domain">유체 체적 STEP</button>
+        <button type="button" id="overwrite-step" title="가져온 원본 STEP을 지금 부품 형상으로 교체 (원본은 .bak로 보관)" hidden>원본 STEP 덮어쓰기</button>
       </details>
     </aside>
 
@@ -171,7 +174,7 @@
           </div>
         </div>
       </div>
-      <div class="scene-footer"><span id="face-info">선택된 면 없음</span><span id="scene-job" role="status" hidden>형상 계산 중…</span></div>
+      <div class="scene-footer"><span id="face-info">선택된 면 없음</span><span id="scene-job" role="status" hidden>작업 중…</span></div>
     </section>
 
     <aside class="pane inspector" aria-labelledby="sketch-inspector-heading">
