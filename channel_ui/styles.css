@@ -154,7 +154,7 @@ legend { padding: 0; margin-bottom: 8px; color: var(--muted); font-size: .84rem;
   font-size: .9rem;
   font-weight: 700;
 }
-.primary:hover:enabled { background: #b2d4ff; }
+.primary:hover:enabled { background: var(--primary-hover, #b2d4ff); }
 
 .history { list-style: none; margin: 10px 0 0; padding: 0; max-height: 23rem; overflow-y: auto; }
 .history:empty { display: none; }
@@ -209,7 +209,7 @@ legend { padding: 0; margin-bottom: 8px; color: var(--muted); font-size: .84rem;
 .steps li[data-state="error"] small { color: var(--danger); }
 
 .notice { padding: 10px 12px; border-radius: 7px; font-size: .88rem; line-height: 1.5; overflow-wrap: anywhere; }
-.notice.error { background: var(--danger-bg); color: var(--danger); border: 1px solid #87505b; }
+.notice.error { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-line, #87505b); }
 #request-error { margin-bottom: 14px; }
 #run-error { margin-top: 13px; }
 .log-panel { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }

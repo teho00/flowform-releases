@@ -519,6 +519,10 @@ def parse_conditions(body):
         if body["flow_model"] not in FLOW_MODELS:
             raise ValueError("유동 모델은 Laminar(층류) 또는 k-ω SST(난류)를 선택하세요.")
         setup["flow_model"] = body["flow_model"]
+    if "convection_scheme" in body:
+        if body["convection_scheme"] not in CONVECTION_SCHEMES:
+            raise ValueError("대류항 기법은 upwind(1차) 또는 linearUpwind(2차)를 선택하세요.")
+        setup["convection_scheme"] = body["convection_scheme"]
     for key, label, minimum in (
         ("temperature_c", "기준 온도 (°C)", -273.149),
         ("reference_pressure_kpa", "기준 절대압 (kPa)", 1e-9),
@@ -595,6 +599,12 @@ def parse_conditions(body):
             setup["video_fps"] = video_fps
         if body.get("save_vorticity"):
             setup["save_vorticity"] = True
+        if "max_courant" in body and body["max_courant"] is not None:
+            if fixed_steps:
+                raise ValueError("최대 쿠랑 수(Max Courant)는 자동(Adaptive) 시간 간격 방식에서만 지정할 수 있습니다.")
+            setup["max_courant"] = number(body, "max_courant", "최대 쿠랑 수 (maxCo)", minimum=0.1, maximum=2.0)
+        if body.get("init_from_steady") is True:
+            setup["init_from_steady"] = True
         if body.get("save_interval_s") is not None:
             interval = number(body,"save_interval_s","결과 저장 간격 (s)",minimum=1e-9,maximum=end)
             span = end - (first_step * step if fixed_steps and start else start)
@@ -950,7 +960,7 @@ def apply_conditions(saved, changes):
     if "step_count" not in changes and "time_step_s" not in changes and "requested_step_count" in saved:
         conditions["step_count"] = saved["requested_step_count"]
     setup = parse_conditions(conditions)
-    transient_keys = ("live", "flow_schedule", "probe_points_mm", "save_start_s", "save_interval_s", "save_count", "video_seconds", "video_fps", "save_vorticity", "step_count", "requested_step_count", "time_step_mode")
+    transient_keys = ("live", "flow_schedule", "probe_points_mm", "save_start_s", "save_interval_s", "save_count", "video_seconds", "video_fps", "save_vorticity", "step_count", "requested_step_count", "time_step_mode", "max_courant", "init_from_steady")
     result = {**{k: v for k, v in saved.items() if k not in (*transient_keys, "refinement_group", "flow_sweep_group")}, **setup, "mesh_only": False}
     check_gdl(result)
     return result
@@ -978,10 +988,15 @@ def parse_flow_sweep(values):
 LAMINAR_RE, TURBULENT_RE = 2000, 4000
 # Runs saved without flow_model were solved laminar.
 FLOW_MODELS = ("laminar", "kOmegaSST")
+CONVECTION_SCHEMES = ("upwind", "linearUpwind")
 
 
 def flow_model(setup):
     return setup.get("flow_model", "laminar")
+
+
+def convection_scheme(setup):
+    return setup.get("convection_scheme", "upwind")
 
 
 def recommended_flow_model(re_value):

@@ -19,7 +19,7 @@ const REFRESH_MS = 3000;
 const COMPARE_COLORS = ['#ffbd79', '#c5a6ff', '#f788a4'];
 const titleOf = record => (record.label || record.setup.project_name || '유동해석') + ' · ' + record.id.slice(-6);
 
-export function createTimeHistory(request, {onStartChange, opensOnDrag, initialStart} = {}) {
+export function createTimeHistory(request, {onStartChange, opensOnDrag} = {}) {
   const panel = byId('results-trace');
   const signal = byId('trace-signal');
   const start = byId('trace-start');
@@ -39,8 +39,12 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
   const compareNote = byId('trace-compare-note');
   const response = byId('trace-response');
   let candidates = new Map(), selected = new Map(), compared = new Map(), comparisonVersion = 0;
-  let xDomain = [0, 1], shownRange = null;
+  let xDomain = [0, 1];
   let run = null, data = null, loadedKey = '', lastFetch = 0, timer, pending = false, queued = false, probeKey = '';
+
+  // Empty: the server finds where the start-up ends (cfd_case.averaging_start).
+  const chosenStart = () => Number.isFinite(start.valueAsNumber) ? Math.max(0, start.valueAsNumber) : null;
+  const shownStart = () => chosenStart() ?? data?.analysis?.start_s ?? 0;
 
   function units() {
     return Object.fromEntries([...BASE_SIGNALS, ...FORCE_SIGNALS, ...PROBE_PARTS].map(([key, , unit]) => [key, unit]));
@@ -90,7 +94,7 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
     if (!data?.time?.length) { setChartPublication(plot, null); return; }
     const primaryOffset = changeOffset(data) ?? 0;
     const end = data.end_s || data.time.at(-1) || 1;
-    const from = Math.max(0, Math.min(end, Number(start.value) || 0));
+    const from = Math.max(0, Math.min(end, shownStart()));
     const cutoff = from - primaryOffset;
     const traces = [{series: data, offset: primaryOffset, name: titleOf(run)}];
     if (!compare.hidden) {
@@ -117,11 +121,12 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
     if (!finite.length) { setChartPublication(plot, null); return; }
     let lo = Math.min(...finite), hi = Math.max(...finite);
     if (hi === lo) { const pad = Math.abs(hi) * 0.01 || 1; lo -= pad; hi += pad; }
-    // Another signal has another scale: the lock then takes the range it opens with.
+    // Another signal has another scale: the lock then takes the range it opens with,
+    // once every compared run has answered for that signal.
+    const waiting = !compare.hidden && [...selected.keys()].some(id => compared.get(id)?.signal !== data.signal);
     if (!lock.checked) locked = null;
     else if (locked?.signal === data.signal) ({lo, hi} = locked);
-    else locked = {signal: data.signal, lo, hi};
-    shownRange = {lo, hi};
+    else if (!waiting) locked = {signal: data.signal, lo, hi};
     const x = t => LEFT + (RIGHT - LEFT) * (t - minTime) / (xDomain[1] - minTime);
     const y = v => Math.max(TOP - 4, Math.min(BOTTOM + 4, BOTTOM - (BOTTOM - TOP) * (v - lo) / (hi - lo)));
     if (from > 0) svg('rect', {x: x(-primaryOffset), y: TOP,
@@ -148,7 +153,8 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
     if (minTime < 0) svg('text', {x: x(0), y: BOTTOM + 18, 'text-anchor': 'middle'}, '변경 0 s');
     else if (from > 0) svg('text', {x: x(cutoff), y: BOTTOM + 18, 'text-anchor': 'middle'}, format(from, 's'));
     svg('text', {x: RIGHT, y: BOTTOM + 18, 'text-anchor': 'end'}, format(xDomain[1], 's'));
-    const signalName = signal.selectedOptions[0]?.textContent || data.signal;
+    // By value: the picker may already name a signal that is still loading.
+    const signalName = [...signal.options].find(o => o.value === data.signal)?.textContent || data.signal;
     const series = traces.map(({series, offset, name}) => ({name,
       points: series.time.map((t, i) => [t - offset, series.values[i]])}));
     if (Number.isFinite(mean)) series.push({name: 'Mean', points: [[cutoff, mean], [end - primaryOffset, mean]]});
@@ -268,13 +274,14 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
 
   function showAnalysis() {
     const result = data?.analysis;
+    start.placeholder = result?.avg_auto ? '자동 ' + format(result.start_s) : '자동';
     const unit = data && unitOf(data.signal);
     lengthField.hidden = !result?.frequency_hz;  // Only the Strouhal number needs it.
     if (!result) {
       readouts.replaceChildren();
       note.textContent = data?.missing === data?.steps && data?.steps
         ? '이 점은 유체 영역 밖(고체 안)이라 값이 없습니다. 좌표를 유체 안으로 옮겨 다시 해석하세요.'
-        : '분석 시작 시각 뒤에 기록이 3스텝 이상 있어야 분석합니다.';
+        : '분석 시작 시각 뒤에 기록이 3스텝 이상 있어야 분석합니다. 더 앞선 시각을 넣거나 칸을 비워 자동으로 두세요.';
       return;
     }
     const speed = run?.setup?.inlet_speed_m_s;
@@ -291,7 +298,7 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
     }
     readouts.replaceChildren(...items.map(([term, value]) => description(term, value)));
     const window = format(result.start_s) + '~' + format(result.end_s) + ' s, ' + result.samples.toLocaleString('ko-KR') + '개 기록';
-    note.textContent = '분석 구간 ' + window + '. '
+    note.textContent = (result.avg_auto ? '자동 분석 구간 ' : '분석 구간 ') + window + '. '
       + (result.frequency_hz ? 'U는 설정한 입구 평균 속도 ' + format(speed, 'm/s') + '입니다.'
         : '정상 상태이거나, 구간 안에 2주기 미만이거나, 한 주파수가 두드러지지 않습니다.')
       + (data.missing ? ' 값이 없는 스텝 ' + data.missing.toLocaleString('ko-KR') + '개는 빼고 계산했습니다.' : '');
@@ -308,7 +315,7 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
     lastFetch = Date.now();
     let again = false;
     try {
-      const query = new URLSearchParams({signal: signal.value || 'pressure_drop_pa', start: String(Number(start.value) || 0)});
+      const query = new URLSearchParams({signal: signal.value || 'pressure_drop_pa', start: String(chosenStart() ?? 'auto')});
       const result = await request('/api/flow/runs/' + id + '/history?' + query);
       if (run?.id !== id) return;
       loadedKey = key;
@@ -316,6 +323,7 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
         data = null;
         plot.replaceChildren();
         readouts.replaceChildren();
+        lengthField.hidden = true;
         steps.textContent = '';
         showResponses();
         loadComparisons();
@@ -343,11 +351,11 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
   signal.onchange = () => load(true);
   start.onchange = () => {
     load(true);
-    if (run) onStartChange?.(run, Number(start.value) || 0);
+    if (run) onStartChange?.(run, chosenStart());
   };
   length.oninput = showAnalysis;
   lock.onchange = () => {
-    if (lock.checked && shownRange) locked = {signal: data.signal, ...shownRange};
+    locked = null;
     draw();
   };
   plot.onclick = (event) => {
@@ -358,7 +366,7 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
     if (point.x < LEFT || point.x > RIGHT || !(time >= 0 && time <= data.end_s)) return;
     start.value = Number(time.toPrecision(3));
     load(true);
-    if (run) onStartChange?.(run, Number(start.value) || 0);
+    if (run) onStartChange?.(run, chosenStart());
   };
 
   return {
@@ -390,11 +398,12 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag, initialS
       }
       if (!transient) { run = null; data = null; return; }
       if (changed) {
-        data = null; loadedKey = ''; probeKey = ''; locked = shownRange = null;
+        data = null; loadedKey = ''; probeKey = ''; locked = null;
         lengthField.hidden = true;
         plot.replaceChildren(); setChartPublication(plot, null);
         readouts.replaceChildren(); note.textContent = ''; steps.textContent = '';
-        start.value = initialStart?.(next) ?? 0;
+        start.value = '';
+        start.placeholder = '자동';
       }
       run = next;
       load(changed || statusChanged);

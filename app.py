@@ -503,6 +503,14 @@ def fit_overhead(points):
 HISTORY_PLOT_POINTS = 2000
 
 
+def stored_aerodynamics(case):
+    try:
+        summary = json.loads((case / "analysis" / "summary.json").read_text(encoding="utf-8"))
+        return summary.get("aerodynamics") or {}
+    except (OSError, ValueError):
+        return {}
+
+
 def history_signal(history, key):
     """Values of one signal of cfd_case.transient_history: pressure_drop_pa,
     ml_min, drag_n, lift_n or probe<N>.<p_pa|ux|uy|uz|speed>; None when there is no such signal."""
@@ -884,7 +892,8 @@ class FlowRuns(Runs):
         keys = ("mode", "fluid", "rho", "mu", "inlet", "outlet", "outlet_pressure_pa", "gdl",
                 "slip_faces", "freestream_faces", "moving_ground_faces", "ground_speed_m_s",
                 "curvature_refinement", "surface_refinement_target", "refinement_box", "cad_revision")
-        data = [flow_setup.flow_model(setup), setup.get("outlet_mode", "target"), *(setup.get(k) for k in keys)]
+        data = [flow_setup.flow_model(setup), flow_setup.convection_scheme(setup),
+                setup.get("outlet_mode", "target"), *(setup.get(k) for k in keys)]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
     @staticmethod
@@ -1618,6 +1627,10 @@ class FlowRuns(Runs):
         if mesh_meta.get("has_body") and not setup.get("has_body"):
             setup["has_body"] = True
             cfd_case.prepare(case, setup)
+        if source_id and setup.get("init_from_steady"):
+            copied = cfd_case.copy_initial_fields(self.directory / source_id / "case", case, setup)
+            with log.open("a", encoding="utf-8") as out:
+                out.write(f"정상 실행 {source_id}에서 초기장 복사: {', '.join(copied)}\n")
         self.archive_case(case)
 
     def mesh_progress_updater(self, run, stage, snappy=False, has_layers=True):
@@ -1728,7 +1741,13 @@ class FlowRuns(Runs):
             raise ValueError(f"관찰 점 {', '.join(map(str, outside))}이(가) 메쉬 범위 밖입니다. "
                              "x, y, z를 " + ", ".join(f"{a:.3g}~{b:.3g}" for a, b in zip(low, high)) + " mm 안으로 입력하세요.")
         processes =flow_setup.solver_processes(setup, cells, env.get("solver_cores"))
-        settings = {"profile": cfd_case.SOLVER_PROFILE, "processes": processes}
+        settings = {
+            "profile": cfd_case.SOLVER_PROFILE,
+            "processes": processes,
+            "convection_scheme": flow_setup.convection_scheme(setup),
+        }
+        if setup["mode"] == "transient" and setup.get("max_courant") is not None:
+            settings["max_courant"] = setup["max_courant"]
         if tuned:
             settings.update(max_non_orthogonality_deg=tuned[0], non_orthogonal_correctors=tuned[1])
         self.update(run, solver_settings=settings)
@@ -1770,9 +1789,25 @@ class FlowRuns(Runs):
                                 dp_hist = cfd_case.pressure_drop_history(work_dir, setup["rho"])
                             except OSError:
                                 dp_hist = {}
+                            external = cfd_case.external_flow(setup)
+                            drag_hist = lift_hist = None
+                            if external and prev_step in dp_hist:
+                                axes = cfd_case.aero_axes(setup)
+                                if axes:
+                                    try:
+                                        f_series = [row for row in cfd_case.read_body_force_series(work_dir)
+                                                    if row[0] <= prev_step]
+                                    except OSError:
+                                        f_series = []
+                                    d_dir, l_dir = axes["drag_dir"], axes["lift_dir"]
+                                    drag_hist = [math.fsum((a + b) * c for a, b, c in zip(fp, fv, d_dir))
+                                                 for _, fp, fv in f_series]
+                                    lift_hist = [math.fsum((a + b) * c for a, b, c in zip(fp, fv, l_dir))
+                                                 for _, fp, fv in f_series]
                             hit = cfd_case.should_early_stop(
                                 early_state["recent"], {i: v for i, v in dp_hist.items() if i <= prev_step},
-                                flow_setup.flow_model(setup)) if prev_step in dp_hist else None
+                                flow_setup.flow_model(setup), external=external,
+                                drag_history=drag_hist, lift_history=lift_hist) if prev_step in dp_hist else None
                             if hit:
                                 early_state["done"] = True
                                 cfd_case.write_json(case / "early_converged.json", {**hit, "residuals": early_state["recent"]})
@@ -2237,12 +2272,13 @@ class Handler(BaseHTTPRequestHandler):
     def send_time_history(self, store, run, query):
         """One signal of a transient run's every-step history (cfd_case.transient_history),
         thinned for the plot, with its oscillation analysis over the full data from
-        `start` (s). Works while the run is still going."""
+        `start` (s), or from the automatic averaging start (start=auto). Works while the run is still going."""
         try:
             params = parse_qs(query, max_num_fields=3)
             key = params.get("signal", ["pressure_drop_pa"])[0]
-            start = float(params.get("start", ["0"])[0])
-            if not math.isfinite(start):
+            raw_start = params.get("start", ["0"])[0]
+            start = None if raw_start == "auto" else float(raw_start)
+            if start is not None and not math.isfinite(start):
                 raise ValueError
         except ValueError:
             self.send_json({"error": "분석 시작 시각을 숫자로 입력하세요."}, 400)
@@ -2265,6 +2301,21 @@ class Handler(BaseHTTPRequestHandler):
         times = history["time"]
         indices = thin_indices(values, HISTORY_PLOT_POINTS)
         changes = cfd_case.inlet_changes(run["setup"].get("flow_schedule", []), run.get("inlet_history", []))
+        auto = start is None
+        body = history.get("has_forces") and cfd_case.external_flow(run["setup"])
+        # Stored when the run ends; until then only the length of the window goes unchecked.
+        area = stored_aerodynamics(case).get("frontal_area_m2") if body else None
+        passage = cfd_case.body_passage_time(run["setup"], area)
+        if auto:
+            # Every signal shares the window of the headline value: drag around a body, else pressure drop.
+            basis = history["drag_n"] if body else history["pressure_drop_pa"]
+            start = cfd_case.averaging_start(times, basis, max((t for t, _ in changes), default=0.0), passage)
+            if start is None:
+                start = 0.5 * times[-1]
+        analysis = cfd_case.oscillation(times, values, start)
+        if analysis is not None:
+            window = [(t, v) for t, v in zip(times, values) if t >= start]
+            analysis.update(cfd_case.averaging_check(*zip(*window), passage), avg_auto=auto)
         responses = (cfd_case.step_responses(times, history["pressure_drop_pa"], changes)
                      if run["status"] == "complete" else [])
         self.send_json({
@@ -2275,7 +2326,7 @@ class Handler(BaseHTTPRequestHandler):
             "lift_axis": history.get("lift_axis"),
             "missing": sum(1 for v in values if v is None or not math.isfinite(v)),
             "time": [times[i] for i in indices], "values": [plain(values[i]) for i in indices],
-            "analysis": cfd_case.oscillation(times, values, start),
+            "analysis": analysis,
             "responses": responses,
         })
 
@@ -2283,8 +2334,8 @@ class Handler(BaseHTTPRequestHandler):
         """Recompute body aerodynamics from a requested start time (s) for transient runs."""
         try:
             params = parse_qs(query, max_num_fields=3)
-            raw_start = params.get("start", [None])[0]
-            start = None if raw_start in (None, "") else float(raw_start)
+            raw_start = params.get("start", ["auto"])[0]
+            start = None if raw_start in ("", "auto") else float(raw_start)
             if start is not None and not math.isfinite(start):
                 raise ValueError
         except ValueError:
@@ -2292,7 +2343,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         case = store.directory / run["id"] / "case"
         try:
-            aero = cfd_case.aerodynamics(case, run["setup"], start=start)
+            aero = cfd_case.aerodynamics(case, run["setup"], start=start, known=stored_aerodynamics(case))
         except (OSError, ValueError) as error:
             self.send_json({"error": str(error)}, 422)
             return
@@ -2888,6 +2939,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             setup = flow_setup.apply_conditions(source["setup"], changes)
             setup["_estimate"] = changes.get("_estimate")
+            if setup.get("init_from_steady"):
+                if (setup["mode"] != "transient" or source["status"] != "complete"
+                        or source.get("mesh_only") or source["setup"].get("mode") != "steady"):
+                    raise ValueError("정상 결과 초기화는 완료된 정상 해석에서 비정상 해석을 실행할 때만 사용할 수 있습니다.")
+                cfd_case.latest_time(store.directory / source["id"] / "case")
         except ValueError as error:
             self.send_json({"error": str(error)}, 400)
             return

@@ -5,6 +5,7 @@ import csv
 import json
 import math
 import re
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 import numpy as np
@@ -134,7 +135,8 @@ boundaryField
         end = foam_number(setup["end_time_s"])
         timestep = foam_number(setup["time_step_s"])
         write_control, write_interval = "adjustableRunTime", end
-        time_controls = f"adjustTimeStep yes;\nmaxCo 0.5;\nmaxDeltaT {timestep};\n"
+        max_co = foam_number(setup.get("max_courant", 0.5))
+        time_controls = f"adjustTimeStep yes;\nmaxCo {max_co};\nmaxDeltaT {timestep};\n"
         if setup.get("step_count"):
             time_controls = "adjustTimeStep no;\n"
             write_control, write_interval = "timeStep", setup["step_count"]
@@ -276,17 +278,24 @@ flowformSegment
 }
 """ + monitors)
     time_scheme = "Euler" if transient else "steadyState"
-    convection = "Gauss upwind" if transient else "bounded Gauss upwind"
+    scheme = setup.get("convection_scheme", "upwind")
+    base_convection = "Gauss upwind" if transient else "bounded Gauss upwind"
+    if scheme == "linearUpwind":
+        grad_scheme = "cellLimited Gauss linear 1"
+        momentum_convection = "Gauss linearUpwind grad(U)" if transient else "bounded Gauss linearUpwind grad(U)"
+    else:
+        grad_scheme = "Gauss linear"
+        momentum_convection = base_convection
     turbulence_schemes = wall_distance = ""
     if turbulent:
-        turbulence_schemes = f"\n    div(phi,k) {convection};\n    div(phi,omega) {convection};"
+        turbulence_schemes = f"\n    div(phi,k) {base_convection};\n    div(phi,omega) {base_convection};"
         wall_distance = "wallDist { method meshWave; }\n"
     foam_file(case, "system", "fvSchemes", "dictionary", f"""ddtSchemes {{ default {time_scheme}; }}
-gradSchemes {{ default Gauss linear; }}
+gradSchemes {{ default {grad_scheme}; }}
 divSchemes
 {{
     default none;
-    div(phi,U) {convection};
+    div(phi,U) {momentum_convection};
     div((nuEff*dev2(T(grad(U))))) Gauss linear;{turbulence_schemes}
 }}
 laplacianSchemes {{ default Gauss linear limited corrected 0.5; }}
@@ -645,8 +654,10 @@ def oscillation(times, values, start=0.0):
     if len(pairs) < 3:
         return None
     t, v = (np.array(column, dtype=float) for column in zip(*pairs))
-    result = {"start_s": float(t[0]), "end_s": float(t[-1]), "samples": len(t), "mean": float(v.mean()),
-              "amplitude": float((v.max() - v.min()) / 2), "rms": float(v.std()),
+    # Weighted by physical time: adaptive steps are not even.
+    mean, rms = _time_weighted_mean_std(t.tolist(), v.tolist())
+    result = {"start_s": float(t[0]), "end_s": float(t[-1]), "samples": len(t), "mean": mean,
+              "amplitude": float((v.max() - v.min()) / 2), "rms": rms,
               "frequency_hz": None, "period_s": None, "cycles": None}
     duration = t[-1] - t[0]
     steps = np.diff(t)
@@ -697,7 +708,6 @@ def inlet_changes(schedule, intervals):
 
 def step_responses(times, values, changes):
     """Measure pressure response from each inlet change until the next change or the end."""
-    from bisect import bisect_right
 
     if not times:
         return []
@@ -768,36 +778,126 @@ EARLY_STOP_WINDOW = 100
 EARLY_STOP_RESIDUAL_WINDOW = 20
 EARLY_STOP_DP_BAND_PERCENT = 0.01
 EARLY_STOP_LIMITS = {"p": 1e-4, "Ux": 1e-5, "Uy": 1e-5, "Uz": 1e-5, "k": 1e-4, "omega": 1e-4}
+OSC_STOP_MIN_ITERATIONS = 600
+OSC_STOP_WINDOW = 400
+OSC_STOP_CD_DRIFT_PERCENT = 0.2
+OSC_STOP_CD_BAND_MAX_PERCENT = 5.0
+OSC_STOP_CL_DRIFT_PERCENT_OF_CD = 0.5
+OSC_STOP_AMP_CHANGE_LIMIT = 0.25
+OSC_STOP_RESIDUAL_MAX = 0.1
 
 
-def should_early_stop(recent_residuals, dp_history, model="laminar"):
-    """Return early-convergence info when steady ΔP and recent residuals are settled."""
-    if len(dp_history) < EARLY_STOP_MIN_ITERATIONS:
-        return None
+def should_early_stop(recent_residuals, dp_history, model="laminar",
+                      external=False, drag_history=None, lift_history=None):
+    """Return early-convergence info when steady ΔP (or external body forces) are settled.
+
+    For external flow, stops either when residuals/ΔP/Cd/Cl are fully settled OR when
+    a stable limit-cycle oscillation has formed over OSC_STOP_WINDOW iterations
+    (steady mean Cd & Cl, bounded non-growing amplitude, finite non-diverging residuals).
+    """
     steps = sorted(dp_history)
+    if not steps:
+        return None
     last_step = steps[-1]
-    if last_step < EARLY_STOP_MIN_ITERATIONS:
-        return None
-    window = steps[-EARLY_STOP_WINDOW:]
-    if window[0] != last_step - EARLY_STOP_WINDOW + 1 or any(
-            not math.isfinite(dp_history[i]) for i in window):
-        return None
-    band, _ = pressure_drop_stability(dp_history)
-    if band is None or not math.isfinite(band) or band > EARLY_STOP_DP_BAND_PERCENT:
-        return None
     tail = recent_residuals[-EARLY_STOP_RESIDUAL_WINDOW:]
-    if len(tail) != EARLY_STOP_RESIDUAL_WINDOW:
-        return None
     required = ("p", "Ux", "Uy", "Uz") + (("k", "omega") if model == "kOmegaSST" else ())
+
+    # Path A: strict full convergence (internal & external)
+    def strict_hit():
+        if len(dp_history) < EARLY_STOP_MIN_ITERATIONS or last_step < EARLY_STOP_MIN_ITERATIONS:
+            return None
+        window = steps[-EARLY_STOP_WINDOW:]
+        if window[0] != last_step - EARLY_STOP_WINDOW + 1 or any(
+                not math.isfinite(dp_history[i]) for i in window):
+            return None
+        band, _ = pressure_drop_stability(dp_history)
+        if band is None or not math.isfinite(band) or band > EARLY_STOP_DP_BAND_PERCENT:
+            return None
+        if len(tail) != EARLY_STOP_RESIDUAL_WINDOW:
+            return None
+        for row in tail:
+            for field in required:
+                value = row.get(field)
+                if not isinstance(value, (int, float)) or not 0 <= value <= EARLY_STOP_LIMITS[field]:
+                    return None
+        info = {
+            "iteration": last_step,
+            "band_percent": band,
+            "p_residual": max(row["p"] for row in tail),
+        }
+        if external:
+            if not drag_history or len(drag_history) < CD_WINDOW:
+                return None
+            stab = drag_stability(drag_history)
+            if stab.get("cd_state") != "settled":
+                return None
+            info["cd_band_percent"] = stab.get("cd_band_percent")
+            if lift_history is not None:
+                if len(lift_history) < CD_WINDOW:
+                    return None
+                lift_tail = lift_history[-CD_WINDOW:]
+                drag_mean = abs(stab.get("cd_tail_mean") or 0.0)
+                if drag_mean > 0:
+                    lift_band = 100.0 * (max(lift_tail) - min(lift_tail)) / drag_mean
+                    if not math.isfinite(lift_band) or lift_band > CD_BAND_LIMIT_PERCENT:
+                        return None
+                    info["cl_band_percent_of_cd"] = lift_band
+        return info
+
+    hit = strict_hit()
+    if hit is not None or not external:
+        return hit
+
+    # Path B: external flow stationary limit-cycle oscillation (steady mean, stable amplitude)
+    if (last_step < OSC_STOP_MIN_ITERATIONS
+            or len(tail) != EARLY_STOP_RESIDUAL_WINDOW
+            or not drag_history or len(drag_history) < OSC_STOP_WINDOW):
+        return None
     for row in tail:
         for field in required:
             value = row.get(field)
-            if not isinstance(value, (int, float)) or not 0 <= value <= EARLY_STOP_LIMITS[field]:
+            if not isinstance(value, (int, float)) or not 0 <= value < OSC_STOP_RESIDUAL_MAX:
                 return None
+    half = OSC_STOP_WINDOW // 2
+    d_win = drag_history[-OSC_STOP_WINDOW:]
+    if any(not math.isfinite(v) for v in d_win):
+        return None
+    d1, d2 = d_win[:half], d_win[half:]
+    m1, m2 = math.fsum(d1) / half, math.fsum(d2) / half
+    if abs(m1) <= 0 or abs(m2) <= 0:
+        return None
+    b1 = 100.0 * (max(d1) - min(d1)) / abs(m1)
+    b2 = 100.0 * (max(d2) - min(d2)) / abs(m2)
+    drift = 100.0 * abs(m2 - m1) / abs(m2)
+    if (drift > OSC_STOP_CD_DRIFT_PERCENT
+            or b1 > OSC_STOP_CD_BAND_MAX_PERCENT
+            or b2 > OSC_STOP_CD_BAND_MAX_PERCENT
+            or abs(b2 - b1) / max(b1, 0.1) > OSC_STOP_AMP_CHANGE_LIMIT):
+        return None
+    cl_drift = None
+    if lift_history is not None:
+        if len(lift_history) < OSC_STOP_WINDOW:
+            return None
+        l_win = lift_history[-OSC_STOP_WINDOW:]
+        if any(not math.isfinite(v) for v in l_win):
+            return None
+        l1, l2 = l_win[:half], l_win[half:]
+        lm1, lm2 = math.fsum(l1) / half, math.fsum(l2) / half
+        cl_drift = 100.0 * abs(lm2 - lm1) / abs(m2)
+        lb1 = 100.0 * (max(l1) - min(l1)) / abs(m1)
+        lb2 = 100.0 * (max(l2) - min(l2)) / abs(m2)
+        if (cl_drift > OSC_STOP_CL_DRIFT_PERCENT_OF_CD
+                or abs(lb2 - lb1) / max(lb1, 1.0) > OSC_STOP_AMP_CHANGE_LIMIT):
+            return None
+    band, _ = pressure_drop_stability(dp_history)
     return {
         "iteration": last_step,
+        "reason": "oscillating_settled",
         "band_percent": band,
         "p_residual": max(row["p"] for row in tail),
+        "cd_band_percent": b2,
+        "cd_drift_percent": drift,
+        "cl_drift_percent_of_cd": cl_drift,
     }
 
 
@@ -866,7 +966,9 @@ boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 
             level = refinement if meta.get("kind") == "curved" else 0
         levels.append(f"{name} {{ level ({level} {level}); patchInfo {{ type {kind}; }} }}")
     surfaces = "\n                ".join(levels)
-    wall_layers = " ".join(f"{name} {{ nSurfaceLayers {layers}; }}" for name in wall_regions)
+    wall_layers = " ".join(
+        f"{name} {{ nSurfaceLayers {0 if meta.get('moving_ground') else layers}; }}"
+        for name, meta in wall_regions.items())
     inside = " ".join(foam_number(value / 1000) for value in mesh["inside_mm"])
     from flow_setup import LAYER_EXPANSION, LAYER_FINAL_RELATIVE, first_layer_mm  # Lazy, as in write_gdl.
     if setup.get("layer_thickness_mm") is not None and layers:
@@ -898,8 +1000,8 @@ geometry
 }};
 castellatedMeshControls
 {{
-    maxLocalCells 2000000;
-    maxGlobalCells 4000000;
+    maxLocalCells 4000000;
+    maxGlobalCells 8000000;
     minRefinementCells 0;
     maxLoadUnbalance 0.1;
     nCellsBetweenLevels 2;
@@ -948,7 +1050,12 @@ addLayersControls
     nLayerIter 50;
     nRelaxedIter 20;
 }}
-meshQualityControls {{ #includeEtc "caseDicts/mesh/generation/meshQualityDict.cfg" }}
+meshQualityControls
+{{
+    #includeEtc "caseDicts/mesh/generation/meshQualityDict.cfg"
+    minVol {foam_number(1e-9 * size**3)};
+    maxBoundarySkewness 4;
+}}
 mergeTolerance 1e-6;
 """)
     geometry = case / "constant" / "geometry"
@@ -1082,6 +1189,10 @@ def processor_folders(case):
 def same_solver_settings(settings):
     """Whether a run's recorded solver settings are the current profile's."""
     settings = settings or {}
+    if settings.get("convection_scheme", "upwind") != "upwind":
+        return False
+    if settings.get("max_courant", 0.5) != 0.5:
+        return False
     profile = settings.get("profile")
     if profile == SOLVER_PROFILE:
         return True
@@ -1269,6 +1380,32 @@ def latest_time(case):
     if not candidates:
         raise ValueError("해석 시간 폴더에 계산한 압력과 속도 필드가 없습니다.")
     return max(candidates)[1]
+
+
+INTERNAL_FIELD_RE = re.compile(r"(?m)^internalField\b[^;]*;")
+
+
+def copy_initial_fields(source_case, target_case, setup):
+    """Copy internalField values from a solved steady run into target_case/0/, keeping target BCs."""
+    src_time = latest_time(source_case)
+    fields = ("U", "p") + (("k", "omega", "nut") if setup.get("flow_model", "laminar") == "kOmegaSST" else ())
+    copied = []
+    for name in fields:
+        src_path = src_time / name
+        dst_path = target_case / "0" / name
+        if not (src_path.is_file() and dst_path.is_file()):
+            continue
+        src_match = INTERNAL_FIELD_RE.search(src_path.read_text(encoding="utf-8", errors="replace"))
+        dst_text = dst_path.read_text(encoding="utf-8", errors="replace")
+        dst_match = INTERNAL_FIELD_RE.search(dst_text)
+        if not (src_match and dst_match):
+            continue
+        updated = dst_text[:dst_match.start()] + src_match.group(0) + dst_text[dst_match.end():]
+        dst_path.write_text(updated, encoding="utf-8")
+        copied.append(name)
+    if "U" not in copied or "p" not in copied:
+        raise ValueError("원본 정상 해석에서 속도(U)와 압력(p) 초기장을 복사하지 못했습니다.")
+    return copied
 
 
 def face_area(points, ids):
@@ -1546,6 +1683,24 @@ def _mean_std(values):
     return mean, math.sqrt(max(0.0, var))
 
 
+def _time_weighted_mean_std(times, values):
+    """Trapezoidal physical-time-weighted mean and std for adaptive time-step series."""
+    if len(values) <= 1 or len(times) != len(values):
+        return _mean_std(values)
+    total_dt = math.fsum(max(0.0, times[i + 1] - times[i]) for i in range(len(times) - 1))
+    if total_dt <= 0.0:
+        return _mean_std(values)
+    mean = math.fsum(
+        0.5 * (values[i] + values[i + 1]) * max(0.0, times[i + 1] - times[i])
+        for i in range(len(times) - 1)
+    ) / total_dt
+    var = math.fsum(
+        0.5 * ((values[i] - mean) ** 2 + (values[i + 1] - mean) ** 2) * max(0.0, times[i + 1] - times[i])
+        for i in range(len(times) - 1)
+    ) / total_dt
+    return mean, math.sqrt(max(0.0, var))
+
+
 # CFD best practice for bluff bodies (COST 732 / Franke et al.): blockage <= 3 %.
 # Same limit as channel_ui/flow.js BLOCKAGE_LIMIT (user decision 2026-12-02).
 BLOCKAGE_LIMIT_PERCENT = 3.0
@@ -1587,15 +1742,91 @@ def drag_stability(values):
             "cd_tail_mean": mean, "cd_tail_min": low, "cd_tail_max": high}
 
 
-def aerodynamics(case, setup, start=None):
-    """Compute drag/lift/lateral forces (N), frontal area (m²), blockage (%), y+ and Cd/Cl on body."""
+AVERAGING_MIN_ROWS = 20
+# The flow around a body needs this many body lengths of travel (length = sqrt of the frontal area) to
+# forget its initial field, and the mean needs as many again to say anything.
+AVERAGING_BODY_LENGTHS = 10
+AVERAGING_SHIFT_LIMIT_PERCENT = 1.0
+AVERAGING_LATEST_FRACTION = 0.75
+
+
+def averaging_start(times, values, floor=0.0, settle=0.0):
+    """Time (s) from which a transient signal is averaged: where its start-up is over.
+
+    MSER rule: drop the start-up whose removal makes the standard error of the remaining mean smallest,
+    on an even time grid because steps are adaptive. The record counts from `floor` (the last inlet flow
+    change) and its first `settle` seconds are always dropped. The last quarter is always kept: a signal
+    still changing there is reported by averaging_check instead. None for too short a record."""
+    pairs = [(t, v) for t, v in zip(times, values) if t >= floor - 1e-12 and v is not None and math.isfinite(v)]
+    if len(pairs) < AVERAGING_MIN_ROWS or pairs[-1][0] <= pairs[0][0]:
+        return None
+    t, v = (np.array(column, dtype=float) for column in zip(*pairs))
+    grid = np.linspace(t[0], t[-1], 2001)
+    signal = np.interp(grid, t, v)
+    signal -= signal[-1]  # Keeps the sums of squares accurate for a large constant part.
+    left = np.arange(len(grid), 0, -1)
+    total, squares = (np.cumsum(x[::-1])[::-1] for x in (signal, signal ** 2))
+    error = (squares - total ** 2 / left) / left ** 2
+    last = int(AVERAGING_LATEST_FRACTION * (len(grid) - 1))
+    first = min(int(np.searchsorted(grid, floor + settle - 1e-12)), last)
+    chosen = grid[first + int(np.argmin(error[first:last + 1]))]
+    return float(t[min(int(np.searchsorted(t, chosen - 1e-12)), len(t) - 1)])
+
+
+def averaging_check(times, values, minimum=0.0):
+    """Whether the mean over a window holds: its first and second half must average the same.
+
+    short: the window is under `minimum` seconds or has too few steps; drifting: the halves differ by more
+    than AVERAGING_SHIFT_LIMIT_PERCENT of the mean, so the run is too short or still starting up."""
+    pairs = [(t, v) for t, v in zip(times, values) if v is not None and math.isfinite(v)]
+    result = {"avg_state": "short", "avg_shift_percent": None, "avg_first_mean": None, "avg_second_mean": None,
+              "avg_min_window_s": minimum}
+    if len(pairs) < AVERAGING_MIN_ROWS:
+        return result
+    t, v = map(list, zip(*pairs))
+    half = min(max(bisect_left(t, (t[0] + t[-1]) / 2), 1), len(t) - 2)
+    mean, _ = _time_weighted_mean_std(t, v)
+    first, _ = _time_weighted_mean_std(t[:half + 1], v[:half + 1])
+    second, _ = _time_weighted_mean_std(t[half:], v[half:])
+    shift = 100 * abs(second - first) / abs(mean) if mean else None
+    result.update(avg_first_mean=first, avg_second_mean=second, avg_shift_percent=shift)
+    if t[-1] - t[0] >= minimum - 1e-12:
+        result["avg_state"] = ("settled" if shift is not None and shift <= AVERAGING_SHIFT_LIMIT_PERCENT
+                               else "drifting")
+    return result
+
+
+def body_passage_time(setup, area):
+    """Seconds the inlet flow takes to travel AVERAGING_BODY_LENGTHS body lengths."""
+    speed = abs(setup.get("inlet_speed_m_s") or 0.0)
+    return AVERAGING_BODY_LENGTHS * math.sqrt(area) / speed if speed and area and area > 0 else 0.0
+
+
+def last_scheduled_change(setup):
+    """A mean across different inlet flows answers nothing: the automatic window starts after the last one."""
+    return max((float(row["time_s"]) for row in setup.get("flow_schedule") or []), default=0.0)
+
+
+def aerodynamics(case, setup, start=None, known=None):
+    """Compute drag/lift/lateral forces (N), frontal area (m²), blockage (%), y+ and Cd/Cl on body.
+
+    A transient run is averaged from `start` (s), or from averaging_start of its drag when None.
+    `known`: the aerodynamics stored for this case, whose areas save reading the mesh again."""
     series = read_body_force_series(case)
     if not series:
         return None
     axes = aero_axes(setup)
     if not axes:
         return None
-    area_info = frontal_area_info(case / "constant" / "polyMesh", "body", axes["drag_dir"])
+    transient = setup.get("mode") == "transient"
+    if transient and start is not None and sum(row[0] >= start - 1e-12 for row in series) < 2:
+        raise ValueError(f"분석 시작 시각 {start:.3g} s 뒤에는 평균할 기록이 없습니다. "
+                         f"마지막 기록 {series[-1][0]:.3g} s보다 앞선 시각을 입력하거나 칸을 비워 자동으로 두세요.")
+    if known and known.get("frontal_area_m2") and known.get("frontal_area_method"):
+        area_info = {"area_m2": known["frontal_area_m2"], "method": known["frontal_area_method"],
+                     "domain_cross_area_m2": known.get("domain_cross_area_m2")}
+    else:
+        area_info = frontal_area_info(case / "constant" / "polyMesh", "body", axes["drag_dir"])
     if not area_info or area_info["area_m2"] <= 0:
         return None
     area = area_info["area_m2"]
@@ -1603,15 +1834,17 @@ def aerodynamics(case, setup, start=None):
     denom = q * area
     d_dir, l_dir, lat_dir = axes["drag_dir"], axes["lift_dir"], axes["lateral_dir"]
 
-    transient = setup.get("mode") == "transient"
     if transient:
+        passage = body_passage_time(setup, area)
         if start is None:
-            end_t = float(setup.get("end_time_s") or series[-1][0] or 0.0)
-            save_start = float(setup.get("save_start_s") or 0.0)
-            avg_start = max(0.5 * end_t, save_start)
+            drag_series = [math.fsum((a + b) * c for a, b, c in zip(fp, fv, d_dir)) for _, fp, fv in series]
+            avg_start = averaging_start([row[0] for row in series], drag_series,
+                                        last_scheduled_change(setup), passage)
+            if avg_start is None:  # Too few steps to judge: the second half.
+                avg_start = 0.5 * series[-1][0]
         else:
             avg_start = float(start)
-        window = [row for row in series if row[0] >= avg_start - 1e-12] or series
+        window = [row for row in series if row[0] >= avg_start - 1e-12]
     else:
         window = [series[-1]]
 
@@ -1621,11 +1854,13 @@ def aerodynamics(case, setup, start=None):
     lift_vals = [math.fsum((a + b) * c for a, b, c in zip(fp, fv, l_dir)) for _, fp, fv in window]
     lat_vals = [math.fsum((a + b) * c for a, b, c in zip(fp, fv, lat_dir)) for _, fp, fv in window]
 
-    drag, drag_std = _mean_std(drag_vals)
-    drag_p, _ = _mean_std(drag_p_vals)
-    drag_v, _ = _mean_std(drag_v_vals)
-    lift, lift_std = _mean_std(lift_vals)
-    lateral, lateral_std = _mean_std(lat_vals)
+    times = [row[0] for row in window]
+    avg = (lambda vals: _time_weighted_mean_std(times, vals)) if transient else _mean_std
+    drag, drag_std = avg(drag_vals)
+    drag_p, _ = avg(drag_p_vals)
+    drag_v, _ = avg(drag_v_vals)
+    lift, lift_std = avg(lift_vals)
+    lateral, lateral_std = avg(lat_vals)
 
     cross = area_info.get("domain_cross_area_m2")
     blockage = (100.0 * area / cross) if cross and cross > 0 else None
@@ -1664,6 +1899,8 @@ def aerodynamics(case, setup, start=None):
             avg_start_s=window[0][0],
             avg_end_s=window[-1][0],
             avg_samples=len(window),
+            avg_auto=start is None,
+            **averaging_check(times, [value / denom for value in drag_vals] if denom > 0 else drag_vals, passage),
         )
     elif denom > 0:
         result.update(drag_stability([math.fsum((a + b) * c for a, b, c in zip(fp, fv, d_dir)) / denom

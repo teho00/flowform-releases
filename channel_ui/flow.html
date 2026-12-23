@@ -1,8 +1,9 @@
 <!DOCTYPE html>
-<html lang="ko">
+<html lang="ko" data-theme="calm">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>(function(){try{document.documentElement.dataset.theme=localStorage.getItem('flowform.theme')==='neon'?'neon':'calm';}catch(e){document.documentElement.dataset.theme='calm';}})();</script>
   <title>OpenFOAM CFD · FlowForm</title>
   <link rel="preload" href="/fonts/PretendardVariable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/styles.css">
@@ -291,6 +292,12 @@
                   </select>
                 </label>
                 <p class="subtle reynolds-note" id="flow-model-note" role="status"></p>
+                <label class="field">Convection Scheme (대류항 기법)
+                  <select id="convection-scheme">
+                    <option value="upwind">1st-Order Upwind (1차 · 안정 기본)</option>
+                    <option value="linearUpwind">2nd-Order LinearUpwind (2차 · 정밀 Cd·후류)</option>
+                  </select>
+                </label>
                 <label class="field">Compute Device (계산 장치)
                   <select id="compute-backend">
                     <option value="cpu">CPU (권장 · 2만 셀 이상 다중 코어)</option>
@@ -727,7 +734,7 @@
         </section>
 
         <section class="split-page" data-page="results" aria-labelledby="results-title">
-          <p id="results-empty" class="card panel subtle">유동해석이 완료되면 입구와 출구의 평균 압력 및 셀별 속도를 표시합니다.</p>
+          <p id="results-empty" class="card panel subtle">유동해석이 완료되면 결과를 표시합니다. 지난 결과는 실행 기록에서 여세요.</p>
           <div id="results-data" hidden>
             <div class="stage-split results-split">
               <div class="card panel stage-visual">
@@ -872,6 +879,9 @@
                           <option value="auto">Auto (자동)</option>
                           <option value="manual">Manual (직접 입력)</option>
                         </select>
+                        <label class="check-field color-scale-log" for="color-range-log" title="값의 자릿수 차이가 큰 물리량(와도·Q 등)을 로그 눈금으로 표시합니다.">
+                          <input type="checkbox" id="color-range-log"> Log Scale (로그)
+                        </label>
                         <span id="color-range-inputs" hidden>
                           <label>최소 <input type="number" id="color-range-min" step="any" inputmode="decimal"></label>
                           <label>최대 <input type="number" id="color-range-max" step="any" inputmode="decimal"></label>
@@ -888,6 +898,7 @@
                       <div id="playback" class="contour-playback" hidden>
                         <button type="button" id="play-frames">재생</button>
                         <label class="playback-scrub">해석 시간 <input type="range" min="0" value="0" step="1" id="frame-index" list="frame-marks"></label>
+                        <span class="badge" id="playback-custom-badge" hidden></span>
                         <datalist id="frame-marks"></datalist>
                         <details id="contour-response" class="contour-menu" hidden>
                           <summary>유량·압력차</summary>
@@ -904,7 +915,7 @@
                                 <input type="number" id="playback-length" min="1" max="60" step="any" value="5"> s
                               </label>
                               <label for="playback-fps">Target FPS (목표 FPS)
-                                <input type="number" id="playback-fps" min="0.5" max="30" step="0.5" value="24"> fps
+                                <input type="number" id="playback-fps" min="0.5" max="60" step="0.5" value="24"> fps
                               </label>
                               <label for="playback-timing">Timing (시간 배분)
                                 <select id="playback-timing">
@@ -915,9 +926,39 @@
                               <label for="playback-interpolate" title="저장된 두 장면의 값을 섞어 사이를 채웁니다. 해석 결과가 아닌 보기용 그림입니다.">
                                 <input type="checkbox" id="playback-interpolate"> Interpolate Scenes (장면 보간 · 보기용)
                               </label>
-                              <button type="button" id="export-contour">Download WebM (영상 저장)</button>
+                              <div class="playback-video-options" role="group" aria-label="영상 저장 설정">
+                                <label for="video-theme">배경
+                                  <select id="video-theme">
+                                    <option value="light" selected>Light (흰 배경 · 논문용)</option>
+                                    <option value="dark">Dark (어두운 배경)</option>
+                                  </select>
+                                </label>
+                                <label for="video-palette">컬러맵
+                                  <select id="video-palette">
+                                    <option value="default" selected>기본 컬러맵</option>
+                                    <option value="viridis">Viridis</option>
+                                  </select>
+                                </label>
+                                <label for="video-quality">화질
+                                  <select id="video-quality">
+                                    <option value="hd" selected>HD (1280)</option>
+                                    <option value="fhd">Full HD (1920)</option>
+                                  </select>
+                                </label>
+                                <label for="video-format">형식
+                                  <select id="video-format">
+                                    <option value="mp4" selected>MP4 (H.264)</option>
+                                    <option value="webm">WebM (VP8)</option>
+                                  </select>
+                                </label>
+                              </div>
+                              <div class="playback-actions">
+                                <button type="button" id="build-playback" class="primary">Extract (재생 추출)</button>
+                                <button type="button" id="export-contour">Download MP4 (영상 저장)</button>
+                                <button type="button" id="reset-playback" class="ghost" hidden>원본 복원</button>
+                              </div>
                             </div>
-                            <p id="playback-details" class="subtle" aria-live="polite"></p>
+                            <div id="playback-details" class="playback-details" aria-live="polite"></div>
                           </div>
                         </details>
                         <p id="playback-status" class="subtle" role="status"></p>
@@ -999,8 +1040,8 @@
                 <label class="field trace-signal">Signal (신호)
                   <select id="trace-signal"><option value="pressure_drop_pa">Pressure Drop (입출구 압력차)</option></select>
                 </label>
-                <label class="field">Analysis Start (분석 시작) · s
-                  <input type="number" id="trace-start" min="0" step="any" value="0">
+                <label class="field" title="비워 두면 시동 구간이 끝난 시각을 자동으로 찾습니다. 직접 정하려면 시각을 넣거나 그래프를 누르세요.">Analysis Start (분석 시작) · s
+                  <input type="number" id="trace-start" min="0" step="any" placeholder="자동">
                 </label>
                 <label class="field" id="trace-length-field" hidden>Length L (기준 길이) · mm
                   <input type="number" id="trace-length" min="0" step="any" placeholder="St 계산용">
@@ -1218,6 +1259,12 @@
           </select>
         </label>
         <p class="subtle reynolds-note" id="saved-flow-model-note" role="status"></p>
+        <label class="field">Convection Scheme (대류항 기법)
+          <select id="saved-convection-scheme">
+            <option value="upwind">1st-Order Upwind (1차 · 안정 기본)</option>
+            <option value="linearUpwind">2nd-Order LinearUpwind (2차 · 정밀 Cd·후류)</option>
+          </select>
+        </label>
         <label class="field">Compute Device (계산 장치)
           <select id="saved-compute-backend">
             <option value="cpu">CPU (권장 · 2만 셀 이상 다중 코어)</option>
@@ -1238,7 +1285,15 @@
           <label class="field"><span id="saved-time-step-label">Base Solver Steps (기준 솔버 스텝 수)</span>
             <input type="number" id="saved-time-step" min="1" max="100000" step="1" required disabled>
           </label>
+          <label class="field" id="saved-max-courant-field">Max Courant (최대 쿠랑 수)
+            <select id="saved-max-courant" disabled>
+              <option value="0.5" selected>0.5 (기본 · 정밀)</option>
+              <option value="1">1.0 (약 2배 빠름)</option>
+            </select>
+          </label>
           <p id="saved-time-step-preview" class="subtle"></p>
+          <label class="check-field" id="saved-init-steady-field" hidden><input type="checkbox" id="saved-init-steady" disabled> Initialize from Steady (정상 결과로 초기장 설정)</label>
+          <p class="subtle" id="saved-init-steady-note" hidden>완료된 정상 해석의 U, p, k, ω, nut 내부 필드를 복사해 초기 유동 채우기 시간을 줄입니다(경계 조건은 새 설정 유지).</p>
           <label class="field">Contour Saving (컨투어 저장 방식)
             <select id="saved-save-mode" disabled>
               <option value="auto">Auto (자동)</option>

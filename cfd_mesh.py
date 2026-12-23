@@ -17,9 +17,9 @@ from flow_setup import DEFAULT_MESH_METHOD, HEX_MESH_METHODS, SNAPPY_METHOD, req
 # peak 3.8 GB. MAX_CELLS is the largest mesh any reader accepts.
 TETRA_MAX_CELLS = 500_000
 ESTIMATED_CELL_LIMIT = 300_000
-SNAPPY_MAX_CELLS = 2_000_000
+SNAPPY_MAX_CELLS = 3_500_000
 # Background hexahedra before curvature refinement and layers, which add cells.
-SNAPPY_ESTIMATED_CELL_LIMIT = 1_600_000
+SNAPPY_ESTIMATED_CELL_LIMIT = 3_000_000
 MAX_CELLS = SNAPPY_MAX_CELLS
 PATCH_IDS = {"inlet": 1, "outlet": 2, "walls": 3, "slip": 5, "freestream": 6, "movingGround": 7}
 

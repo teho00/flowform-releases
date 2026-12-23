@@ -256,15 +256,15 @@ function uploadMesh(gl, mesh, reuse = null) {
     ? mesh.edgePositions
     : new Float32Array(wireCoordinates(mesh));
   const usage = reuse ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW;
-  function writeBuffer(existing, data) {
+  function writeBuffer(existing, data, bufferUsage = usage) {
     const target = existing || gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, target);
-    gl.bufferData(gl.ARRAY_BUFFER, data, usage);
+    gl.bufferData(gl.ARRAY_BUFFER, data, bufferUsage);
     return target;
   }
   let colorBuf = reuse?.colors || null;
   if (colors) {
-    colorBuf = writeBuffer(colorBuf, colors);
+    colorBuf = writeBuffer(colorBuf, colors, gl.DYNAMIC_DRAW);
   } else if (colorBuf) {
     gl.deleteBuffer(colorBuf);
     colorBuf = null;
@@ -342,6 +342,7 @@ export function createViewport(canvas, {
   const selectedIds = () => Array.isArray(selection) ? selection : selection == null ? [] : [selection];
   let faceHighlights = [];
   let refinementBox = null;
+  let lightWireframe = false;
   // 'layer:faceId' keys not drawn or picked (CAD "숨기기"); cleared with setHiddenFaces([]).
   let hiddenFaces = new Set();
   let bodySelection = null;
@@ -441,11 +442,22 @@ export function createViewport(canvas, {
     + `width:${AXIS_SIZE + 12}px;height:${AXIS_SIZE + 12}px;border-radius:50%;pointer-events:none;`
     + 'opacity:0;transform:scale(.92);transition:opacity .14s ease,transform .14s ease,background .14s ease,border-color .14s ease,box-shadow .14s ease;';
   canvas.parentElement?.append(axisBubble);
+  const isCalmTheme = () => document.documentElement.dataset.theme === 'calm';
   const pivotDot = document.createElement('div');
   pivotDot.setAttribute('aria-hidden', 'true');
   pivotDot.style.cssText = 'position:absolute;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;'
     + 'pointer-events:none;border:1.5px solid rgba(155,215,255,.72);background:rgba(112,185,255,.18);'
     + 'opacity:0;transition:opacity .22s ease;';
+  function stylePivotDot() {
+    if (isCalmTheme()) {
+      pivotDot.style.border = '1.5px solid rgba(84,152,230,.72)';
+      pivotDot.style.background = 'rgba(84,152,230,.18)';
+    } else {
+      pivotDot.style.border = '1.5px solid rgba(155,215,255,.72)';
+      pivotDot.style.background = 'rgba(112,185,255,.18)';
+    }
+  }
+  stylePivotDot();
   canvas.parentElement?.append(pivotDot);
   let pivotDotTimer = null;
 
@@ -465,17 +477,24 @@ export function createViewport(canvas, {
   function setAxisBubble(state) {
     if (axisBubble.dataset.state === state) return;
     axisBubble.dataset.state = state;
+    const calm = isCalmTheme();
     if (state === 'active') {
       axisBubble.style.opacity = '1';
       axisBubble.style.transform = 'scale(1.06)';
-      axisBubble.style.background = 'radial-gradient(circle at 32% 28%, rgba(180,224,255,.32), rgba(112,185,255,.14) 72%)';
-      axisBubble.style.border = '1px solid rgba(155,212,255,.78)';
-      axisBubble.style.boxShadow = '0 0 14px rgba(112,185,255,.28), inset 0 1px 8px rgba(255,255,255,.22)';
+      axisBubble.style.background = calm
+        ? 'radial-gradient(circle at 32% 28%, rgba(120,170,235,.26), rgba(84,152,230,.12) 72%)'
+        : 'radial-gradient(circle at 32% 28%, rgba(180,224,255,.32), rgba(112,185,255,.14) 72%)';
+      axisBubble.style.border = calm ? '1px solid rgba(84,152,230,.72)' : '1px solid rgba(155,212,255,.78)';
+      axisBubble.style.boxShadow = calm
+        ? '0 0 10px rgba(84,152,230,.2), inset 0 1px 6px rgba(255,255,255,.16)'
+        : '0 0 14px rgba(112,185,255,.28), inset 0 1px 8px rgba(255,255,255,.22)';
     } else if (state === 'hover') {
       axisBubble.style.opacity = '1';
       axisBubble.style.transform = 'scale(1)';
-      axisBubble.style.background = 'radial-gradient(circle at 32% 28%, rgba(180,224,255,.20), rgba(112,185,255,.07) 72%)';
-      axisBubble.style.border = '1px solid rgba(145,205,255,.42)';
+      axisBubble.style.background = calm
+        ? 'radial-gradient(circle at 32% 28%, rgba(120,170,235,.16), rgba(84,152,230,.06) 72%)'
+        : 'radial-gradient(circle at 32% 28%, rgba(180,224,255,.20), rgba(112,185,255,.07) 72%)';
+      axisBubble.style.border = calm ? '1px solid rgba(84,152,230,.42)' : '1px solid rgba(145,205,255,.42)';
       axisBubble.style.boxShadow = 'inset 0 1px 6px rgba(255,255,255,.14)';
     } else {
       axisBubble.style.opacity = '0';
@@ -485,6 +504,13 @@ export function createViewport(canvas, {
       axisBubble.style.boxShadow = 'none';
     }
   }
+  window.addEventListener('flowform:themechange', () => {
+    stylePivotDot();
+    const prev = axisBubble.dataset.state;
+    axisBubble.dataset.state = '';
+    setAxisBubble(prev || 'idle');
+    draw();
+  });
   const planePicker = overlay('reference-plane-picker');
   const referenceFacets = [];
   for (const [key, first, second] of REFERENCE_FACETS) {
@@ -1458,7 +1484,10 @@ export function createViewport(canvas, {
     applyCamera(view);
     gl.depthMask(false);
     if (!inspectMesh) drawGrid(view);
-    if (wireframeCount && wireframeOpacity > 0.001) paint(wireframeBuffer, 0, wireframeCount, gl.LINES, [0.54, 0.68, 0.83, wireframeOpacity]);
+    if (wireframeCount && wireframeOpacity > 0.001) {
+      paint(wireframeBuffer, 0, wireframeCount, gl.LINES,
+        lightWireframe ? [0.20, 0.23, 0.27, wireframeOpacity] : [0.54, 0.68, 0.83, wireframeOpacity]);
+    }
     gl.depthMask(true);
     if (sectionAxis >= 0) gl.uniform4f(uniforms.Section, +(sectionAxis === 0), +(sectionAxis === 1), +(sectionAxis === 2), sectionAt);
     if (!domainPreview && focus !== 'part') drawShape('domain');
@@ -2980,12 +3009,18 @@ export function createViewport(canvas, {
     return false;
   }
 
-  function captureTo(context, x, y, width, height) {
+  function captureTo(context, x, y, width, height, {light = false} = {}) {
     if (!canvas.clientWidth || !canvas.clientHeight || gl.isContextLost()) return false;
     if (frame !== null) cancelAnimationFrame(frame);
     // The default WebGL buffer is cleared after compositing. Copy within this draw.
-    draw();
-    context.drawImage(canvas, x, y, width, height);
+    const prevLight = lightWireframe;
+    try {
+      lightWireframe = Boolean(light);
+      draw();
+      context.drawImage(canvas, x, y, width, height);
+    } finally {
+      lightWireframe = prevLight;
+    }
     return true;
   }
 
@@ -3159,7 +3194,7 @@ export function createViewport(canvas, {
         const context = output.getContext('2d', {alpha: false});
         if (!context) throw new Error('PNG 파일을 만들 수 없습니다.');
         context.scale(dpr, dpr);
-        context.fillStyle = '#101923';
+        context.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--scene-bg').trim() || '#101923';
         context.fillRect(0, 0, viewport.width, output.height / dpr);
         if (!captureTo(context, 0, header, viewport.width, viewport.height)) throw new Error('뷰포트를 캡처할 수 없습니다.');
         context.textAlign = 'center';
@@ -3246,6 +3281,22 @@ export function createViewport(canvas, {
         }
         schedule();
       }
+    },
+    updateDomainColors(faceId, colorsF32, alpha = null) {
+      const shape = shapes.domain;
+      if (!shape?.colors || !(colorsF32 instanceof Float32Array)) return false;
+      const range = shape.ranges.get(faceId);
+      if (!range) return false;
+      const [firstVertex, vertexCount] = range;
+      if (colorsF32.length !== vertexCount * 3) return false;
+      gl.bindBuffer(gl.ARRAY_BUFFER, shape.colors);
+      gl.bufferSubData(gl.ARRAY_BUFFER, firstVertex * 3 * 4, colorsF32);
+      if (alpha !== null) {
+        const face = shape.mesh.faces.find((item) => item.id === faceId);
+        if (face) face.color[3] = alpha;
+      }
+      schedule();
+      return true;
     },
     setSelection(faceId) {  // An id, an array of ids, or null.
       selection = faceId;

@@ -1,5 +1,7 @@
 const MAX_FPS = 30;
 export const MAX_PLAYBACK_SECONDS = 60;
+export const MIN_CUSTOM_FPS = 0.5;
+export const MAX_CUSTOM_FPS = 60;
 
 export function playbackPlan(frames, seconds, uniform = false) {
   const start = Number(frames[0].time);
@@ -15,6 +17,46 @@ export function playbackPlan(frames, seconds, uniform = false) {
     return index;
   });
   return {samples, stepMs, fps: count / seconds, span};
+}
+
+// Custom playback timeline generated from independent duration and FPS inputs.
+// Automatically interpolates when the requested frame count exceeds saved scenes or when forced.
+export function customPlaybackPlan(frames, seconds, fps, uniform = false, forceInterpolate = false) {
+  if (!Array.isArray(frames) || frames.length < 2) return null;
+  const dur = Number(seconds);
+  const rate = Number(fps);
+  if (!Number.isFinite(dur) || dur < 1 || dur > MAX_PLAYBACK_SECONDS) return null;
+  if (!Number.isFinite(rate) || rate < MIN_CUSTOM_FPS || rate > MAX_CUSTOM_FPS) return null;
+  const start = Number(frames[0].time);
+  const span = Number(frames.at(-1).time) - start;
+  const count = Math.max(2, Math.round(dur * rate));
+  const stepMs = dur * 1000 / count;
+  const actualFps = count / dur;
+  const interpolated = Boolean(forceInterpolate) || count > frames.length;
+  let slots, samples;
+  if (interpolated) {
+    slots = Array.from({length: count}, (_, slot) => {
+      const pos = slot / (count - 1);
+      const {from, to, mix} = blendPosition(frames, pos, uniform);
+      if (mix <= 1e-6) return {from, to: from, mix: 0, time: Number(frames[from].time)};
+      if (mix >= 1 - 1e-6) return {from: to, to, mix: 0, time: Number(frames[to].time)};
+      const t0 = Number(frames[from].time), t1 = Number(frames[to].time);
+      return {from, to, mix, time: t0 + (t1 - t0) * mix};
+    });
+    samples = Array.from({length: count}, (_, i) => i);
+  } else {
+    let index = 0;
+    const picked = Array.from({length: count}, (_, slot) => {
+      if (uniform) return Math.round(slot * (frames.length - 1) / (count - 1));
+      const time = start + span * slot / (count - 1);
+      while (index + 1 < frames.length &&
+             Math.abs(Number(frames[index + 1].time) - time) <= Math.abs(Number(frames[index].time) - time)) index++;
+      return index;
+    });
+    samples = picked;
+    slots = picked.map(i => ({from: i, to: i, mix: 0, time: Number(frames[i].time)}));
+  }
+  return {samples, slots, stepMs, fps: actualFps, seconds: dur, span, count, interpolated, uniform};
 }
 
 // Scene interpolation is for viewing only: a frame between two saved scenes is a linear mix of their

@@ -1,3 +1,61 @@
+const THEME_STORAGE_KEY = 'flowform.theme';
+
+function readStoredTheme() {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === 'neon' ? 'neon' : 'calm';
+  } catch {
+    return 'calm';
+  }
+}
+
+function updateThemeButtons(theme) {
+  for (const button of document.querySelectorAll('.theme-switch button[data-theme]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.theme === theme));
+  }
+}
+
+function applyTheme(theme, persist = true) {
+  const next = theme === 'neon' ? 'neon' : 'calm';
+  document.documentElement.dataset.theme = next;
+  if (persist) {
+    try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch { /* ignore storage errors */ }
+  }
+  updateThemeButtons(next);
+  window.dispatchEvent(new CustomEvent('flowform:themechange', {detail: {theme: next}}));
+}
+
+function initThemeSwitch() {
+  const head = document.querySelector('.studio-head');
+  if (!head || document.getElementById('theme-switch')) return;
+  const switcher = document.createElement('div');
+  switcher.id = 'theme-switch';
+  switcher.className = 'theme-switch';
+  switcher.setAttribute('role', 'group');
+  switcher.setAttribute('aria-label', '화면 테마');
+  for (const [value, label, title] of [
+    ['calm', '차분', '차분한 중성 회색 + 파랑 테마'],
+    ['neon', '네온', '기존 네온·청록 테마'],
+  ]) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.theme = value;
+    button.textContent = label;
+    button.title = title;
+    button.addEventListener('click', () => applyTheme(value, true));
+    switcher.append(button);
+  }
+  const lamp = document.getElementById('work-lamp');
+  if (lamp) lamp.before(switcher);
+  else head.append(switcher);
+  updateThemeButtons(readStoredTheme());
+}
+
+window.addEventListener('storage', (event) => {
+  if (event.key === THEME_STORAGE_KEY) {
+    applyTheme(event.newValue === 'neon' ? 'neon' : 'calm', false);
+  }
+});
+
 // Installed-app controls in the top bar. The Windows app (desktop.py) exposes
 // app_info() and check_update() through pywebview; a browser or the
 // work-folder app has neither, so nothing is added there.
@@ -34,7 +92,7 @@ function initWorkLamp() {
   lamp.id = 'work-lamp';
   lamp.className = 'work-lamp';
   lamp.dataset.state = 'idle';
-  lamp.href = '/flow?step=run';
+  lamp.href = '/flow#run-progress';
   lamp.setAttribute('aria-live', 'polite');
   lamp.textContent = '대기 중';
   lamp.title = '현재 실행 중인 작업이 없습니다';
@@ -60,14 +118,14 @@ function initWorkLamp() {
       if (active) {
         lamp.dataset.state = 'active';
         lamp.textContent = '작업 중';
-        lamp.href = '/flow?step=run&run=' + encodeURIComponent(active.id);
+        lamp.href = '/flow?run=' + encodeURIComponent(active.id) + '#run-progress';
         const name = active.label || active.setup?.project_name || '해석';
         const stage = active.status === 'queued' ? '대기열' : (stageLabels[active.stage] || '실행 중');
         lamp.title = `${name} · ${stage} (클릭해 실행 화면 보기)`;
       } else {
         lamp.dataset.state = 'idle';
         lamp.textContent = '대기 중';
-        lamp.href = '/flow?step=run';
+        lamp.href = '/flow#run-progress';
         lamp.title = '현재 실행 중인 작업이 없습니다';
       }
     } catch { /* Ignore transient polling errors. */ } finally { asking = false; }
@@ -78,5 +136,9 @@ function initWorkLamp() {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshLamp(); });
 }
 
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initWorkLamp);
-else initWorkLamp();
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', () => { initThemeSwitch(); initWorkLamp(); });
+} else {
+  initThemeSwitch();
+  initWorkLamp();
+}

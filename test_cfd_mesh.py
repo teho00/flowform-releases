@@ -100,8 +100,8 @@ class MeshTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             case = Path(directory)
-            # 1.5 mm3 / 0.008**3 is about 2.9 million cells, over the 1.6 million estimate limit.
-            setup = {**self.make_input(case), "mesh_method": "snappy-hex", "mesh_mm": 0.008}
+            # 1.5 mm3 / 0.007**3 is about 4.4 million cells, over the 3.0 million estimate limit.
+            setup = {**self.make_input(case), "mesh_method": "snappy-hex", "mesh_mm": 0.007}
             result = self.generate(case, setup)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Hex Dominant 상한", result.stdout + result.stderr)

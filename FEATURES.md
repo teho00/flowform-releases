@@ -25,7 +25,7 @@ FlowForm
 │     ├─ Hex Dominant ✅ (표준)  표면 세분화(0~3단계·곡면/내부 물체/전체) · 미끄럼 외벽 · 후류 세분화 박스 ✅
 │     ├─ Hex Sweep · 사면체 HXT ✅ (검산용)
 │     ├─ 메쉬 보기·단면·품질 지도 ✅ (비직교각 구간·이웃 셀 크기 비) · 생성 진행률 바 ✅
-│     └─ 셀 수 상한 ✅  Hex Dominant 200만 · 그 밖 50만
+│     └─ 셀 수 상한 ✅  Hex Dominant 350만 · 그 밖 50만
 ├─ 3 계산
 │  ├─ 3.1 정상 해석 ✅  piso-simplec-v2, 압력차 수렴 판정, 반복 단계 진행률 표시
 │  ├─ 3.2 비정상 해석 ✅  자동 Δt, 유량 변경 예약·실행 중 변경, 물리 시간 진행률, 지금 끝내기·중지
@@ -100,7 +100,7 @@ FlowForm
 | Hex Sweep, 사면체 HXT | ✅ | 검산용. 사면체는 같은 목표 길이 Hex보다 ΔP 약 35 % 큼 | `cfd_sweep.py`, `cfd_mesh.py` |
 | 메쉬 보기(면 숨기기, 단면, `slip`/`body` 패치), 품질 지도, 생성 진행률 바(02 Run) | ✅ | 큰 메쉬는 화면에 일부만. Hex Dominant는 checkMesh와 같은 계산. 비직교각 지도 기준 20/45/65° 선택. 실행 중 카드 하단 파란 진행바 + 추정 % 표시 | `mesh_preview.py`, `mesh_quality.py`, `app.py` |
 | 후류·관심 영역 세분화 박스(Wake / Region Box · 1~3단계) | ✅ | 입구→출구 방향과 내부 물체 범위로 자동 타게팅, 3D 와이어프레임 미리보기. OpenFOAM v14 `refinementRegions`(`mode inside; level N;`) 실측 검증 | `cad_model.py`, `cfd_case.py`, `channel_ui/cad-view.js`, `channel_ui/flow.js` |
-| 셀 수 상한 | ✅ | Hex Dominant 200만(예상 160만), 사면체·스윕 50만(예상 30만). 서버·화면 같은 값 | `cfd_mesh.py`, `channel_ui/run-estimate.js` |
+| 셀 수 상한 | ✅ | Hex Dominant 350만(예상 300만), 사면체·스윕 50만(예상 30만). 서버·화면 같은 값 | `cfd_mesh.py`, `channel_ui/run-estimate.js` |
 | 저장 메쉬로 다시 해석 | ✅ | 형상·입출구가 같을 때 | `/api/flow/runs/<id>/solve` |
 
 ## 3 계산
@@ -127,12 +127,14 @@ FlowForm
 | 단면 속도 벡터 화살표(방향·크기·색·밀도)와 배경 컨투어 투명도(0~100 %) | ✅ | X·Y·Z 단면 전용, 벡터 켤 때 배경 자동 40 %(0 % = 벡터만), 재생·WebM 연동 | `flow_contours.section_vectors`, `channel_ui/contour-view.js` |
 | 색 범위 직접 입력 | ✅ | 물리량별, 페이지를 새로 열면 자동 | |
 | CSV(전체 셀), 케이스 ZIP, 메쉬 파일 다운로드 | ✅ | | |
+| 메싱 방법 확립(PEMFC 유로 35, 자동차 풍동 36)과 메쉬 프리셋 | ⏳35·36 | 단계와 통과 기준은 HANDOFF 명세 | `HANDOFF.md` |
 | 메쉬 독립성 GCI(3단계 계산) | ✅ | 정상 해석. 형상마다 확인 필요 | `flow_setup.grid_convergence` |
 | 유량 묶음 실행과 ΔP–Q 비교 | ✅ | 저장 메쉬에서 정상 해석 2~12개 조건 순차 실행 | [사용법](docs/USER_GUIDE.md#results) |
 | 설계 비교 표·CSV, 메쉬 비교 표, 높이별 속력 프로파일 | ✅ | 모델·메쉬·유체·GDL 혼합 경고, 수렴 미기록 구분, 조건별 ΔP–Q 곡선과 GCI 수렴 건수 표시 | `app.py` `mesh_comparison` |
 | 비정상 시간 응답 그래프(유량·ΔP) | 🟡 | 점이 저장 장면 수만큼뿐 | `flow_contours.timeline` |
 | 비정상 컨투어 재생 | ✅ | 시점 공통 색 범위, 새 시점 약 10 ms(7.8만 셀) | |
 | 매 스텝 시간 이력(ΔP·입구 유량·관찰 점 최대 8개의 p·U), 평균·진폭·주파수·St | ✅ | 2026-11-30 이후 실행만. 실제 진동 주파수 검출은 진동하는 해석으로 아직 확인 전 | `cfd_case.transient_history`·`oscillation`, `channel_ui/time-history.js` · [매 스텝 시간 이력](docs/USER_GUIDE.md) |
+| 비정상 평균 구간 자동 선택과 평균 안정성 판정(Cd, 압력차) | ✅ | MSER 시작 시각, 앞·뒤 절반 평균 차이 1 % 기준. 저장된 자동차 5 s 실행으로 확인 | `cfd_case.averaging_start`, `averaging_check` |
 | `body` 패치 항력·양력 시간 이력(`drag_n`, `lift_n`) | ✅ | Time History에서 항력·양력 시계열과 평균·진폭·주파수·St 분석. 차체 비정상 실행 실측 검증 | `cfd_case.py`, `app.py`, `channel_ui/time-history.js` |
 | 장면별 와도·Q | ✅ | 비정상 해석 저장 장면에서 표시·재생. 이전 실행은 보유 필드에 따라 마지막 시점 표시 | `cfd_case.py`, `app.py`, `channel_ui/contour-view.js` |
 | 저장 시작 시각과 장면 압축 | ✅ | 0부터 해석하고 지정 구간만 저장. 영상용 120장, float32 압축, 이전 텍스트 장면 읽기 | `flow_setup.py`, `flow_contours.py`, `channel_ui/flow.js` |

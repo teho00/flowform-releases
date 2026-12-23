@@ -240,7 +240,7 @@ export function estimateRun(input) {
 
 // Cells a method may be estimated at before meshing: cfd_mesh.SNAPPY_ESTIMATED_CELL_LIMIT
 // for Hex Dominant (snappy-hex), cfd_mesh.ESTIMATED_CELL_LIMIT for the others.
-export const ESTIMATED_CELL_LIMITS = {'snappy-hex': 1_600_000, other: 300_000};
+export const ESTIMATED_CELL_LIMITS = {'snappy-hex': 3_000_000, other: 300_000};
 // From here the app's own steps take tens of seconds each (cfd_mesh.py comment:
 // 1.6M cells took 26 s to analyse, 19 s to load contours, 15 s per mesh preview).
 const LARGE_MESH_CELLS = 500_000;

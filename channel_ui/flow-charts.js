@@ -147,7 +147,7 @@ export function renderPathPressureChart(svg, data, width, height, {
   // Hover guide: a vertical line, one dot per line at the nearest bin, and the small tip box.
   const guide = svgNode('g', {visibility: 'hidden', 'pointer-events': 'none'});
   const guideLine = svgNode('line', {y1: y0, y2: y1, stroke: 'currentColor', opacity: 0.55, 'stroke-dasharray': '3 3'});
-  const dots = drawn.map(({color}) => svgNode('circle', {r: 3.5, fill: color, stroke: '#0b121e', 'stroke-width': 1}));
+  const dots = drawn.map(({color}) => svgNode('circle', {r: 3.5, fill: color, stroke: 'var(--field, #0b121e)', 'stroke-width': 1}));
   guide.append(guideLine, ...dots);
   frag.append(guide);
   svg.replaceChildren(frag);
@@ -357,13 +357,13 @@ export function renderDpQChart(svg, rows, width = 700, height = 260, {
     }
     for (const item of ser.items) {
       const cx = xOf(item.flow_ml_min), cy = yOf(item.pressure_drop_pa);
-      frag.append(svgNode('circle', {cx, cy, r: 4.2, fill: item.converged === true ? ser.color : '#0b121e',
+      frag.append(svgNode('circle', {cx, cy, r: 4.2, fill: item.converged === true ? ser.color : 'var(--field, #0b121e)',
         stroke: ser.color, 'stroke-width': 1.7}));
       pointRecords.push({cx, cy, color: ser.color, item, seriesName: ser.name});
     }
   }
 
-  const ring = svgNode('circle', {r: 6.5, fill: 'none', stroke: '#eef5fc', 'stroke-width': 1.5, visibility: 'hidden', 'pointer-events': 'none'});
+  const ring = svgNode('circle', {r: 6.5, fill: 'none', stroke: 'var(--ink, #eef5fc)', 'stroke-width': 1.5, visibility: 'hidden', 'pointer-events': 'none'});
   frag.append(ring);
   svg.replaceChildren(frag);
 

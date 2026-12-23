@@ -1447,7 +1447,7 @@ const conditionsKey = 'flowform-flow-conditions-v1';
 const conditionProjects = 20;
 const conditionFields = ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature',
   'inlet-condition', 'inlet-unit', 'inlet-flow-basis', 'inlet-flow-ref', 'pemfc-area', 'pemfc-current', 'pemfc-target-lambda',
-  'inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'compute-backend', 'end-time',
+  'inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'convection-scheme', 'compute-backend', 'end-time',
   'time-step-mode', 'time-step', 'save-mode', 'save-start', 'save-video-seconds', 'save-video-fps', 'save-count', 'save-interval', 'save-vorticity', 'mesh-size', 'mesh-method',
   'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'surface-refinement-target',
   'refinement-box-level', ...boxCoordIds, 'outer-auto-role', 'ground-speed', 'gdl-enabled', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through'];
@@ -1495,7 +1495,7 @@ function restoreConditions(source) {
   };
   for (const id of ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature', 'inlet-condition', 'inlet-flow-basis', 'inlet-flow-ref', 'pemfc-area', 'pemfc-current', 'pemfc-target-lambda']) set(id);
   showInletUnits('', values['inlet-unit']);
-  for (const id of ['inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'end-time', 'time-step-mode',
+  for (const id of ['inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'convection-scheme', 'end-time', 'time-step-mode',
     'time-step', 'save-mode', 'save-start', 'save-video-seconds', 'save-video-fps', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness',
     'curvature-refinement', 'surface-refinement-target', 'refinement-box-level', ...boxCoordIds, 'outer-auto-role', 'ground-speed', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through', 'gdl-face']) set(id);
   byId('save-vorticity').checked = values['save-vorticity'] === true;
@@ -1639,6 +1639,7 @@ async function loadDomain(source) {
         if (restored) byId('pick-status').textContent += ' 지난 해석 조건(유체·입구·솔버·메쉬)를 불러왔습니다.';
       }
       showProgress(shownRun);
+      if (!chosen) refresh();
     }
   } catch (error) {
     if (version === domainVersion) byId('domain-status').textContent = error.message;
@@ -1652,9 +1653,10 @@ function runLabel(run) {
     : run.setup?.mode === 'transient' ? '비정상 유동' : '정상 유동';
   const gpu = !run.mesh_only && run.setup?.compute_backend === 'gpu-pressure' ? ' · GPU 압력' : '';
   const sst = !run.mesh_only && run.setup?.flow_model === 'kOmegaSST' ? ' · 난류 SST' : '';
+  const scheme = !run.mesh_only && run.setup?.convection_scheme === 'linearUpwind' ? ' · 2차 대류항' : '';
   const gdl = run.setup?.gdl ? ' · GDL ' + format(run.setup.gdl.thickness_mm, 'mm') : '';
   const inlet = inletSizeText(run.setup?.inlet);
-  return (inlet ? inlet + ' · ' : '') + type + sst + gdl + gpu + ' · ' + format(run.setup?.mesh_mm, 'mm') + (run.source_mesh_id ? ' · 저장 메쉬 사용' : '');
+  return (inlet ? inlet + ' · ' : '') + type + sst + scheme + gdl + gpu + ' · ' + format(run.setup?.mesh_mm, 'mm') + (run.source_mesh_id ? ' · 저장 메쉬 사용' : '');
 }
 
 // "입구 2 × 1 mm": what tells otherwise same-named design runs apart.
@@ -1722,6 +1724,7 @@ function conditionFacts(run) {
   else if (setup.inlet_speed_m_s > 0) parts.push('입구 ' + format(setup.inlet_speed_m_s, 'm/s'));
   if (brief.re > 0) parts.push('Re ' + format(brief.re));
   if (setup.mode === 'transient' && setup.end_time_s > 0) parts.push(format(setup.end_time_s, 's') + '까지');
+  if (setup.convection_scheme === 'linearUpwind') parts.push('2차 대류항');
   if (setup.gdl) parts.push('GDL ' + format(setup.gdl.thickness_mm, 'mm'));
   if (setup.compute_backend === 'gpu-pressure') parts.push('GPU');
   const processes = run.solver_settings?.processes;
@@ -2047,7 +2050,8 @@ function thumbnailImage(viewport, canvas) {
   output.height = Math.max(1, Math.round(height * scale));
   const context = output.getContext('2d', {alpha: false});
   if (!context) return null;
-  context.fillStyle = '#132136';
+  const cssColor = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+  context.fillStyle = cssColor('--pair-bg', '#132136');
   context.fillRect(0, 0, output.width, output.height);
   if (!viewport.captureTo(context, 0, 0, output.width, output.height)) return null;
   return encodeThumbnail(output);
@@ -2238,7 +2242,8 @@ function meshSectionThumbnail(cut, axis) {
   output.width = 256;
   output.height = 154;
   const context = output.getContext('2d', {alpha: false});
-  context.fillStyle = '#132136';
+  const cssColor = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+  context.fillStyle = cssColor('--pair-bg', '#132136');
   context.fillRect(0, 0, output.width, output.height);
   const bounds = cut.bounds_mm;
   const scale = Math.min((output.width - 18) / (bounds[u + 3] - bounds[u]), (output.height - 18) / (bounds[v + 3] - bounds[v]));
@@ -2251,7 +2256,7 @@ function meshSectionThumbnail(cut, axis) {
     context.lineTo(x(b), y(b));
   }
   context.lineWidth = 0.7;
-  context.strokeStyle = '#89c8c6';
+  context.strokeStyle = cssColor('--mesh-thumb-line', '#89c8c6');
   context.stroke();
   return encodeThumbnail(output);
 }
@@ -3643,7 +3648,7 @@ function showResults(run) {
   empty.hidden = Boolean(summary) || live;
   empty.textContent = run?.result_error || (run?.setup?.mesh_only || run?.mesh_only
     ? '메쉬 생성 실행에는 계산한 압력과 속도 값이 없습니다.'
-    : '유동해석이 완료되면 입구와 출구의 평균 압력 및 셀별 속도를 표시합니다.');
+    : '유동해석이 완료되면 결과를 표시합니다. 지난 결과는 실행 기록에서 여세요.');
   download('csv-link', run, 'csv', 'profile.csv');
   download('case-link', summary ? run : null, 'case', 'case.zip');
   notice('sample-result-note', summary && run.result_source === 'sample'
@@ -3676,19 +3681,19 @@ function showResults(run) {
   if (key === resultKey) return;
   resultKey = key;
   if (!summary) return;
-  resultExtras = {aero: null, drop: null, cv: null};
+  resultExtras = {aero: null, aeroError: '', drop: null, cv: null};
   renderResultSummary(run);
-  // Runs saved before the averaging window (transient) or the Cd check (steady) was stored are read again.
+  // Runs saved before the averaging check (transient) or the Cd check (steady) was stored are read again.
   const stored = summary.aerodynamics;
-  if (stored && externalFlow(run.setup) && !Number.isFinite(stored.avg_start_s) && !stored.cd_state) refreshAerodynamics(run, null);
-  refreshMeanDrop(run, averagingStart(run));
+  if (stored && externalFlow(run.setup) && !stored.avg_state && !stored.cd_state) refreshAerodynamics(run, null);
+  refreshMeanDrop(run, null);
   drawChart(run.profile);
 }
 
 let aeroRequestVersion = 0;
 let dropRequestVersion = 0;
 // Values that arrive after the summary: recomputed forces, mean pressure drop, channel flow spread.
-let resultExtras = {aero: null, drop: null, cv: null};
+let resultExtras = {aero: null, aeroError: '', drop: null, cv: null};
 // The user's own choice of result type per run, when the automatic one is not what they want to read.
 const resultViews = new Map();
 
@@ -3713,10 +3718,17 @@ function forceText(value, std) {
 }
 // Averages leave out the start-up: the second half of the run, or the window the forces were averaged over.
 // The headline and the time history both start here, so their means agree.
-function averagingStart(run) {
-  if (!run?.summary) return 0;
-  const stored = externalFlow(run.setup) ? run.summary.aerodynamics?.avg_start_s : null;
-  return Number((Number.isFinite(stored) ? stored : Number(run.summary.time_directory) / 2).toPrecision(6));
+// Whether the shown time mean holds (cfd_case.averaging_check).
+function averagingCheck(name, window, digits = value => format(value)) {
+  const span = `${format(window.avg_start_s ?? window.start_s)}~${format(window.avg_end_s ?? window.end_s)} s`;
+  const shift = format(window.avg_shift_percent, '%');
+  if (window.avg_state === 'settled') return [`${name} 평균 안정 · 앞뒤 차이 ${shift}`, ''];
+  if (window.avg_state === 'drifting') return [`${name} 평균 변화 중 · 앞뒤 차이 ${shift}`,
+    `더 계산 필요: ${name} 평균이 아직 변합니다. 평균 구간 ${span}의 앞 절반 ${digits(window.avg_first_mean)}, 뒤 절반 ${digits(window.avg_second_mean)}입니다(기준 1 %).`
+      + (window.avg_auto ? ' 종료 시간을 늘려 다시 계산하세요.' : ' 분석 시작을 비워 자동으로 두거나, 종료 시간을 늘려 다시 계산하세요.')];
+  return [`${name} 평균 판정 불가`, `더 계산 필요: 평균 구간 ${span}이 짧아 ${name} 평균이 안정됐는지 판정할 수 없습니다.`
+    + (window.avg_min_window_s > 0 ? ` 물체 주위 흐름에는 평균 구간이 ${format(window.avg_min_window_s, 's')} 이상 필요합니다.` : '')
+    + (window.avg_auto ? ' 종료 시간을 늘리세요.' : ' 분석 시작을 앞당기거나 종료 시간을 늘리세요.')];
 }
 const spreadText = (std, unit = '') => Number.isFinite(std) ? '± ' + format(std, unit) : '';
 const joinText = (...parts) => parts.filter(Boolean).join(' · ');
@@ -3724,7 +3736,7 @@ const joinText = (...parts) => parts.filter(Boolean).join(' · ');
 function externalHeadline(aero) {
   const window = !aero.time_averaged ? '마지막 반복값'
     : Number.isFinite(aero.avg_start_s) && Number.isFinite(aero.avg_end_s)
-      ? `${format(aero.avg_start_s)}~${format(aero.avg_end_s)} s 평균` : '0초부터 평균';
+      ? `${format(aero.avg_start_s)}~${format(aero.avg_end_s)} s ${aero.avg_auto ? '자동 평균' : '평균'}` : '0초부터 평균';
   const drag = Math.abs(aero.drag_pressure_n) + Math.abs(aero.drag_viscous_n ?? 0);
   const liftAxis = aero.lift_axis ? 'F' + aero.lift_axis.toLowerCase() : 'Fz';
   const [dragForce, dragSpread] = forceText(aero.drag_force_n, aero.drag_force_std_n);
@@ -3743,7 +3755,7 @@ function channelHeadline(run) {
   const drop = resultExtras.drop;
   const rows = [drop
     ? ['Pressure Drop (압력차)', format(drop.mean, 'Pa'),
-      joinText(spreadText(drop.rms, 'Pa'), `${format(drop.start_s)}~${format(drop.end_s)} s 평균`)]
+      joinText(spreadText(drop.rms, 'Pa'), `${format(drop.start_s)}~${format(drop.end_s)} s ${drop.avg_auto ? '자동 평균' : '평균'}`)]
     : ['Pressure Drop (압력차)', format(summary.pressure_drop_pa, 'Pa'),
       summary.mode === 'transient' ? '최종 시점 ' + format(Number(summary.time_directory), 's') : '입구 − 출구 평균 압력']];
   if (setup?.gdl) {
@@ -3794,7 +3806,13 @@ function resultChecks(run, type, aero) {
       else add('Cd 안정성 판정 불가', aero.cd_state === 'short'
         ? `반복이 ${aero.cd_iterations}회라 Cd가 안정됐는지 판정할 수 없습니다(200회 이상 필요).` : '물체 힘 기록이 없어 Cd가 안정됐는지 판정할 수 없습니다.');
     }
-  } else add('비정상 · 정상성 미판정');
+  } else {
+    const drop = resultExtras.drop;
+    if (resultExtras.aeroError) add('분석 시작 확인', resultExtras.aeroError + ' 위 값은 이전 구간의 평균입니다.');
+    if (type === 'external' && aero?.avg_state) add(...averagingCheck('Cd', aero));
+    else if (type !== 'external' && drop?.avg_state) add(...averagingCheck('압력차', drop, value => format(value, 'Pa')));
+    else add('비정상 · 평균 안정성 미판정');
+  }
   add('유량 불일치 ' + format(summary.flux_imbalance_percent, '%'));
   if (reynolds) add('Re ' + formatCount(Math.round(reynolds.re)) + ' · ' + (sst ? 'k-ω SST' : '층류'),
     reynoldsWarns(reynolds) ? reynoldsText({...reynolds, peak: false}) : '');
@@ -3882,7 +3900,7 @@ function chooseResultType(type) {
   resultViews.set(shownRun.id, type);
   renderResultSummary(shownRun);
   updatePathPressure(type === 'external' ? null : shownRun);
-  if (!resultExtras.drop) refreshMeanDrop(shownRun, averagingStart(shownRun));
+  if (!resultExtras.drop) refreshMeanDrop(shownRun, null);
 }
 for (const tab of resultTabs) {
   tab.onclick = () => chooseResultType(tab.dataset.resultType);
@@ -3905,21 +3923,28 @@ async function refreshAerodynamics(run, startSec = null) {
     if (version !== aeroRequestVersion || shownRun?.id !== run.id) return;
     if (result?.available && result.aerodynamics) {
       resultExtras.aero = result.aerodynamics;
+      resultExtras.aeroError = '';
       renderResultSummary(shownRun);
     }
-  } catch { /* Keep stored summary.aerodynamics when recomputation is unavailable. */ }
+  } catch (error) {
+    // Stored values stay when recomputation is unavailable; a start the user chose must say why it was not used.
+    if (startSec === null || version !== aeroRequestVersion || shownRun?.id !== run.id) return;
+    resultExtras.aeroError = error.message;
+    renderResultSummary(shownRun);
+  }
 }
 
-// Mean pressure drop from startSec on. Not when the inlet flow changed during the run: a mean over
-// different flow rates answers nothing, so the final value stays.
+// Mean pressure drop from startSec on (null: automatic). Not when the inlet flow changed inside that
+// window: a mean over different flow rates answers nothing, so the final value stays.
 async function refreshMeanDrop(run, startSec) {
   const version = ++dropRequestVersion;
   if (!run?.summary || run.mesh_only || run.setup?.mode !== 'transient' || resultType(run) === 'external') return;
   try {
     const result = await request(runPath + '/' + run.id + '/history?'
-      + new URLSearchParams({signal: 'pressure_drop_pa', start: String(startSec)}));
+      + new URLSearchParams({signal: 'pressure_drop_pa', start: String(startSec ?? 'auto')}));
     if (version !== dropRequestVersion || shownRun?.id !== run.id) return;
-    resultExtras.drop = result.available && !result.responses?.length && result.analysis || null;
+    resultExtras.drop = result.available && result.analysis
+      && (result.responses ?? []).every(change => change.time_s <= result.analysis.start_s) ? result.analysis : null;
     renderResultSummary(shownRun);
   } catch { /* Keep the final value when the step history is unavailable. */ }
 }
@@ -4089,15 +4114,27 @@ function showRun(run) {
   refreshButtons();
 }
 
+// What the page opens on without ?run=: the run in progress, else the newest one of the open project.
+// Another project's result must not look like the result of this shape; History still lists it.
+function openingRun(runs) {
+  const active = runs.find(run => run.status === 'running') || runs.find(run => run.status === 'queued');
+  const source = documentState ?? savedProject;
+  if (active || !source) return active ?? runs[0];
+  // Unnamed projects all share the server's default name, so the inlet and outlet must be on this shape too.
+  const name = projectName(source)?.trim() || 'CAD 프로젝트';
+  return runs.find(run => run.setup?.project_name?.trim() === name
+    && planarFaces.has(run.setup.inlet?.ref) && planarFaces.has(run.setup.outlet?.ref));
+}
+
 async function refresh() {
   clearTimeout(pollId);
   const version = ++refreshVersion;
   try {
     const {runs,queue} = await request(runPath);
     if (version !== refreshVersion) return;
-    if (!chosen && runs.length) chooseRun(runs[0].id, 'replaceState');
+    if (!chosen) chooseRun(openingRun(runs)?.id ?? null, 'replaceState');
     const selected = runs.find((run) => run.id === chosen);
-    if (!selected && chosen) chooseRun(runs[0]?.id ?? null, 'replaceState');
+    if (!selected && chosen) chooseRun(openingRun(runs)?.id ?? null, 'replaceState');
     const finishedKey=runs.filter(r=>r.status==='complete' && r.setup.refinement_group).map(r=>r.id).join(',');
     if(comparison.dataset.finished!==finishedKey) {comparison.dataset.finished=finishedKey;compareMeshes();}
     historyThumbnailRuns = runs;
@@ -4462,6 +4499,7 @@ function boundaryInputs(prefix, area) {
   return {
     inlet_speed_m_s: inletSpeed(prefix, area),
     flow_model: value('flow-model'),
+    convection_scheme: value('convection-scheme'),
     inlet_kind: value('inlet-condition'),
     inlet_unit: value('inlet-unit'),
     outlet_mode: value('outlet-mode'),
@@ -4588,6 +4626,9 @@ function openMeshSolveDialog() {
   refreshFluidNote('saved-');
   // Start from the saved model; the Reynolds number re-checks it as conditions change.
   byId('saved-flow-model').value = setup.flow_model ?? 'laminar';
+  byId('saved-convection-scheme').value = setup.convection_scheme ?? 'upwind';
+  byId('saved-max-courant').value = String(setup.max_courant ?? 0.5);
+  byId('saved-init-steady').checked = false;
   modelChosen['saved-'] = false;
   const inletArea = sourceInletArea(solveSource);
   if (!(inletArea > 0)) byId('saved-inlet-condition').value = 'speed';
@@ -4641,6 +4682,14 @@ async function submitSavedMesh(event) {
   refreshButtons();
   notice('mesh-solve-error', '');
   notice('request-error', '');
+  if (byId('saved-mode').value === 'transient') {
+    if (byId('saved-time-step-mode').value === 'adaptive') {
+      body.max_courant = Number(byId('saved-max-courant').value) || 0.5;
+    }
+    if (byId('saved-init-steady').checked && !byId('saved-init-steady').disabled) {
+      body.init_from_steady = true;
+    }
+  }
   try {
     Object.assign(body,timedInputs('saved-'));
     const input=estimateInput('saved-');
@@ -4886,12 +4935,12 @@ if (meshSweepExportBtn) {
         const model = meshModel(data, axis, wireframe);
         meshViewport.setModel(model);
         if (model.domain || model.wireframe) meshViewport.setFocus('domain');
-        ctx.fillStyle = '#101923';
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--scene-bg').trim() || '#101923';
         ctx.fillRect(0, 0, output.width, output.height);
         if (!meshViewport.captureTo(ctx, 0, 46, output.width, output.height - 46)) {
           throw new Error('메쉬 단면을 화면에 표시한 상태에서 다시 영상으로 저장해 주세요.');
         }
-        ctx.fillStyle = '#eef5fc';
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--ink').trim() || '#eef5fc';
         ctx.font = '600 15px system-ui, sans-serif';
         ctx.fillText('Mesh (메쉬) · ' + axis.toUpperCase() + ' = ' + captureLength(data.section_position_mm), 14, 20, output.width - 28);
         ctx.font = '13px system-ui, sans-serif';
@@ -5161,6 +5210,22 @@ function showTimeStep(prefix) {
   const end = byId(prefix + 'end-time').valueAsNumber;
   const count = byId(prefix + 'time-step').valueAsNumber;
   const fixed = byId(prefix + 'time-step-mode').value === 'fixed';
+  const transient = byId(prefix + 'mode').value === 'transient';
+  const maxCoEl = byId(prefix + 'max-courant');
+  if (maxCoEl) {
+    const showCo = transient && !fixed;
+    byId(prefix + 'max-courant-field').hidden = !showCo;
+    maxCoEl.disabled = !showCo;
+  }
+  const initField = byId(prefix + 'init-steady-field');
+  if (initField) {
+    const canInit = transient && solveSource?.status === 'complete' && !solveSource?.mesh_only
+      && solveSource?.setup?.mode === 'steady';
+    initField.hidden = !canInit;
+    byId(prefix + 'init-steady-note').hidden = !canInit;
+    byId(prefix + 'init-steady').disabled = !canInit;
+    if (!canInit) byId(prefix + 'init-steady').checked = false;
+  }
   byId(prefix + 'time-step-label').textContent = fixed ? 'Solver Steps (솔버 스텝 수)' : 'Base Solver Steps (기준 솔버 스텝 수)';
   byId(prefix + 'time-step-preview').textContent = end > 0 && count > 0
     ? (fixed ? '고정 Δt = ' : '최대 Δt = ') + format(end / count, 's')
@@ -5449,7 +5514,6 @@ const timeHistory = createTimeHistory(request, {
     refreshMeanDrop(run, startSec);
   },
   opensOnDrag: run => resultType(run) === 'external',
-  initialStart: averagingStart,
 });
 
 let pathPressureData = null;

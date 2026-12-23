@@ -594,3 +594,43 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(setup["pemfc"], {"active_area_cm2": 1.0, "current_density_a_cm2": 2.0})
         with self.assertRaisesRegex(ValueError, "표준상태 기준 온도"):
             flow_setup.parse({**base, "inlet_flow_ref_c": 15})
+
+    def test_convection_scheme_validation(self):
+        base = {
+            "document": {"version": 1, "operations": [{"type": "serpentine"}]},
+            "inlet_ref": "face-in", "outlet_ref": "face-out", "mesh_method": "hex-sweep",
+            "mesh_mm": 0.5, "mode": "steady", "fluid": "air",
+            "rho": 1.2, "mu": 1.8e-5, "inlet_speed_m_s": 1.0, "outlet_pressure_pa": 0.0,
+        }
+        setup_default, _ = flow_setup.parse(base)
+        self.assertEqual(flow_setup.convection_scheme(setup_default), "upwind")
+        setup_2nd, _ = flow_setup.parse({**base, "convection_scheme": "linearUpwind"})
+        self.assertEqual(setup_2nd["convection_scheme"], "linearUpwind")
+        with self.assertRaisesRegex(ValueError, "대류항 기법"):
+            flow_setup.parse({**base, "convection_scheme": "invalid"})
+
+    def test_max_courant_and_init_from_steady(self):
+        saved = {
+            "mode": "steady", "fluid": "air", "rho": 1.2, "mu": 1.8e-5,
+            "inlet_speed_m_s": 10.0, "outlet_pressure_pa": 0.0,
+            "mesh_method": "snappy-hex", "mesh_mm": 10.0,
+        }
+        tr = flow_setup.apply_conditions(saved, {
+            "mode": "transient", "end_time_s": 2.0, "time_step_mode": "adaptive",
+            "step_count": 200, "max_courant": 1.0, "init_from_steady": True,
+        })
+        self.assertEqual(tr["max_courant"], 1.0)
+        self.assertTrue(tr["init_from_steady"])
+        with self.assertRaisesRegex(ValueError, "최대 쿠랑 수"):
+            flow_setup.apply_conditions(saved, {
+                "mode": "transient", "end_time_s": 2.0, "time_step_mode": "adaptive",
+                "step_count": 200, "max_courant": 5.0,
+            })
+        with self.assertRaisesRegex(ValueError, "자동"):
+            flow_setup.apply_conditions(saved, {
+                "mode": "transient", "end_time_s": 2.0, "time_step_mode": "fixed",
+                "step_count": 200, "max_courant": 1.0,
+            })
+        back_steady = flow_setup.apply_conditions(tr, {"mode": "steady"})
+        self.assertNotIn("max_courant", back_steady)
+        self.assertNotIn("init_from_steady", back_steady)

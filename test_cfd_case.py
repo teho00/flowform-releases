@@ -747,11 +747,36 @@ class CfdCaseTests(unittest.TestCase):
         self.assertEqual(default_aero["avg_samples"], 2)
         self.assertAlmostEqual(default_aero["avg_start_s"], 0.5)
         self.assertAlmostEqual(default_aero["drag_force_n"], 60.0, places=6)
-        # Explicit start = 0.0 -> average of (200, 50, 70) = 106.6667 N
+        # Explicit start = 0.0 -> trapezoidal time-weighted mean over [0.2, 1.0] s:
+        # (0.3 * (200 + 50)/2 + 0.5 * (50 + 70)/2) / 0.8 = 67.5 / 0.8 = 84.375 N
         full_aero = cfd_case.aerodynamics(self.case, setup, start=0.0)
         self.assertEqual(full_aero["avg_samples"], 3)
         self.assertAlmostEqual(full_aero["avg_start_s"], 0.2)
-        self.assertAlmostEqual(full_aero["drag_force_n"], (200 + 50 + 70) / 3, places=6)
+        self.assertAlmostEqual(full_aero["drag_force_n"], 84.375, places=6)
+        # A start past the record must not silently return the mean over the whole run.
+        with self.assertRaisesRegex(ValueError, "평균할 기록이 없습니다"):
+            cfd_case.aerodynamics(self.case, setup, start=2.0)
+
+    def test_averaging_start_skips_the_start_up_and_checks_the_mean(self):
+        times = [2 * (i / 4000) ** 1.2 for i in range(4001)]  # Uneven steps, 0~2 s.
+        wave = [0.27 + 0.1 * math.exp(-t / 0.15) + 0.01 * math.sin(2 * math.pi * 4 * t) for t in times]
+        start = cfd_case.averaging_start(times, wave)
+        self.assertTrue(0.3 < start < 1.0, start)
+        window = [(t, v) for t, v in zip(times, wave) if t >= start]
+        check = cfd_case.averaging_check(*zip(*window), 0.5)
+        self.assertEqual(check["avg_state"], "settled")
+        self.assertAlmostEqual((check["avg_first_mean"] + check["avg_second_mean"]) / 2, 0.27, delta=0.001)
+        self.assertEqual(cfd_case.averaging_check(*zip(*window), 5.0)["avg_state"], "short")
+        # Still changing at the end: the last quarter is averaged and reported as not settled.
+        ramp = [0.27 + 0.1 * t for t in times]
+        start = cfd_case.averaging_start(times, ramp)
+        self.assertAlmostEqual(start, 1.5, delta=0.01)
+        window = [(t, v) for t, v in zip(times, ramp) if t >= start]
+        self.assertEqual(cfd_case.averaging_check(*zip(*window))["avg_state"], "drifting")
+        # Values before the last inlet change never enter, however late it is.
+        step = [1.0 if t < 1.8 else 2.0 for t in times]
+        self.assertGreaterEqual(cfd_case.averaging_start(times, step, floor=1.8), 1.8)
+        self.assertIsNone(cfd_case.averaging_start(times[:5], wave[:5]))
 
     def test_freestream_and_moving_ground_fields_and_snappy_dict(self):
         setup = {
@@ -781,7 +806,7 @@ class CfdCaseTests(unittest.TestCase):
         self.assertIn("inletOutlet", k_text)
         self.assertIn("inletOutlet", w_text)
         self.assertIn("nutUSpaldingWallFunction", nut_text)
-        # snappyHexMeshDict & mergeWallsDict: freestream is a non-layered patch, movingGround gets layers and stays independent
+        # snappyHexMeshDict & mergeWallsDict: freestream is a non-layered patch, movingGround skips layers and stays independent
         surface = {
             "bounds_mm": [-50.0, -50.0, 0.0, 50.0, 50.0, 50.0],
             "inside_mm": [0.0, 0.0, 25.0],
@@ -797,9 +822,111 @@ class CfdCaseTests(unittest.TestCase):
         snappy = (self.case / "system/snappyHexMeshDict").read_text(encoding="utf-8")
         merge = (self.case / "system/mergeWallsDict").read_text(encoding="utf-8")
         self.assertIn("freestream { level (0 0); patchInfo { type patch; } }", snappy)
-        self.assertIn("movingGround { nSurfaceLayers 3; }", snappy)
+        self.assertIn("movingGround { nSurfaceLayers 0; }", snappy)
+        self.assertIn("wall_1 { nSurfaceLayers 3; }", snappy)
+        self.assertIn(f"minVol {cfd_case.foam_number(1e-9 * (setup['mesh_mm'] / 1000) ** 3)};", snappy)
+        self.assertIn("maxBoundarySkewness 4;", snappy)
         self.assertNotIn("movingGround", merge)
         self.assertIn("name body;", merge)
+
+    def test_convection_scheme_upwind_default_and_linear_upwind(self):
+        inlet = {"normal": [-1, 0, 0], "area_mm2": 4.0, "perimeter_mm": 8.0}
+        cfd_case.prepare(self.case, {**STEADY, "inlet": inlet, "flow_model": "kOmegaSST"})
+        default_schemes = self.stored("system/fvSchemes")
+        self.assertIn("gradSchemes { default Gauss linear; }", default_schemes)
+        self.assertIn("div(phi,U) bounded Gauss upwind;", default_schemes)
+        self.assertIn("div(phi,k) bounded Gauss upwind;", default_schemes)
+        self.assertTrue(cfd_case.same_solver_settings({"profile": cfd_case.SOLVER_PROFILE}))
+        self.assertFalse(cfd_case.same_solver_settings({"profile": cfd_case.SOLVER_PROFILE, "convection_scheme": "linearUpwind"}))
+
+        cfd_case.prepare(self.case, {**STEADY, "inlet": inlet, "flow_model": "kOmegaSST", "convection_scheme": "linearUpwind"})
+        steady_2nd = self.stored("system/fvSchemes")
+        self.assertIn("gradSchemes { default cellLimited Gauss linear 1; }", steady_2nd)
+        self.assertIn("div(phi,U) bounded Gauss linearUpwind grad(U);", steady_2nd)
+        self.assertIn("div(phi,k) bounded Gauss upwind;", steady_2nd)
+
+        cfd_case.prepare(self.case, {**TRANSIENT, "inlet": inlet, "flow_model": "kOmegaSST", "convection_scheme": "linearUpwind"})
+        transient_2nd = self.stored("system/fvSchemes")
+        self.assertIn("gradSchemes { default cellLimited Gauss linear 1; }", transient_2nd)
+        self.assertIn("div(phi,U) Gauss linearUpwind grad(U);", transient_2nd)
+        self.assertIn("div(phi,k) Gauss upwind;", transient_2nd)
+
+    def test_time_weighted_mean_std_adaptive_steps(self):
+        # First interval dt=0.1 holds values 0..10 (avg 5), second dt=0.9 holds constant 10.
+        times = [0.0, 0.1, 1.0]
+        values = [0.0, 10.0, 10.0]
+        mean, std = cfd_case._time_weighted_mean_std(times, values)
+        # Arithmetic mean would be 6.67; trapezoidal time-weighted mean is 0.1*5 + 0.9*10 = 9.5.
+        self.assertAlmostEqual(mean, 9.5, places=6)
+        self.assertGreater(std, 0.0)
+        self.assertAlmostEqual(cfd_case._time_weighted_mean_std([0.0, 0.0], [3.0, 7.0])[0], 5.0, places=6)
+
+    def test_should_early_stop_external_checks_drag_and_lift(self):
+        dp = {i: 10.0 for i in range(1, 201)}
+        res = [{"p": 1e-6, "Ux": 1e-6, "Uy": 1e-6, "Uz": 1e-6, "k": 1e-6, "omega": 1e-6} for _ in range(20)]
+        # Internal flow still early-stops on dp + residuals alone.
+        self.assertIsNotNone(cfd_case.should_early_stop(res, dp, "kOmegaSST", external=False))
+        # External flow refuses to stop without settled drag/lift history.
+        self.assertIsNone(cfd_case.should_early_stop(res, dp, "kOmegaSST", external=True))
+        osc_drag = [100.0 + (2.0 if i % 2 else -2.0) for i in range(200)]
+        flat_lift = [0.0] * 200
+        self.assertIsNone(cfd_case.should_early_stop(res, dp, "kOmegaSST", external=True,
+                                                     drag_history=osc_drag, lift_history=flat_lift))
+        flat_drag = [100.0 + (0.2 if i % 2 else -0.2) for i in range(200)]
+        noisy_lift = [2.0 if i % 2 else -2.0 for i in range(200)]
+        self.assertIsNone(cfd_case.should_early_stop(res, dp, "kOmegaSST", external=True,
+                                                     drag_history=flat_drag, lift_history=noisy_lift))
+        hit = cfd_case.should_early_stop(res, dp, "kOmegaSST", external=True,
+                                         drag_history=flat_drag, lift_history=flat_lift)
+        self.assertIsNotNone(hit)
+        self.assertIn("cd_band_percent", hit)
+        self.assertIn("cl_band_percent_of_cd", hit)
+
+        # Stationary limit-cycle oscillation (>= 600 iter, stable mean, bounded amplitude)
+        dp_long = {i: 1.0 for i in range(1, 701)}
+        res_osc = [{"p": 3e-3, "Ux": 5e-4, "Uy": 7e-3, "Uz": 3e-3, "k": 1e-3, "omega": 2e-5} for _ in range(20)]
+        osc_d = [100.0 + (1.2 if i % 2 else -1.2) for i in range(700)]
+        osc_l = [8.0 + (10.0 if i % 2 else -10.0) for i in range(700)]
+        hit_osc = cfd_case.should_early_stop(res_osc, dp_long, "kOmegaSST", external=True,
+                                             drag_history=osc_d, lift_history=osc_l)
+        self.assertIsNotNone(hit_osc)
+        self.assertEqual(hit_osc.get("reason"), "oscillating_settled")
+        # Growing amplitude or drifting mean must NOT early-stop.
+        drifting_d = [100.0 + 0.01 * i + (1.2 if i % 2 else -1.2) for i in range(700)]
+        self.assertIsNone(cfd_case.should_early_stop(res_osc, dp_long, "kOmegaSST", external=True,
+                                                     drag_history=drifting_d, lift_history=osc_l))
+
+    def test_max_courant_and_copy_initial_fields(self):
+        inlet = {"normal": [-1, 0, 0], "area_mm2": 4.0, "perimeter_mm": 8.0}
+        cfd_case.prepare(self.case, {**TRANSIENT, "inlet": inlet, "flow_model": "kOmegaSST", "max_courant": 1.0})
+        control = self.stored("system/controlDict")
+        self.assertIn("maxCo 1;", control)
+        self.assertTrue(cfd_case.same_solver_settings({"profile": cfd_case.SOLVER_PROFILE}))
+        self.assertFalse(cfd_case.same_solver_settings({"profile": cfd_case.SOLVER_PROFILE, "max_courant": 1.0}))
+
+        # Seed a mock steady source case with nonuniform U/p/k/omega/nut and splice into target 0/
+        src = self.case.parent / "steady_src"
+        src_t = src / "200"
+        src_t.mkdir(parents=True, exist_ok=True)
+        for name, block in (
+            ("U", "internalField   nonuniform List<vector>\n2\n(\n(10 0 0)\n(11 0.5 0)\n)\n;"),
+            ("p", "internalField   nonuniform List<scalar>\n2\n(\n1.5\n2.5\n)\n;"),
+            ("k", "internalField   uniform 0.42;"),
+            ("omega", "internalField   uniform 12.3;"),
+            ("nut", "internalField   uniform 0.001;"),
+        ):
+            (src_t / name).write_text(f"FoamFile {{ version 2.0; }}\n{block}\nboundaryField {{ inlet {{ type fixedValue; value uniform 999; }} }}\n", encoding="utf-8")
+
+        copied = cfd_case.copy_initial_fields(src, self.case, {"flow_model": "kOmegaSST"})
+        self.assertEqual(copied, ["U", "p", "k", "omega", "nut"])
+        u_dst = self.stored("0/U")
+        p_dst = self.stored("0/p")
+        self.assertIn("nonuniform List<vector>\n2\n(\n(10 0 0)\n(11 0.5 0)\n)\n;", u_dst)
+        self.assertNotIn("999", u_dst)
+        self.assertIn("nonuniform List<scalar>\n2\n(\n1.5\n2.5\n)\n;", p_dst)
+        self.assertIn("uniform 0.42;", self.stored("0/k"))
+        self.assertIn("uniform 12.3;", self.stored("0/omega"))
+        self.assertIn("uniform 0.001;", self.stored("0/nut"))
 
 
 if __name__ == "__main__":

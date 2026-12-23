@@ -412,6 +412,20 @@ class DesktopFallbackTest(unittest.TestCase):
         self.assertGreaterEqual(seen[-1], 95)
         self.assertLess(seen[-1], 100)
 
+    def test_condition_key_separates_convection_scheme(self):
+        sys.path.insert(0, str(APP.parent))
+        import app
+
+        base = {"mode": "steady", "fluid": "air", "rho": 1.2, "mu": 1.8e-5, "flow_model": "kOmegaSST"}
+        k_default = app.FlowRuns.condition_key(base)
+        k_upwind = app.FlowRuns.condition_key({**base, "convection_scheme": "upwind"})
+        k_linear = app.FlowRuns.condition_key({**base, "convection_scheme": "linearUpwind"})
+        self.assertEqual(k_default, k_upwind)
+        self.assertNotEqual(k_upwind, k_linear)
+
+    def test_mesh_gmsh_progress_unused_marker(self):
+        sys.path.insert(0, str(APP.parent))
+        import app
         gmsh_pct = 0
         gmsh_seen = []
         for line in (

@@ -1,8 +1,8 @@
 import {beginActivity} from '/activity.js';
 import {captureLength, createViewport, formatCount, formatDisplayNumber as format, niceStep, parseBinaryPayload, sectionEntry, shortRunId} from '/cad-view.js';
 
-import {MAX_PLAYBACK_SECONDS, blendPosition, blendScenes, playbackPlan} from '/contour-playback.js';
-import {encodeWebm, sweepPlan, webmAvailable} from '/contour-webm.js';
+import {MAX_CUSTOM_FPS, MAX_PLAYBACK_SECONDS, MIN_CUSTOM_FPS, blendPosition, blendScenes, customPlaybackPlan, playbackPlan} from '/contour-playback.js';
+import {VIDEO_PRESETS, encodeVideo, encodeWebm, estimateVideoBytes, mp4Available, sweepPlan, webmAvailable} from '/contour-webm.js';
 import {setChartPublication} from '/publication-export.js';
 
 const colors = [
@@ -155,69 +155,223 @@ function vectorArrowFaces(vectors, axis, opts, speedRange, palette = colors) {
     ? [{id: 'vec-' + idx, positions, color: colorAt(idx / (colorBins - 1), 1, palette), bias: -0.00035}] : []);
 }
 
+const PALETTE_LUTS = new WeakMap();
+const SMOOTH_GEOM_CACHE = new WeakMap();
+
+function paletteLut(palette) {
+  let lut = PALETTE_LUTS.get(palette);
+  if (!lut) {
+    lut = new Float32Array(256 * 3);
+    for (let i = 0; i < 256; i++) {
+      const c = colorAt(i / 255, 1, palette);
+      lut[i * 3] = c[0];
+      lut[i * 3 + 1] = c[1];
+      lut[i * 3 + 2] = c[2];
+    }
+    PALETTE_LUTS.set(palette, lut);
+  }
+  return lut;
+}
+
+function smoothGeometry(data) {
+  const {nPoints: nPts, nPolys, pointsF32, polyOffsets, polyIndices} = data;
+  let geom = SMOOTH_GEOM_CACHE.get(pointsF32);
+  if (geom && geom.polyOffsets === polyOffsets && geom.polyIndices === polyIndices) return geom;
+  const cnt = new Uint32Array(nPts);
+  let triCount = 0;
+  for (let i = 0; i < nPolys; i++) {
+    const s = polyOffsets[i], e = polyOffsets[i + 1];
+    const len = e - s;
+    if (len >= 3) triCount += len - 2;
+    for (let k = s; k < e; k++) cnt[polyIndices[k]] += 1;
+  }
+  const invCnt = new Float32Array(nPts);
+  for (let n = 0; n < nPts; n++) invCnt[n] = cnt[n] ? 1 / cnt[n] : 0;
+  const positions = new Float32Array(triCount * 9);
+  const triNodes = new Uint32Array(triCount * 3);
+  let pOff = 0, tOff = 0;
+  for (let i = 0; i < nPolys; i++) {
+    const s = polyOffsets[i], e = polyOffsets[i + 1];
+    if (e - s < 3) continue;
+    const n0 = polyIndices[s], p0 = n0 * 3;
+    const x0 = pointsF32[p0], y0 = pointsF32[p0 + 1], z0 = pointsF32[p0 + 2];
+    for (let k = s + 1; k + 1 < e; k++) {
+      const n1 = polyIndices[k], n2 = polyIndices[k + 1];
+      const p1 = n1 * 3, p2 = n2 * 3;
+      positions[pOff] = x0; positions[pOff + 1] = y0; positions[pOff + 2] = z0;
+      positions[pOff + 3] = pointsF32[p1]; positions[pOff + 4] = pointsF32[p1 + 1]; positions[pOff + 5] = pointsF32[p1 + 2];
+      positions[pOff + 6] = pointsF32[p2]; positions[pOff + 7] = pointsF32[p2 + 1]; positions[pOff + 8] = pointsF32[p2 + 2];
+      triNodes[tOff] = p0; triNodes[tOff + 1] = p1; triNodes[tOff + 2] = p2;
+      pOff += 9;
+      tOff += 3;
+    }
+  }
+  geom = {
+    nPts, nPolys, triCount, invCnt, positions, triNodes,
+    polyOffsets, polyIndices,
+    sum: new Float64Array(nPts),
+    nodeRgb: new Float32Array(nPts * 3),
+    vertColors: new Float32Array(triCount * 9),
+  };
+  SMOOTH_GEOM_CACHE.set(pointsF32, geom);
+  return geom;
+}
+
+function makeColorScale(low, high, useLog = false, manual = false) {
+  if (!useLog || !(high > low)) return {mode: 'linear', low, high};
+  if (low >= 0 && high > 0) {
+    const effLow = manual && low > 0 ? low : Math.max(low > 0 ? low : 0, high * 1e-4);
+    if (!(high > effLow)) return {mode: 'linear', low, high};
+    return {mode: 'log', low: effLow, high, logLow: Math.log10(effLow), logHigh: Math.log10(high)};
+  }
+  if (low < 0 && high > 0) {
+    const maxAbs = Math.max(Math.abs(low), Math.abs(high));
+    const thresh = maxAbs * 1e-3;
+    const sLow = Math.sign(low) * Math.log10(1 + Math.abs(low) / thresh);
+    const sHigh = Math.sign(high) * Math.log10(1 + Math.abs(high) / thresh);
+    return {mode: 'symlog', low, high, thresh, sLow, sHigh, span: sHigh - sLow};
+  }
+  return {mode: 'linear', low, high};
+}
+
+function scaleFraction(v, cs) {
+  if (!cs || cs.mode === 'linear') {
+    const span = cs ? cs.high - cs.low : 0;
+    return span > 0 ? (v - cs.low) / span : 0.5;
+  }
+  if (cs.mode === 'log') {
+    if (v <= cs.low) return 0;
+    if (v >= cs.high) return 1;
+    return (Math.log10(v) - cs.logLow) / (cs.logHigh - cs.logLow);
+  }
+  if (v <= cs.low) return 0;
+  if (v >= cs.high) return 1;
+  const s = Math.sign(v) * Math.log10(1 + Math.abs(v) / cs.thresh);
+  return cs.span > 0 ? (s - cs.sLow) / cs.span : 0.5;
+}
+
+function scaleTicks(cs, unitFactor = 1, minAt = 0.04, maxAt = 0.96) {
+  const ticks = [];
+  if (cs.mode === 'log') {
+    const eMin = Math.floor(cs.logLow);
+    const eMax = Math.ceil(cs.logHigh);
+    for (let e = eMin; e <= eMax; e++) {
+      const v = 10 ** e;
+      if (v > cs.low && v < cs.high) {
+        const at = (Math.log10(v) - cs.logLow) / (cs.logHigh - cs.logLow);
+        if (at >= minAt && at <= maxAt) ticks.push({at, label: format(v / unitFactor)});
+      }
+    }
+    if (ticks.length < 2) {
+      for (let e = eMin; e <= eMax; e++) {
+        for (const m of [2, 5]) {
+          const v = m * 10 ** e;
+          if (v > cs.low && v < cs.high) {
+            const at = (Math.log10(v) - cs.logLow) / (cs.logHigh - cs.logLow);
+            if (at >= minAt && at <= maxAt) ticks.push({at, label: format(v / unitFactor)});
+          }
+        }
+      }
+      ticks.sort((a, b) => a.at - b.at);
+    }
+    return ticks;
+  }
+  if (cs.mode === 'symlog') {
+    const addTick = (v) => {
+      if (v <= cs.low || v >= cs.high) return;
+      const at = scaleFraction(v, cs);
+      if (at >= minAt && at <= maxAt) ticks.push({at, label: format(v / unitFactor)});
+    };
+    addTick(0);
+    const maxAbs = Math.max(Math.abs(cs.low), Math.abs(cs.high));
+    const eMin = Math.ceil(Math.log10(cs.thresh));
+    const eMax = Math.floor(Math.log10(maxAbs));
+    for (let e = eMin; e <= eMax; e++) {
+      const v = 10 ** e;
+      addTick(-v);
+      addTick(v);
+    }
+    ticks.sort((a, b) => a.at - b.at);
+    const spaced = [];
+    for (const t of ticks) {
+      if (!spaced.length || t.at - spaced.at(-1).at >= 0.08) spaced.push(t);
+    }
+    return spaced;
+  }
+  const sLow = cs.low / unitFactor;
+  const sHigh = cs.high / unitFactor;
+  const span = sHigh - sLow;
+  if (!Number.isFinite(span) || span <= 0) return ticks;
+  const step = niceStep(span / 5);
+  if (!Number.isFinite(step) || step <= 0) return ticks;
+  for (let value = Math.ceil(sLow / step) * step; value < sHigh; value += step) {
+    const at = (value - sLow) / span;
+    if (at < minAt || at > maxAt) continue;
+    ticks.push({at, label: format(Math.abs(value) < step * 1e-9 ? 0 : value)});
+  }
+  return ticks;
+}
+
+function fillSmoothColors(geom, valuesF32, polyOffsets, polyIndices, low, high, palette, colorScale = null) {
+  const {nPts, nPolys, triCount, invCnt, triNodes, sum, nodeRgb, vertColors} = geom;
+  sum.fill(0);
+  for (let i = 0; i < nPolys; i++) {
+    const s = polyOffsets[i], e = polyOffsets[i + 1];
+    const v = valuesF32[i];
+    for (let k = s; k < e; k++) sum[polyIndices[k]] += v;
+  }
+  const lut = paletteLut(palette);
+  const isLog = colorScale && colorScale.mode !== 'linear';
+  const span = high - low;
+  const invSpan = span > 0 ? 255 / span : 0;
+  for (let n = 0; n < nPts; n++) {
+    const ic = invCnt[n];
+    if (!ic) continue;
+    const avg = sum[n] * ic;
+    let idx = isLog
+      ? Math.round(scaleFraction(avg, colorScale) * 255)
+      : (span > 0 ? Math.round((avg - low) * invSpan) : 128);
+    if (idx < 0) idx = 0;
+    else if (idx > 255) idx = 255;
+    const l = idx * 3, o = n * 3;
+    nodeRgb[o] = lut[l]; nodeRgb[o + 1] = lut[l + 1]; nodeRgb[o + 2] = lut[l + 2];
+  }
+  const totalTris = triCount * 3;
+  for (let t = 0, cOff = 0; t < totalTris; t++, cOff += 3) {
+    const p = triNodes[t];
+    vertColors[cOff] = nodeRgb[p];
+    vertColors[cOff + 1] = nodeRgb[p + 1];
+    vertColors[cOff + 2] = nodeRgb[p + 2];
+  }
+  return vertColors;
+}
+
 // low/high: color limits; values outside them take the end colors.
 // ports: inlet/outlet/GDL overlay faces (flow.js portsForRun) whose toggles are on.
-export function contourModel(data, axis, wireframe, low, high, ports = [], opacity = 1, vectorFaces = [], smooth = true, palette = colors) {
+export function contourModel(data, axis, wireframe, low, high, ports = [], opacity = 1, vectorFaces = [], smooth = true, palette = colors, colorScale = null) {
   const alpha = axis ? Math.max(0, Math.min(1, opacity)) : 1;
   const faces = [];
   const hasPolys = data.binary ? data.nPolys > 0 : data.polygons.length > 0;
   const flatNormal = axis === 'x' ? [1, 0, 0] : axis === 'y' ? [0, 1, 0] : axis === 'z' ? [0, 0, 1] : null;
+  const cs = colorScale ?? {mode: 'linear', low, high};
+  const isLog = cs.mode !== 'linear';
   if (alpha > 0.001 && hasPolys) {
     const span = high - low;
     if (data.binary) {
-      const {nPoints: nPts, nPolys, pointsF32, polyOffsets, polyIndices, valuesF32} = data;
+      const {nPolys, pointsF32, polyOffsets, polyIndices, valuesF32} = data;
       if (smooth) {
-        const sum = new Float64Array(nPts);
-        const cnt = new Uint32Array(nPts);
-        let triCount = 0;
-        for (let i = 0; i < nPolys; i++) {
-          const s = polyOffsets[i], e = polyOffsets[i + 1];
-          const len = e - s;
-          if (len >= 3) triCount += len - 2;
-          const v = valuesF32[i];
-          for (let k = s; k < e; k++) {
-            const n = polyIndices[k];
-            sum[n] += v;
-            cnt[n] += 1;
-          }
+        const geom = smoothGeometry(data);
+        if (geom.triCount) {
+          fillSmoothColors(geom, valuesF32, polyOffsets, polyIndices, low, high, palette, cs);
+          faces.push({id: 'contour-smooth', positions: geom.positions, colors: geom.vertColors, color: [1, 1, 1, alpha], flatNormal});
         }
-        const nodeRgb = new Float32Array(nPts * 3);
-        for (let n = 0; n < nPts; n++) {
-          if (!cnt[n]) continue;
-          const frac = span > 0 ? (sum[n] / cnt[n] - low) / span : 0.5;
-          const c = colorAt(frac, 1, palette);
-          const o = n * 3;
-          nodeRgb[o] = c[0]; nodeRgb[o + 1] = c[1]; nodeRgb[o + 2] = c[2];
-        }
-        const positions = new Float32Array(triCount * 9);
-        const vertColors = new Float32Array(triCount * 9);
-        let pOff = 0;
-        for (let i = 0; i < nPolys; i++) {
-          const s = polyOffsets[i], e = polyOffsets[i + 1];
-          if (e - s < 3) continue;
-          const n0 = polyIndices[s], p0 = n0 * 3;
-          const x0 = pointsF32[p0], y0 = pointsF32[p0 + 1], z0 = pointsF32[p0 + 2];
-          const r0 = nodeRgb[p0], g0 = nodeRgb[p0 + 1], b0 = nodeRgb[p0 + 2];
-          for (let k = s + 1; k + 1 < e; k++) {
-            const n1 = polyIndices[k], n2 = polyIndices[k + 1];
-            const p1 = n1 * 3, p2 = n2 * 3;
-            positions[pOff] = x0; positions[pOff + 1] = y0; positions[pOff + 2] = z0;
-            positions[pOff + 3] = pointsF32[p1]; positions[pOff + 4] = pointsF32[p1 + 1]; positions[pOff + 5] = pointsF32[p1 + 2];
-            positions[pOff + 6] = pointsF32[p2]; positions[pOff + 7] = pointsF32[p2 + 1]; positions[pOff + 8] = pointsF32[p2 + 2];
-            vertColors[pOff] = r0; vertColors[pOff + 1] = g0; vertColors[pOff + 2] = b0;
-            vertColors[pOff + 3] = nodeRgb[p1]; vertColors[pOff + 4] = nodeRgb[p1 + 1]; vertColors[pOff + 5] = nodeRgb[p1 + 2];
-            vertColors[pOff + 6] = nodeRgb[p2]; vertColors[pOff + 7] = nodeRgb[p2 + 1]; vertColors[pOff + 8] = nodeRgb[p2 + 2];
-            pOff += 9;
-          }
-        }
-        if (triCount) faces.push({id: 'contour-smooth', positions, colors: vertColors, color: [1, 1, 1, alpha], flatNormal});
       } else {
         const binTriCounts = new Uint32Array(colorBins);
         const buckets = new Uint8Array(nPolys);
         for (let i = 0; i < nPolys; i++) {
           const len = polyOffsets[i + 1] - polyOffsets[i];
           if (len < 3) continue;
-          const fraction = span > 0 ? (valuesF32[i] - low) / span : 0.5;
+          const fraction = isLog ? scaleFraction(valuesF32[i], cs) : (span > 0 ? (valuesF32[i] - low) / span : 0.5);
           const bucket = Math.round(Math.max(0, Math.min(1, fraction)) * (colorBins - 1));
           buckets[i] = bucket;
           binTriCounts[bucket] += len - 2;
@@ -265,7 +419,8 @@ export function contourModel(data, axis, wireframe, low, high, ports = [], opaci
         const nodeRgb = new Float32Array(nPts * 3);
         for (let n = 0; n < nPts; n++) {
           if (!cnt[n]) continue;
-          const frac = span > 0 ? (sum[n] / cnt[n] - low) / span : 0.5;
+          const avg = sum[n] / cnt[n];
+          const frac = isLog ? scaleFraction(avg, cs) : (span > 0 ? (avg - low) / span : 0.5);
           const c = colorAt(frac, 1, palette);
           const o = n * 3;
           nodeRgb[o] = c[0]; nodeRgb[o + 1] = c[1]; nodeRgb[o + 2] = c[2];
@@ -295,7 +450,7 @@ export function contourModel(data, axis, wireframe, low, high, ports = [], opaci
         const bins = Array.from({length: colorBins}, () => []);
         for (let index = 0; index < data.polygons.length; index++) {
           const nodes = data.polygons[index];
-          const fraction = span > 0 ? (data.values[index] - low) / span : 0.5;
+          const fraction = isLog ? scaleFraction(data.values[index], cs) : (span > 0 ? (data.values[index] - low) / span : 0.5);
           const bucket = Math.round(Math.max(0, Math.min(1, fraction)) * (colorBins - 1));
           for (let triangle = 1; triangle + 1 < nodes.length; triangle++) {
             bins[bucket].push(...points[nodes[0]], ...points[nodes[triangle]], ...points[nodes[triangle + 1]]);
@@ -364,18 +519,12 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   const legendTicks = byId('contour-ticks');
   // Round values between the two ends of the colour bar (max 42 -> 10 20 30 40). The step rule
   // matches the PNG capture legend in cad-view.js (niceStep of span / 5).
-  function drawLegendTicks(low, high) {
+  function drawLegendTicks(colorScale, unitFactor = 1) {
     legendTicks.replaceChildren();
-    const span = high - low;
-    if (!Number.isFinite(span) || span <= 0) return;
-    const step = niceStep(span / 5);
-    if (!Number.isFinite(step) || step <= 0) return;
-    for (let value = Math.ceil(low / step) * step; value < high; value += step) {
-      const at = (value - low) / span;
-      if (at < 0.04 || at > 0.96) continue;  // keep clear of the end labels
+    for (const item of scaleTicks(colorScale, unitFactor, 0.04, 0.96)) {
       const tick = document.createElement('span');
-      tick.style.left = (at * 100).toFixed(3) + '%';
-      tick.textContent = format(Math.abs(value) < step * 1e-9 ? 0 : value);
+      tick.style.left = (item.at * 100).toFixed(3) + '%';
+      tick.textContent = item.label;
       legendTicks.append(tick);
     }
   }
@@ -410,12 +559,40 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   const interpolate = byId('playback-interpolate');
   const details = byId('playback-details');
   const playbackStatus = byId('playback-status');
+  const buildPlaybackBtn = byId('build-playback');
+  const resetPlaybackBtn = byId('reset-playback');
+  const customBadge = byId('playback-custom-badge');
+  const videoTheme = byId('video-theme');
+  const videoPalette = byId('video-palette');
+  const videoQuality = byId('video-quality');
+  const videoFormat = byId('video-format');
   const exportButton = byId('export-contour');
-  let frames = [], timelineId = null, playback, playbackTimer, exporting;
+  if (videoFormat && webmAvailable()) {
+    mp4Available().then((codec) => {
+      const mp4Option = videoFormat.querySelector('option[value="mp4"]');
+      if (mp4Option) {
+        mp4Option.disabled = !codec;
+        mp4Option.title = codec ? '' : '이 환경에서 H.264 MP4 인코딩을 지원하지 않습니다.';
+      }
+      if (!codec && videoFormat.value === 'mp4') videoFormat.value = 'webm';
+      syncPlayback();
+    });
+  }
+  for (const el of [videoTheme, videoPalette, videoQuality, videoFormat]) {
+    if (el) el.onchange = () => syncPlayback();
+  }
+  let frames = [], timelineId = null, playback, playbackTimer, exporting, customPlayback = null;
   let saveStart = 0;
   let changingInlet = false;  // The inlet flow changes during the run.
   let frameFields = new Set();
   const canScrub = () => frames.length > 0 && frameFields.has(field.value);
+  const currentFrameIndex = () => {
+    if (customPlayback && customPlayback.slots.length) {
+      const slot = customPlayback.slots[Math.min(customPlayback.slots.length - 1, Math.max(0, +slider.value))];
+      return slot ? (slot.mix >= 0.5 ? slot.to : slot.from) : 0;
+    }
+    return Math.min(Math.max(0, frames.length - 1), Math.max(0, +slider.value));
+  };
 
   function playbackMessage(message = '', warning = false) {
     // The line keeps its place when empty (flow.css): hiding it would resize the 3D view on every message.
@@ -429,38 +606,81 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     return playbackPlan(frames, seconds, timingMode.value === 'uniform');
   }
 
+  function selectedCustomPlan() {
+    if (!canScrub() || frames.length < 2 || !fpsInput) return null;
+    const seconds = length.valueAsNumber;
+    const fps = fpsInput.valueAsNumber;
+    if (!length.validity.valid || !fpsInput.validity.valid) return null;
+    return customPlaybackPlan(frames, seconds, fps, timingMode.value === 'uniform', interpolate.checked);
+  }
+
   function syncPlayback() {
     const enabled = canScrub() && frames.length > 1;
     const plan = selectedPlan();
+    const customDraft = selectedCustomPlan();
+    const isCustom = Boolean(customPlayback && canScrub());
+    const activePlan = isCustom ? customPlayback : plan;
     slider.disabled = !enabled || !!exporting;
     length.disabled = timingMode.disabled = interpolate.disabled = !enabled || !!exporting;
     if (fpsInput) fpsInput.disabled = !enabled || !!exporting;
-    play.disabled = !plan || !!exporting;
-    exportButton.disabled = exporting ? exporting.signal.aborted : !plan || !webmAvailable();
+    if (buildPlaybackBtn) buildPlaybackBtn.disabled = !customDraft || !!exporting;
+    if (resetPlaybackBtn) {
+      resetPlaybackBtn.hidden = !isCustom;
+      resetPlaybackBtn.disabled = !!exporting;
+    }
+    if (customBadge) {
+      customBadge.hidden = !isCustom;
+      if (isCustom) {
+        customBadge.textContent = '추출 · ' + formatCount(customPlayback.count) + '장 · ' + format(customPlayback.fps) + ' fps'
+          + (customPlayback.interpolated ? ' · 보간' : '');
+      }
+    }
+    const vFormat = videoFormat?.value === 'webm' ? 'webm' : 'mp4';
+    const vQuality = videoQuality?.value === 'fhd' ? 'fhd' : 'hd';
+    const fmtLabel = vFormat === 'webm' ? 'WebM' : 'MP4';
+    const qLabel = vQuality === 'fhd' ? 'Full HD ' : '';
+    play.disabled = !activePlan || !!exporting;
+    exportButton.disabled = exporting ? exporting.signal.aborted : !activePlan || !webmAvailable();
     exportButton.title = enabled && !webmAvailable()
       ? '영상 저장은 최신 Chrome 또는 Edge에서 사용할 수 있습니다.' : '';
-    exportButton.textContent = exporting ? 'Cancel Export (영상 저장 취소)' : 'Download WebM (영상 저장)';
-    if (plan) {
-      const seconds = length.valueAsNumber;
-      if (fpsInput && document.activeElement !== fpsInput) {
-        fpsInput.value = String(Number(plan.fps.toFixed(1)));
-      }
-      const speedRatio = plan.span > 0 ? plan.span / seconds : 0;
+    exportButton.textContent = exporting ? 'Cancel Export (영상 저장 취소)' : 'Download ' + fmtLabel + ' (영상 저장)';
+    if (customDraft) {
+      const speedRatio = customDraft.span > 0 ? customDraft.span / customDraft.seconds : 0;
       const speedLabel = speedRatio > 0
         ? (Math.abs(speedRatio - 1) <= 0.05 ? '1.0× 실시간'
           : speedRatio < 1 ? format(speedRatio) + '× 슬로모션'
             : format(speedRatio) + '× 배속')
         : '';
-      const timing = plan.span > 0 ? ' · 해석 ' + format(plan.span) + ' s · ' + speedLabel : '';
-      const target = Math.ceil(seconds * 24);
-      const hint = frames.length < target ? ' · 24 fps 권장 장면 ' + formatCount(target) + '장' : '';
-      const modeHint = timingMode.value === 'uniform' ? ' · 균등 장면' : '';
-      details.textContent = formatCount(frames.length) + '장 저장 · ' + format(plan.fps) + ' fps' + timing + modeHint +
-        (interpolate.checked ? ' · 장면 보간 켬(화면 최대 60 fps, 영상 30 fps) · 사이 그림은 해석 결과가 아닙니다' : hint);
+      const bytes = estimateVideoBytes(customDraft.seconds, vQuality);
+      const sizeText = bytes < 1e6
+        ? Math.max(1, Math.round(bytes / 1e3)) + ' KB'
+        : (bytes / 1e6).toFixed(bytes >= 1e7 ? 0 : 1) + ' MB';
+      const mainLine = document.createElement('div');
+      mainLine.className = 'playback-summary-main';
+      mainLine.textContent = formatCount(customDraft.count) + '장 ('
+        + format(customDraft.seconds) + ' s · ' + format(customDraft.fps) + ' fps)'
+        + (speedLabel ? ' · ' + speedLabel : '')
+        + ' · 예상 ' + qLabel + fmtLabel + ' ~' + sizeText;
+      const subLine = document.createElement('div');
+      subLine.className = 'playback-summary-sub';
+      subLine.append('저장 ' + formatCount(frames.length) + '장 기준'
+        + (customDraft.span > 0 ? ' (해석 ' + format(customDraft.span) + ' s)' : '')
+        + (timingMode.value === 'uniform' ? ' · 균등 장면' : ''));
+      if (customDraft.interpolated) {
+        const warn = document.createElement('span');
+        warn.className = 'playback-summary-warn';
+        warn.textContent = interpolate.checked ? ' · 보간 포함 (보기용)' : ' · 자동 보간 (보기용)';
+        subLine.append(warn);
+      }
+      details.replaceChildren(mainLine, subLine);
     } else {
-      details.textContent = enabled ? '재생 길이를 1~' + MAX_PLAYBACK_SECONDS + '초로 입력하세요.'
+      const msg = document.createElement('div');
+      msg.className = 'playback-summary-sub';
+      msg.textContent = enabled
+        ? '재생 길이를 1~' + MAX_PLAYBACK_SECONDS + '초, 목표 FPS를 ' + MIN_CUSTOM_FPS + '~' + MAX_CUSTOM_FPS + '로 입력하세요.'
         : frames.length === 1 ? '저장 장면이 한 장입니다. 재생과 영상 저장에는 두 장 이상이 필요합니다.'
           : '이 물리량은 마지막 저장 시점에서 볼 수 있습니다.';
+      details.replaceChildren(msg);
     }
   }
 
@@ -507,14 +727,14 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     graph.replaceChildren();
     const inlet = inletUnit();
     const end = Number(frames.at(-1).time);
-    for (const [key,label,base,color] of [['ml_min',(inlet.speed ? '입구 속도 (' : '유량 (') + inlet.unit + ')',53,'#81ddd3'],['pressure_drop_pa','압력차 (Pa)',120,'#ffbd79']]) {
+    for (const [key,label,base,color] of [['ml_min',(inlet.speed ? '입구 속도 (' : '유량 (') + inlet.unit + ')',53,'var(--trace-line, #81ddd3)'],['pressure_drop_pa','압력차 (Pa)',120,'var(--trace-mean, #ffbd79)']]) {
       const values=frames.map(f=>key==='ml_min' ? f[key] / inlet.factor : f[key]);
       const lo=Math.min(...values), hi=Math.max(...values);
       const y=v=>base-32*(v-lo)/(hi-lo||1);
       svg('text',{x:4,y:base-16,fill:color},label);
       svg('text',{x:responseLeft - 6,y:base-31,'text-anchor':'end'},format(hi));
       if(hi!==lo) svg('text',{x:responseLeft - 6,y:base,'text-anchor':'end'},format(lo));
-      svg('path',{d:'M' + responseLeft + ' ' + base + ' H' + responseRight,stroke:'#53616a',fill:'none'});
+      svg('path',{d:'M' + responseLeft + ' ' + base + ' H' + responseRight,stroke:'var(--trace-axis, #53616a)',fill:'none'});
       let path=key==='ml_min' ? `M${saveStart > 0 ? responseX(frames[0].time) : responseLeft} ${y(values[0])}` : '';
       frames.forEach((f,i)=>{
         if(key==='ml_min') path+=' V'+y(values[i])+' H'+responseX(f.time);
@@ -523,7 +743,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       svg('path',{d:path,fill:'none',stroke:color,'stroke-width':2});
     }
     svg('text',{x:responseLeft,y:149},'0 s'); svg('text',{x:responseRight,y:149,'text-anchor':'end'},format(end)+' s');
-    svg('line',{id:'response-cursor',x1:responseRight,x2:responseRight,y1:12,y2:125,stroke:'#fff','stroke-dasharray':'3 3'});
+    svg('line',{id:'response-cursor',x1:responseRight,x2:responseRight,y1:12,y2:125,stroke:'var(--ink, #fff)','stroke-dasharray':'3 3'});
     setChartPublication(graph, {name: 'flow-response', project: captureRun?.setup?.project_name || captureRun?.label,
       id: runId, xLabel: 'Time', xUnit: 's', xDomain: [0, end],
       panels: [['ml_min', inlet.speed ? 'Inlet Speed' : 'Inlet Flow', inlet.unit], ['pressure_drop_pa', 'Pressure Drop', 'Pa']].map(([key, name, unit]) => ({
@@ -535,7 +755,12 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     if (!canScrub() || exporting) return;
     const point = new DOMPoint(event.clientX,event.clientY).matrixTransform(graph.getScreenCTM().inverse());
     const time=(point.x - responseLeft) / (responseRight - responseLeft)*Number(frames.at(-1).time);
-    slider.value=frames.reduce((best,f,i)=>Math.abs(f.time-time)<Math.abs(frames[best].time-time)?i:best,0);
+    if (customPlayback && customPlayback.slots.length) {
+      slider.value = customPlayback.slots.reduce((best, s, i) =>
+        Math.abs(s.time - time) < Math.abs(customPlayback.slots[best].time - time) ? i : best, 0);
+    } else {
+      slider.value=frames.reduce((best,f,i)=>Math.abs(f.time-time)<Math.abs(frames[best].time-time)?i:best,0);
+    }
     pause(); draw(false);
   };
   async function openTimeline(id) {
@@ -560,26 +785,96 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     }
   }
 
+  function clearCustomPlayback(redraw = true) {
+    if (!customPlayback) return;
+    const prevSlot = customPlayback.slots[Math.min(customPlayback.slots.length - 1, Math.max(0, +slider.value))];
+    const targetTime = prevSlot ? prevSlot.time : Number(frames.at(-1)?.time ?? 0);
+    customPlayback = null;
+    if (frames.length) {
+      slider.max = frames.length - 1;
+      slider.value = frames.reduce((best, f, i) =>
+        Math.abs(Number(f.time) - targetTime) < Math.abs(Number(frames[best].time) - targetTime) ? i : best, 0);
+    }
+    pause();
+    syncPlayback();
+    if (redraw) draw(false);
+  }
+
   slider.oninput = () => { pause(); draw(false); };
   timingMode.onchange = interpolate.onchange = length.oninput = () => {
-    if (playback) { pause(); draw(false); }
+    if (playback && !customPlayback) { pause(); draw(false); }
     syncPlayback();
   };
   if (fpsInput) {
     fpsInput.oninput = () => {
-      const fps = fpsInput.valueAsNumber;
-      if (!(fps > 0) || frames.length < 2) return;
-      const clampedFps = Math.min(30, fps);
-      const rawSec = frames.length / clampedFps;
-      const clampedSec = Math.min(MAX_PLAYBACK_SECONDS, Math.max(1, rawSec));
-      length.value = String(Number(clampedSec.toFixed(2)));
-      if (playback) { pause(); draw(false); }
+      if (playback && !customPlayback) { pause(); draw(false); }
       syncPlayback();
+    };
+  }
+  if (buildPlaybackBtn) {
+    buildPlaybackBtn.onclick = async () => {
+      const plan = selectedCustomPlan();
+      if (!plan || exporting) return;
+      const id = runId;
+      pause();
+      stopContourPreload();
+      const neededIndices = [...new Set(plan.slots.flatMap(s => s.mix > 1e-6 && s.mix < 1 - 1e-6 ? [s.from, s.to] : [s.mix >= 1 - 1e-6 ? s.to : s.from]))];
+      const keys = neededIndices.map(index => contourParameters(index, {binary: true}));
+      const missingKeys = keys.filter(key => !contourCache.has(key) && !slicePreloadCache.has(key));
+      const signal = prefetchController.signal;
+      let preparing = null;
+      const prevDisabled = buildPlaybackBtn.disabled;
+      buildPlaybackBtn.disabled = true;
+      try {
+        if (missingKeys.length > 0) {
+          playbackMessage('컨투어 재생을 추출하는 중…');
+          preparing = beginActivity('컨투어 재생을 추출하는 중');
+          preparing.progress(0);
+          for (let at = 0; at < missingKeys.length; at += LOOKAHEAD) {
+            signal.throwIfAborted();
+            await Promise.all(missingKeys.slice(at, Math.min(at + LOOKAHEAD, missingKeys.length)).map(key => fetchContour(key, signal, true, true)));
+            if (timelineId !== id) return;
+            const ratio = Math.min(at + LOOKAHEAD, missingKeys.length) / missingKeys.length;
+            preparing.progress(ratio);
+            playbackMessage('컨투어 재생을 추출하는 중 · ' + Math.round(ratio * 100) + '%');
+          }
+        }
+        if (timelineId !== id) return;
+        collectCachedRange(id, field.value, keys);
+        customPlayback = plan;
+        slider.max = plan.slots.length - 1;
+        slider.value = 0;
+        syncPlayback();
+        closeMenus();
+        requestAnimationFrame(() => {
+          if (timelineId === id && customPlayback === plan) startCustomPlayback(plan);
+        });
+      } catch (error) {
+        if (timelineId === id && error.name !== 'AbortError') {
+          playbackMessage(error.message, true);
+        }
+      } finally {
+        preparing?.end();
+        if (timelineId === id) {
+          buildPlaybackBtn.disabled = prevDisabled;
+          syncPlayback();
+        }
+      }
+    };
+  }
+  if (resetPlaybackBtn) {
+    resetPlaybackBtn.onclick = () => {
+      clearCustomPlayback(true);
+      playbackMessage();
     };
   }
   play.onclick = () => {
     if (exporting) return;
     if (playback) { pause(); draw(false); return; }
+    if (customPlayback && canScrub()) {
+      startCustomPlayback(customPlayback);
+      return;
+    }
     const plan = selectedPlan();
     if (plan) startPlayback(plan);
   };
@@ -639,7 +934,10 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   // playback frames share one scale. Auto uses the server's range (flow_contours.contour).
   const manualRanges = new Map();
   const manualExponents = new Map();
+  const logScales = new Map();
+  const transientAutoRanges = new Map();
   const rangeMode = byId('color-range-mode');
+  const logToggle = byId('color-range-log');
   const rangeMin = byId('color-range-min');
   const rangeMax = byId('color-range-max');
   const rangeExp = byId('color-range-exp');
@@ -647,6 +945,51 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   const rangeExpUp = byId('color-range-exp-up');
   const rangeNote = byId('color-range-note');
   let shown = null;
+  let gpuFastState = null;
+
+  if (logToggle) {
+    logToggle.onchange = () => {
+      logScales.set(field.value, logToggle.checked);
+      if (shown) paint();
+    };
+  }
+
+  function updateTransientAutoRange(id, fieldName, datasets) {
+    if (!id || !fieldName || !datasets?.length) return null;
+    let low = Infinity, high = -Infinity, rangeMin = Infinity, rangeMax = -Infinity;
+    for (const d of datasets) {
+      if (!d) continue;
+      if (Number.isFinite(d.minimum) && d.minimum < low) low = d.minimum;
+      if (Number.isFinite(d.maximum) && d.maximum > high) high = d.maximum;
+      if (Number.isFinite(d.range_minimum) && d.range_minimum < rangeMin) rangeMin = d.range_minimum;
+      if (Number.isFinite(d.range_maximum) && d.range_maximum > rangeMax) rangeMax = d.range_maximum;
+    }
+    if (!Number.isFinite(low) || !Number.isFinite(high)) return null;
+    const entry = {
+      low, high,
+      rangeMin: Number.isFinite(rangeMin) ? rangeMin : low,
+      rangeMax: Number.isFinite(rangeMax) ? rangeMax : high,
+    };
+    transientAutoRanges.set(id + ':' + fieldName, entry);
+    return entry;
+  }
+
+  function collectCachedRange(id, fieldName, keys) {
+    if (!transient) return null;
+    const datasets = keys.map(k => (contourCache.get(k) ?? slicePreloadCache.get(k))?.data).filter(Boolean);
+    return updateTransientAutoRange(id, fieldName, datasets);
+  }
+
+  function activeColorLimits(data) {
+    const manual = manualRanges.get(field.value);
+    const autoCommon = transient && !manual ? transientAutoRanges.get(runId + ':' + field.value) : null;
+    const [low, high] = manual ?? (autoCommon ? [autoCommon.low, autoCommon.high] : [data.minimum, data.maximum]);
+    const useLog = Boolean(logScales.get(field.value));
+    const colorScale = makeColorScale(low, high, useLog, Boolean(manual));
+    const rangeMin = autoCommon ? autoCommon.rangeMin : data.range_minimum;
+    const rangeMax = autoCommon ? autoCommon.rangeMax : data.range_maximum;
+    return {manual, autoCommon, low, high, colorScale, dispLow: colorScale.low, dispHigh: colorScale.high, rangeMin, rangeMax};
+  }
 
   function note(text, warning) {
     rangeNote.textContent = text;
@@ -657,6 +1000,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   function syncRangeControls() {
     const manual = manualRanges.get(field.value);
     rangeMode.value = manual ? 'manual' : 'auto';
+    if (logToggle) logToggle.checked = Boolean(logScales.get(field.value));
     byId('color-range-inputs').hidden = !manual;
     const active = document.activeElement;
     if (manual && active !== rangeMin && active !== rangeMax && active !== rangeExp) {
@@ -668,10 +1012,9 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     }
   }
 
-  function paint() {
+  function paint(paletteOverride = colors) {
     const {data, axis: shownAxis, wireframe, ports} = shown;
-    const manual = manualRanges.get(field.value);
-    const [low, high] = manual ?? [data.minimum, data.maximum];
+    const {manual, autoCommon, low, high, colorScale, dispLow, dispHigh, rangeMin, rangeMax} = activeColorLimits(data);
     const opacity = shownAxis && opacitySlider ? Number(opacitySlider.value) / 100 : 1;
     let vectorFaces = [];
     shown.vectorDisplay = null;
@@ -684,44 +1027,78 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
         scale: Number(vectorScale?.value ?? 1),
         colorMode: vectorColorMode?.value ?? 'speed',
       };
-      vectorFaces = vectorArrowFaces(data.vectors, shownAxis, options, speedRange);
+      vectorFaces = vectorArrowFaces(data.vectors, shownAxis, options, speedRange, paletteOverride);
       if (vectorFaces.length) shown.vectorDisplay = {...options, range: speedRange, manual: Boolean(speedManual)};
     }
     const smooth = smoothToggle ? smoothToggle.checked : true;
     const visiblePorts = ports.filter(face => roleToggles[face.id]?.checked);
-    shown.publication = {low, high, opacity, smooth, visiblePorts};
-    const model = contourModel(data, shownAxis, wireframe, low, high, visiblePorts, opacity, vectorFaces, smooth);
-    viewport.setModel(model);
+    const portsKey = visiblePorts.map(face => face.id).join(',');
+    const alpha = shownAxis ? Math.max(0, Math.min(1, opacity)) : 1;
+    const hasPolys = data.binary ? data.nPolys > 0 : data.polygons.length > 0;
+    shown.publication = {low: dispLow, high: dispHigh, opacity, smooth, visiblePorts, colorScale};
+    let model = null;
+    if (data.binary && smooth && alpha > 0.001 && !vectorFaces.length && hasPolys
+      && gpuFastState
+      && gpuFastState.pointsF32 === data.pointsF32
+      && gpuFastState.polyOffsets === data.polyOffsets
+      && gpuFastState.polyIndices === data.polyIndices
+      && gpuFastState.axis === shownAxis
+      && gpuFastState.wireframe === wireframe
+      && gpuFastState.ports === ports
+      && gpuFastState.portsKey === portsKey
+      && typeof viewport.updateDomainColors === 'function') {
+      const geom = smoothGeometry(data);
+      if (geom.triCount) {
+        fillSmoothColors(geom, data.valuesF32, data.polyOffsets, data.polyIndices, dispLow, dispHigh, paletteOverride, colorScale);
+        if (viewport.updateDomainColors('contour-smooth', geom.vertColors, alpha)) {
+          model = {domain: true, wireframe};
+        }
+      }
+    }
+    if (!model) {
+      model = contourModel(data, shownAxis, wireframe, dispLow, dispHigh, visiblePorts, opacity, vectorFaces, smooth, paletteOverride, colorScale);
+      viewport.setModel(model);
+      gpuFastState = data.binary && smooth && alpha > 0.001 && !vectorFaces.length && hasPolys
+        ? {pointsF32: data.pointsF32, polyOffsets: data.polyOffsets, polyIndices: data.polyIndices,
+          axis: shownAxis, wireframe, ports, portsKey}
+        : null;
+    }
     legend.hidden = !model.domain;
     byId('contour-legend-label').textContent = field.selectedOptions[0].textContent;
     const polyCount = data.binary ? data.nPolys : data.polygons.length;
     const valueList = data.binary ? data.valuesF32 : data.values;
-    const below = manual ? valueList.some(value => value < low) : data.clipped && data.range_minimum < data.minimum;
-    const above = manual ? valueList.some(value => value > high) : data.clipped && data.range_maximum > data.maximum;
-    shown.legend = opacity > 0.001 && polyCount ? {low, high, below, above, manual: Boolean(manual)} : null;
-    const scale = contourScale(data.unit, low, high);
-    const sLow = low / scale.factor;
-    const sHigh = high / scale.factor;
+    const below = (manual || colorScale.mode === 'log') ? valueList.some(value => value < dispLow)
+      : (autoCommon ? rangeMin < dispLow : data.clipped && rangeMin < dispLow);
+    const above = (manual || colorScale.mode === 'log') ? valueList.some(value => value > dispHigh)
+      : (autoCommon ? rangeMax > dispHigh : data.clipped && rangeMax > dispHigh);
+    shown.legend = opacity > 0.001 && polyCount ? {low: dispLow, high: dispHigh, below, above, manual: Boolean(manual)} : null;
+    const scale = contourScale(data.unit, dispLow, dispHigh);
+    const sLow = dispLow / scale.factor;
+    const sHigh = dispHigh / scale.factor;
+    const isLog = colorScale.mode !== 'linear';
     const legendKey = [
-      field.value, low, high, below, above, Boolean(manual), Boolean(data.clipped),
-      data.unit, data.range_minimum, data.range_maximum,
+      field.value, dispLow, dispHigh, below, above, Boolean(manual), Boolean(data.clipped),
+      Boolean(autoCommon), colorScale.mode, data.unit, rangeMin, rangeMax,
     ].join('|');
     if (legendKey !== lastLegendKey) {
       lastLegendKey = legendKey;
-      const wholeScale = contourScale(data.unit, data.range_minimum, data.range_maximum);
+      const wholeScale = contourScale(data.unit, rangeMin, rangeMax);
       byId('contour-min').textContent = (below ? '≤ ' : '') + format(sLow) + ' ' + scale.unit;
-      byId('contour-max').textContent = (above ? '≥ ' : '') + format(sHigh) + ' ' + scale.unit;
-      const whole = '전체 범위 ' + format(data.range_minimum / wholeScale.factor) + ' ~ ' + format(data.range_maximum / wholeScale.factor) + ' ' + wholeScale.unit;
+      byId('contour-max').textContent = (above ? '≥ ' : '') + format(sHigh) + ' ' + scale.unit + (isLog ? ' (로그)' : '');
+      const whole = '전체 범위 ' + format(rangeMin / wholeScale.factor) + ' ~ ' + format(rangeMax / wholeScale.factor) + ' ' + wholeScale.unit;
       const range = byId('contour-range');
-      range.hidden = !manual && !data.clipped;
-      range.textContent = manual ? '직접 입력한 범위 · 벗어난 값은 양 끝 색 · ' + whole
-        : data.clipped ? (field.value === 'vorticity' || field.value === 'q' ? '색 범위는 셀 값의 1–99 백분위입니다. '
-          : '극소수 셀(0.1 %)의 극단값은 끝 색으로 표시합니다. ') + whole : '';
-      colorsBar.style.background = low === high
+      range.hidden = !manual && !data.clipped && !isLog && !autoCommon;
+      const modeTag = colorScale.mode === 'log' ? '로그 눈금(하한=상한×10⁻⁴ 또는 직접 입력) · '
+        : colorScale.mode === 'symlog' ? '대칭 로그 눈금 · ' : '';
+      const scopeTag = autoCommon && !manual ? '전체 저장 시점 공통 범위 · ' : '';
+      range.textContent = manual ? modeTag + '직접 입력한 범위 · 벗어난 값은 양 끝 색 · ' + whole
+        : modeTag + scopeTag + (data.clipped ? (field.value === 'vorticity' || field.value === 'q' ? '색 범위는 셀 값의 1–99 백분위입니다. '
+          : '극소수 셀(0.1 %)의 극단값은 끝 색으로 표시합니다. ') : '') + whole;
+      colorsBar.style.background = dispLow === dispHigh
         ? 'rgba(' + colorAt(0.5).slice(0, 3).map(component => Math.round(component * 255)).join(', ') + ', 1)'
         : gradient;
       byId('color-range-unit').textContent = data.unit;
-      drawLegendTicks(sLow, sHigh);
+      drawLegendTicks(colorScale, scale.factor);
     }
     syncRangeControls();
     return model;
@@ -795,50 +1172,111 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     return contourModel(data, axis, wireframe, low, high, visiblePorts, opacity, vectors, smooth, viridis);
   }
 
-  function videoCanvas() {
+  function videoCanvas(quality = 'hd') {
+    const preset = VIDEO_PRESETS[quality] ?? VIDEO_PRESETS.hd;
     const output = document.createElement('canvas');
-    const scale = Math.min(1, 960 / canvas.clientWidth, 640 / canvas.clientHeight);
-    output.width = Math.max(2, 2 * Math.round(canvas.clientWidth * scale / 2));
-    output.height = 2 * Math.round(canvas.clientHeight * scale / 2) + 104;
+    const cw = Math.max(1, canvas.clientWidth);
+    const ch = Math.max(1, canvas.clientHeight);
+    const scale = Math.min(preset.maxWidth / cw, preset.maxHeight / ch);
+    const width = Math.max(320, 2 * Math.round(cw * scale / 2));
+    const viewHeight = Math.max(180, 2 * Math.round(ch * scale / 2));
+    const s = Math.max(1, width / 960);
+    const topBar = Math.round(46 * s);
+    const bottomBar = Math.round(68 * s);
+    output.width = width;
+    output.height = 2 * Math.round((viewHeight + topBar + bottomBar) / 2);
+    output._layout = {topBar, bottomBar: output.height - topBar - viewHeight, viewHeight, scale: s};
     return output;
   }
 
-  function captureScene(context, data, title, placement, subtitle = null) {
+  function captureScene(context, data, title, placement, subtitle = null, {theme = 'dark', palette = colors} = {}) {
     const {width, height} = context.canvas;
-    context.fillStyle = '#101923';
+    const s = Math.max(1, width / 960);
+    const layout = context.canvas._layout ?? {topBar: Math.round(46 * s), bottomBar: Math.round(58 * s), viewHeight: height - Math.round(104 * s), scale: s};
+    const {topBar, viewHeight} = layout;
+    const isLight = theme === 'light';
+    const bg = isLight ? '#ffffff' : '#101923';
+    const fg = isLight ? '#111827' : '#eef5fc';
+    const subFg = isLight ? '#475569' : '#9db4c8';
+    const borderColor = isLight ? '#94a3b8' : '#334155';
+    const padX = Math.round(18 * s);
+    const barW = width - padX * 2;
+    context.fillStyle = bg;
     context.fillRect(0, 0, width, height);
-    if (!viewport.captureTo(context, 0, 46, width, height - 104)) {
+    if (!viewport.captureTo(context, 0, topBar, width, viewHeight, {light: isLight})) {
       throw new Error('컨투어를 화면에 표시한 상태에서 다시 영상으로 저장해 주세요.');
     }
-    context.fillStyle = '#eef5fc';
-    context.font = '600 15px system-ui, sans-serif';
-    context.fillText(title + ' · ' + placement, 14, 20, width - 28);
-    context.font = '13px system-ui, sans-serif';
-    context.fillText(subtitle ?? sceneTime(data), 14, 39, width - 28);
+    context.fillStyle = fg;
+    context.textAlign = 'left';
+    context.textBaseline = 'alphabetic';
+    context.font = '600 ' + Math.round(15 * s) + 'px system-ui, sans-serif';
+    context.fillText(title + ' · ' + placement, padX, Math.round(21 * s), barW);
+    context.fillStyle = subFg;
+    context.font = Math.round(13 * s) + 'px system-ui, sans-serif';
+    context.fillText(subtitle ?? sceneTime(data), padX, Math.round(39 * s), barW);
     if (legend.hidden) {
-      context.fillText('선택한 위치를 지나는 메쉬 셀이 없습니다.', 14, height - 26, width - 28);
+      context.fillStyle = fg;
+      context.fillText('선택한 위치를 지나는 메쉬 셀이 없습니다.', padX, height - Math.round(26 * s), barW);
       return;
     }
-    const [low, high] = manualRanges.get(field.value) ?? [data.minimum, data.maximum];
-    const bar = context.createLinearGradient(14, 0, width - 14, 0);
-    for (const [i, rgb] of colors.entries()) {
-      bar.addColorStop(i / (colors.length - 1), 'rgb(' + rgb.join(',') + ')');
+    const {manual, autoCommon, colorScale, dispLow, dispHigh, rangeMin, rangeMax} = activeColorLimits(data);
+    const barY = topBar + viewHeight + Math.round(12 * s);
+    const barH = Math.round(13 * s);
+    const bar = context.createLinearGradient(padX, 0, padX + barW, 0);
+    for (const [i, rgb] of palette.entries()) {
+      bar.addColorStop(i / (palette.length - 1), 'rgb(' + rgb.join(',') + ')');
     }
-    context.fillStyle = low === high ? 'rgb(' + colors[3].join(',') + ')' : bar;
-    context.fillRect(14, height - 44, width - 28, 12);
-    context.fillStyle = '#eef5fc';
-    context.fillText(byId('contour-min').textContent, 14, height - 14, (width - 28) / 2);
+    context.fillStyle = dispLow === dispHigh ? 'rgb(' + palette[Math.floor(palette.length / 2)].join(',') + ')' : bar;
+    context.fillRect(padX, barY, barW, barH);
+    context.strokeStyle = borderColor;
+    context.lineWidth = Math.max(1, s * 0.8);
+    context.strokeRect(padX + 0.5, barY + 0.5, barW - 1, barH - 1);
+
+    const valueScale = contourScale(data.unit, dispLow, dispHigh);
+    const sLow = dispLow / valueScale.factor;
+    const sHigh = dispHigh / valueScale.factor;
+    const isLog = colorScale.mode !== 'linear';
+    const tickY = barY + barH;
+    const tickLen = Math.round(4 * s);
+    const labelY = tickY + Math.round(16 * s);
+    context.fillStyle = subFg;
+    context.strokeStyle = borderColor;
+    context.font = Math.round(11.5 * s) + 'px system-ui, sans-serif';
+    context.textAlign = 'center';
+    for (const item of scaleTicks(colorScale, valueScale.factor, 0.09, 0.91)) {
+      const x = padX + item.at * barW;
+      context.beginPath();
+      context.moveTo(x, tickY);
+      context.lineTo(x, tickY + tickLen);
+      context.stroke();
+      context.fillText(item.label, x, labelY);
+    }
+    const below = (manual || colorScale.mode === 'log') ? rangeMin < dispLow
+      : (autoCommon ? rangeMin < dispLow : data.clipped && rangeMin < dispLow);
+    const above = (manual || colorScale.mode === 'log') ? rangeMax > dispHigh
+      : (autoCommon ? rangeMax > dispHigh : data.clipped && rangeMax > dispHigh);
+    const minLabel = (below ? '≤ ' : '') + format(sLow) + ' ' + valueScale.unit;
+    const maxLabel = (above ? '≥ ' : '') + format(sHigh) + ' ' + valueScale.unit + (isLog ? ' (로그)' : '');
+    context.fillStyle = fg;
+    context.font = '600 ' + Math.round(12.5 * s) + 'px system-ui, sans-serif';
+    context.textAlign = 'left';
+    context.fillText(minLabel, padX, labelY + Math.round(14 * s), barW * 0.45);
     context.textAlign = 'right';
-    context.fillText(byId('contour-max').textContent, width - 14, height - 14, (width - 28) / 2);
+    context.fillText(maxLabel, padX + barW, labelY + Math.round(14 * s), barW * 0.45);
     context.textAlign = 'left';
   }
 
   exportButton.onclick = async () => {
     if (exporting) { exporting.abort(); syncPlayback(); return; }
+    const isCustom = Boolean(customPlayback && canScrub());
     const saved = selectedPlan();
-    const blended = interpolate.checked;
-    const uniform = timingMode.value === 'uniform';
-    const plan = saved && blended ? interpolatedPlan(saved) : saved;
+    const draftCustom = selectedCustomPlan();
+    const plan = isCustom
+      ? customPlayback
+      : (draftCustom ?? (saved && interpolate.checked ? interpolatedPlan(saved, 30) : saved));
+    const usesSlots = Boolean(plan?.slots);
+    const blended = usesSlots ? plan.interpolated : interpolate.checked;
+    const uniform = usesSlots ? plan.uniform : timingMode.value === 'uniform';
     if (!plan || !viewport || !canvas.clientWidth || !canvas.clientHeight) return;
     pause();
     clearTimeout(timer);
@@ -860,7 +1298,14 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const controller = new AbortController();
     exporting = controller;
     const {signal} = controller;
-    const locked = [field, axis, position, rangeMode, rangeMin, rangeMax, rangeExp, rangeExpDown, rangeExpUp,
+    const chosenTheme = videoTheme?.value === 'dark' ? 'dark' : 'light';
+    const chosenPaletteName = videoPalette?.value === 'viridis' ? 'viridis' : 'default';
+    const chosenPalette = chosenPaletteName === 'viridis' ? viridis : colors;
+    const chosenQuality = videoQuality?.value === 'fhd' ? 'fhd' : 'hd';
+    const chosenFormat = videoFormat?.value === 'webm' ? 'webm' : 'mp4';
+    const preset = VIDEO_PRESETS[chosenQuality] ?? VIDEO_PRESETS.hd;
+    const locked = [field, axis, position, rangeMode, logToggle, rangeMin, rangeMax, rangeExp, rangeExpDown, rangeExpUp,
+      videoTheme, videoPalette, videoQuality, videoFormat,
       ...['contour-fit', 'contour-iso', 'contour-section-view'].map(byId)].filter(Boolean);
     const wasDisabled = locked.map(control => control.disabled);
     locked.forEach(control => { control.disabled = true; });
@@ -868,40 +1313,60 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     syncPlayback();
     playbackMessage('영상 저장을 준비하는 중…');
     try {
-      const output = videoCanvas();
+      const output = videoCanvas(chosenQuality);
       const context = output.getContext('2d', {alpha: false});
       const wireframe = currentAxis ? await wireframeForRun(id) : null;
       const ports = await portsForRun(id, gdl);
+      if (transient && !manualRanges.has(exportField)) {
+        const rangeIndices = usesSlots
+          ? [...new Set(plan.slots.flatMap(s => s.mix > 1e-6 && s.mix < 1 - 1e-6 ? [s.from, s.to] : [s.mix >= 1 - 1e-6 ? s.to : s.from]))]
+          : [...new Set(plan.samples)];
+        const rangeKeys = rangeIndices.map(index => contourParameters(index, {binary: true}));
+        const uncached = rangeKeys.filter(key => !contourCache.has(key) && !slicePreloadCache.has(key));
+        for (let at = 0; at < uncached.length; at += LOOKAHEAD) {
+          signal.throwIfAborted();
+          await Promise.all(uncached.slice(at, at + LOOKAHEAD).map(key => fetchContour(key, signal, true, true)));
+        }
+        collectCachedRange(id, exportField, rangeKeys);
+      }
       let previous;
-      const blob = await encodeWebm(output, plan, async (index, slot) => {
-        if (index !== previous) {
+      const blob = await encodeVideo(output, plan, async (index, slot) => {
+        const slotKey = usesSlots
+          ? (plan.slots[slot].mix <= 1e-6 ? plan.slots[slot].from : plan.slots[slot].mix >= 1 - 1e-6 ? plan.slots[slot].to : -1 - slot)
+          : index;
+        if (slotKey !== previous) {
           let data;
-          if (blended) {
+          if (usesSlots) {
+            data = await resolveSlotData(plan.slots[slot], signal, true);
+          } else if (blended) {
             const {from, to, mix} = blendPosition(frames, slot / (total - 1), uniform);
             data = blendScenes(...await Promise.all([from, to].map(i => fetchContour(keys[i], signal, true))), mix);
           } else data = await fetchContour(keys[slot], signal, true);
           signal.throwIfAborted();
           shown = {data, axis: currentAxis, wireframe, ports};
-          paint();
+          paint(chosenPalette);
           viewport.setFocus('domain');
           byId('frame-time').textContent = sceneTime(data, true);
-          captureScene(context, data, title, placement);
-          previous = index;
+          captureScene(context, data, title, placement, null, {theme: chosenTheme, palette: chosenPalette});
+          previous = slotKey;
         }
         if (slot % 5 === 0 || slot + 1 === total) {
           playbackMessage('영상 저장 중 · ' + (slot + 1) + ' / ' + total + '장');
         }
-      }, signal);
+      }, signal, {format: chosenFormat, bitrate: preset.bitrate});
       signal.throwIfAborted();
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'FlowForm-' + id + '-' + exportField + (blended ? '-interpolated' : '') + '.webm';
+      link.download = 'FlowForm-' + id + '-' + exportField
+        + (chosenPaletteName === 'viridis' ? '-viridis' : '')
+        + (blended ? '-interpolated' : '') + '.' + chosenFormat;
       document.body.append(link);
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      playbackMessage('영상 다운로드 · ' + total + '장 · ' + format(plan.fps) + ' fps' + (blended ? ' · 보간 장면 포함' : ''));
+      const fmtLabel = chosenFormat === 'webm' ? 'WebM' : 'MP4';
+      playbackMessage('영상 다운로드 (' + fmtLabel + ') · ' + total + '장 · ' + format(plan.fps) + ' fps' + (blended ? ' · 보간 장면 포함' : ''));
     } catch (error) {
       if (runId === id) playbackMessage(signal.aborted ? '영상 저장을 취소했습니다.'
         : '영상을 저장하지 못했습니다. ' + error.message, !signal.aborted);
@@ -980,11 +1445,16 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
 
   // Contours already received, so scrubbing back and replaying do not ask the server again.
   // Playback also asks for the next few frames ahead while the current one is shown.
-  const CACHE_FRAMES = 220;
-  const CACHE_BYTES = 96 * 1024 * 1024;
+  // Slice preloading uses a separate cache so 200 slice positions never evict playback frames.
+  const CACHE_FRAMES = 260;
+  const CACHE_BYTES = 160 * 1024 * 1024;
+  const PRELOAD_CACHE_FRAMES = PRELOAD_STEPS;
+  const PRELOAD_CACHE_BYTES = 96 * 1024 * 1024;
   const LOOKAHEAD = 4;
   const contourCache = new Map();
   let cachedBytes = 0;
+  const slicePreloadCache = new Map();
+  let preloadCachedBytes = 0;
   const pending = new Map();
   let prefetchController = new AbortController();
 
@@ -1011,19 +1481,19 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     if (readSliceMode() !== 'preload' || !runId || !axis.value || liveRun || exporting) return;
     const controller = new AbortController();
     preloadAbort = controller;
-    const index = +slider.value;
+    const index = currentFrameIndex();
     const curSlot = Math.round(selectedFraction() * (PRELOAD_STEPS - 1));
     const slots = Array.from({length: PRELOAD_STEPS}, (_, i) => i)
       .sort((a, b) => Math.abs(a - curSlot) - Math.abs(b - curSlot));
     const keys = slots
       .map(s => contourParameters(index, {omitVectors: true, binary: true, fractionOverride: s / (PRELOAD_STEPS - 1)}))
-      .filter(key => !contourCache.has(key));
+      .filter(key => !contourCache.has(key) && !slicePreloadCache.has(key));
     let cursor = 0;
     const worker = async () => {
       while (cursor < keys.length && !controller.signal.aborted) {
         const key = keys[cursor++];
         try {
-          await fetchContour(key, controller.signal, true, true);
+          await fetchContour(key, controller.signal, true, true, {target: 'preload', shareGeom: false});
         } catch {
           if (controller.signal.aborted) return;
         }
@@ -1037,9 +1507,11 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   const sameArray = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
 
   function shareGeometry(data) {
-    const known = sharedGeometries.find(other => sameArray(other.polyOffsets, data.polyOffsets)
+    const idx = sharedGeometries.findIndex(other => sameArray(other.polyOffsets, data.polyOffsets)
       && sameArray(other.polyIndices, data.polyIndices) && sameArray(other.pointsF32, data.pointsF32));
-    if (known) {
+    if (idx >= 0) {
+      const [known] = sharedGeometries.splice(idx, 1);
+      sharedGeometries.unshift(known);
       return {...data, pointsF32: known.pointsF32, polyOffsets: known.polyOffsets, polyIndices: known.polyIndices,
         valuesF32: data.valuesF32.slice(), sharesGeometry: true};
     }
@@ -1049,7 +1521,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   }
 
   // quiet: fetched ahead of time, so the activity bar does not blink for every scene.
-  async function requestContourPayload(key, signal, binary, quiet) {
+  async function requestContourPayload(key, signal, binary, quiet, shareGeom = true) {
     if (!binary) return request('/api/flow/runs/' + key, undefined, signal);
     const response = await fetch('/api/flow/runs/' + key, quiet ? {signal, activity: false} : {signal});
     if (!response.ok) {
@@ -1072,31 +1544,46 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const polyIndices = new Uint32Array(buffer, off, nIndices);
     off += polyIndices.byteLength;
     const valuesF32 = new Float32Array(buffer, off, nPolys);
-    return shareGeometry({...meta, binary: true, nPoints: nPts, nPolys, pointsF32, polyOffsets, polyIndices, valuesF32});
+    const payload = {...meta, binary: true, nPoints: nPts, nPolys, pointsF32, polyOffsets, polyIndices, valuesF32};
+    return shareGeom ? shareGeometry(payload) : payload;
   }
 
-  function fetchContour(key, signal, binary = false, quiet = false) {
-    if (contourCache.has(key)) {
-      const entry = contourCache.get(key);
-      contourCache.delete(key);  // Most recently used last.
-      contourCache.set(key, entry);
-      return Promise.resolve(entry.data);
-    }
+  function touchCache(cache, key) {
+    const entry = cache.get(key);
+    cache.delete(key);  // Most recently used last.
+    cache.set(key, entry);
+    return entry;
+  }
+
+  function fetchContour(key, signal, binary = false, quiet = false, {target = 'main', shareGeom = true} = {}) {
+    if (contourCache.has(key)) return Promise.resolve(touchCache(contourCache, key).data);
+    if (slicePreloadCache.has(key)) return Promise.resolve(touchCache(slicePreloadCache, key).data);
     const current = pending.get(key);
     if (current && !current.signal.aborted) return current.promise;
     // Cache immutable saved frames and completed runs; live running frames change.
     const cacheable = key.includes('time=') || !liveRun;
-    const promise = requestContourPayload(key, signal, binary, quiet).then(data => {
+    const isPreload = target === 'preload';
+    const promise = requestContourPayload(key, signal, binary, quiet, shareGeom).then(data => {
       if (!cacheable || signal.aborted) return data;
       const bytes = frameBytes(data);
-      if (bytes > CACHE_BYTES) return data;
-      cachedBytes += bytes - (contourCache.get(key)?.bytes ?? 0);
-      contourCache.set(key, {data, bytes});
-      while (contourCache.size > CACHE_FRAMES || cachedBytes > CACHE_BYTES) {
-        const oldest = contourCache.keys().next().value;
-        cachedBytes -= contourCache.get(oldest).bytes;
-        contourCache.delete(oldest);
+      const cache = isPreload ? slicePreloadCache : contourCache;
+      const maxFrames = isPreload ? PRELOAD_CACHE_FRAMES : CACHE_FRAMES;
+      const maxBytes = isPreload ? PRELOAD_CACHE_BYTES : CACHE_BYTES;
+      if (bytes > maxBytes) return data;
+      let totalBytes = isPreload ? preloadCachedBytes : cachedBytes;
+      if (cache.has(key)) {
+        totalBytes -= cache.get(key).bytes;
+        cache.delete(key);
       }
+      totalBytes += bytes;
+      cache.set(key, {data, bytes});
+      while (cache.size > maxFrames || totalBytes > maxBytes) {
+        const oldest = cache.keys().next().value;
+        totalBytes -= cache.get(oldest).bytes;
+        cache.delete(oldest);
+      }
+      if (isPreload) preloadCachedBytes = totalBytes;
+      else cachedBytes = totalBytes;
       return data;
     }).finally(() => {
       if (pending.get(key)?.promise === promise) pending.delete(key);
@@ -1117,11 +1604,85 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       data.polygons.reduce((sum, nodes) => sum + nodes.length * 8, 0);
   }
 
-  // One video frame per 1/30 s, whatever the number of saved scenes.
-  function interpolatedPlan({stepMs, samples, span}) {
+  function interpolatedPlan({stepMs, samples, span}, targetFps = 30) {
+    const fps = Math.min(MAX_CUSTOM_FPS, Math.max(MIN_CUSTOM_FPS, Number(targetFps) || 30));
     const seconds = stepMs * samples.length / 1000;
-    const count = Math.max(2, Math.round(seconds * 30));
+    const count = Math.max(2, Math.round(seconds * fps));
     return {samples: Array.from({length: count}, (_, slot) => slot), stepMs: seconds * 1000 / count, fps: count / seconds, span};
+  }
+
+  async function resolveSlotData(slot, signal, quiet = false) {
+    if (!slot) throw new Error('표시할 재생 장면이 없습니다.');
+    if (slot.mix <= 1e-6) return fetchContour(contourParameters(slot.from, {binary: true}), signal, true, quiet);
+    if (slot.mix >= 1 - 1e-6) return fetchContour(contourParameters(slot.to, {binary: true}), signal, true, quiet);
+    const [a, b] = await Promise.all([
+      fetchContour(contourParameters(slot.from, {binary: true}), signal, true, quiet),
+      fetchContour(contourParameters(slot.to, {binary: true}), signal, true, quiet),
+    ]);
+    return blendScenes(a, b, slot.mix);
+  }
+
+  async function playCustomPlayback(session) {
+    const plan = session.plan;
+    const total = plan.slots.length;
+    const startSlot = +slider.value < total - 1 ? +slider.value : 0;
+    const startMs = startSlot * plan.stepMs;
+    const durationMs = plan.seconds * 1000;
+    const signal = prefetchController.signal;
+    const currentAxis = axis.value;
+    try {
+      const [wireframe, ports] = await Promise.all([currentAxis ? wireframeForRun(runId) : null, portsForRun(runId, gdl)]);
+      let clock = performance.now();
+      let lastSlot = -1;
+      let focused = false;
+      const tick = async () => {
+        try {
+          const elapsed = startMs + (performance.now() - clock);
+          if (elapsed >= durationMs) {
+            slider.value = total - 1;
+            pause();
+            draw(false);
+            return;
+          }
+          const slotIndex = Math.min(total - 1, Math.floor(elapsed / plan.stepMs));
+          if (slotIndex !== lastSlot) {
+            const slot = plan.slots[slotIndex];
+            const asked = performance.now();
+            const data = await resolveSlotData(slot, signal, true);
+            if (playback !== session) return;
+            const waited = performance.now() - asked;
+            if (waited > 50) clock += waited;
+            lastSlot = slotIndex;
+            slider.value = slotIndex;
+            bounds = data.bounds_mm;
+            shown = {data, axis: currentAxis, wireframe, ports, fieldKey: field.value, fieldTitle: field.selectedOptions[0].textContent};
+            paint();
+            if (!focused) { viewport.setFocus('domain'); focused = true; }
+            const x = responseX(data.time_directory), cursor = byId('response-cursor');
+            cursor.setAttribute('x1', x); cursor.setAttribute('x2', x);
+            byId('frame-time').textContent = sceneTime(data, true);
+            thumbnailButton.disabled = Boolean(data.interpolated);
+          }
+          session.raf = requestAnimationFrame(tick);
+        } catch (error) { fail(error); }
+      };
+      if (playback === session) await tick();
+    } catch (error) { fail(error); }
+    function fail(error) {
+      if (playback !== session || error.name === 'AbortError') return;
+      pause();
+      playbackMessage(error.message, true);
+    }
+  }
+
+  function startCustomPlayback(plan) {
+    stopContourPreload();
+    const session = {plan, custom: true, blended: plan.interpolated};
+    playback = session;
+    play.textContent = '일시정지';
+    playbackMessage('추출 재생 중 · ' + formatCount(plan.count) + '장 · ' + format(plan.fps) + ' fps'
+      + (plan.interpolated ? ' · 보간 장면 포함(보기용)' : ''));
+    playCustomPlayback(session);
   }
 
   // Draws as often as the screen allows; the clock, not the frame count, decides what is shown.
@@ -1136,6 +1697,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     try {
       const [wireframe, ports] = await Promise.all([currentAxis ? wireframeForRun(runId) : null, portsForRun(runId, gdl)]);
       let clock = performance.now();
+      let focused = false;
       const tick = async () => {
         try {
           const position = begin + (performance.now() - clock) / 1000 / seconds;
@@ -1152,7 +1714,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
           bounds = data.bounds_mm;
           shown = {data, axis: currentAxis, wireframe, ports, fieldKey: field.value, fieldTitle: field.selectedOptions[0].textContent};
           paint();
-          viewport.setFocus('domain');
+          if (!focused) { viewport.setFocus('domain'); focused = true; }
           const x = responseX(data.time_directory), cursor = byId('response-cursor');
           cursor.setAttribute('x1', x); cursor.setAttribute('x2', x);
           byId('frame-time').textContent = sceneTime(data, true);
@@ -1169,6 +1731,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
   }
 
   async function startPlayback(plan) {
+    stopContourPreload();
     const startingIndex = +slider.value < frames.length - 1 ? +slider.value : 0;
     const firstSlot = plan.samples.findIndex(index => index >= startingIndex);
     const session = {plan, slot: firstSlot, firstSlot, start: null, blended: interpolate.checked};
@@ -1179,35 +1742,64 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       : [...new Set(plan.samples.slice(firstSlot))];
     // The same request as draw(), or the frames prepared here would never be used.
     const keys = indices.map(index => contourParameters(index, {binary: true}));
+    const allKeys = frames.map((_, index) => contourParameters(index, {binary: true}));
+    const missingKeys = keys.filter(key => !contourCache.has(key));
+    const estimateBytes = (sample, count) => {
+      const vecBytes = sample.vectors ? sample.vectors.origins_mm.length * 144 : 0;
+      const baseBytes = sample.binary
+        ? 1024 + vecBytes + sample.pointsF32.byteLength + sample.polyOffsets.byteLength +
+          sample.polyIndices.byteLength + sample.valuesF32.byteLength
+        : frameBytes(sample);
+      const perFrame = 1024 + (sample.valuesF32?.byteLength ?? 0) + vecBytes;
+      return baseBytes + perFrame * Math.max(0, count - 1);
+    };
     let preparing = null;
     try {
-      if (keys.some(key => !contourCache.has(key))) {
+      let sampleFrame = null;
+      if (missingKeys.length > 0) {
         playbackMessage('재생 장면을 준비하는 중…');
         preparing = beginActivity('재생 장면을 준비하는 중');
         preparing.progress(0);
-        const first = await fetchContour(keys[0], signal, true, true);
+        const first = await fetchContour(missingKeys[0], signal, true, true);
+        sampleFrame = first;
         signal.throwIfAborted();
         // The mesh is counted once: later frames reuse it (shareGeometry).
-        const total = frameBytes(first) + (first.vectors ? frameBytes(first) : first.valuesF32.byteLength + 1024) * keys.length <= CACHE_BYTES * 0.8 ? keys.length : LOOKAHEAD;
-        for (let at = 1; at < Math.min(total, keys.length); at += LOOKAHEAD) {
+        const fitsAll = keys.length <= CACHE_FRAMES && estimateBytes(first, keys.length) <= CACHE_BYTES * 0.8;
+        const total = fitsAll ? missingKeys.length : Math.min(LOOKAHEAD, missingKeys.length);
+        for (let at = 1; at < total; at += LOOKAHEAD) {
           signal.throwIfAborted();
-          await Promise.all(keys.slice(at, Math.min(at + LOOKAHEAD, total)).map(key => fetchContour(key, signal, true, true)));
+          await Promise.all(missingKeys.slice(at, Math.min(at + LOOKAHEAD, total)).map(key => fetchContour(key, signal, true, true)));
           if (playback !== session) return;
           preparing.progress(Math.min(at + LOOKAHEAD, total) / total);
           playbackMessage('재생 장면을 준비하는 중 · ' + Math.round(Math.min(at + LOOKAHEAD, total) / total * 100) + '%');
         }
       }
       if (playback !== session) return;
+      collectCachedRange(runId, field.value, allKeys);
+      if (!sampleFrame) {
+        sampleFrame = (contourCache.get(keys[0]) ?? slicePreloadCache.get(keys[0]))?.data ?? null;
+      }
       if (session.blended) {
         slider.value = startingIndex;
         thumbnailButton.disabled = true;  // Thumbnails show a saved scene.
         playbackMessage('보간 장면 포함(보기용) · 일시정지하면 저장된 장면 표시');
         playInterpolated(session);
-        return;
+      } else {
+        playbackMessage();
+        slider.value = plan.samples[firstSlot];
+        draw(false);
       }
-      playbackMessage();
-      slider.value = plan.samples[firstSlot];
-      draw(false);
+      if (sampleFrame && frames.length <= CACHE_FRAMES && estimateBytes(sampleFrame, frames.length) <= CACHE_BYTES * 0.8) {
+        const remainingKeys = allKeys.filter(key => !contourCache.has(key) && !slicePreloadCache.has(key));
+        if (remainingKeys.length > 0) {
+          (async () => {
+            for (let at = 0; at < remainingKeys.length; at += LOOKAHEAD) {
+              if (signal.aborted || playback !== session) return;
+              await Promise.all(remainingKeys.slice(at, at + LOOKAHEAD).map(key => fetchContour(key, signal, true, true).catch(() => {})));
+            }
+          })();
+        }
+      }
     } catch (error) {
       if (playback !== session) return;
       pause();
@@ -1257,24 +1849,31 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const currentAxis = axis.value;
     const useBinary = true;
     const index = +slider.value;
+    const activeSlot = customPlayback && canScrub() ? customPlayback.slots[Math.min(customPlayback.slots.length - 1, Math.max(0, index))] : null;
     if (canScrub()) {
-      slider.setAttribute('aria-valuetext', format(Number(frames[index].time)) + ' s');
+      const displayTime = activeSlot ? activeSlot.time : Number(frames[index].time);
+      slider.setAttribute('aria-valuetext', format(displayTime) + ' s' + (activeSlot && activeSlot.mix > 1e-6 && activeSlot.mix < 1 - 1e-6 ? ' · 보간' : ''));
     }
     const draftMode = interactive && readSliceMode() === 'fast';
-    const key = contourParameters(index, {omitVectors: interactive, binary: useBinary, draft: draftMode});
-    const buffered = contourCache.has(key);
+    const hasCached = k => contourCache.has(k) || slicePreloadCache.has(k);
+    const key = activeSlot ? null : contourParameters(index, {omitVectors: interactive, binary: useBinary, draft: draftMode});
+    const buffered = activeSlot
+      ? (activeSlot.mix <= 1e-6 ? hasCached(contourParameters(activeSlot.from, {binary: useBinary}))
+        : activeSlot.mix >= 1 - 1e-6 ? hasCached(contourParameters(activeSlot.to, {binary: useBinary}))
+          : hasCached(contourParameters(activeSlot.from, {binary: useBinary})) && hasCached(contourParameters(activeSlot.to, {binary: useBinary})))
+      : hasCached(key);
     if (!buffered && !interactive) {
       if (!session) status.textContent = '컨투어 불러오는 중';
     }
     const signal = session ? prefetchController.signal : controller.signal;
     try {
       const [data, wireframe, ports] = await Promise.all([
-        fetchContour(key, signal, useBinary),
+        activeSlot ? resolveSlotData(activeSlot, signal, false) : fetchContour(key, signal, useBinary),
         currentAxis ? wireframeForRun(runId) : null,
         portsForRun(runId, gdl),
       ]);
       if (controller.signal.aborted || (session && playback !== session)) return;
-      if (session) {
+      if (session && !session.custom) {
         const ahead = [...new Set(session.plan.samples.slice(session.slot + 1))].filter(next => next !== index);
         for (const next of ahead.slice(0, LOOKAHEAD)) fetchContour(contourParameters(next, {binary: useBinary}), signal, useBinary, true).catch(() => {});
       }
@@ -1303,7 +1902,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
         }
       }
       thumbnailReady = Boolean(model.domain || model.wireframe);
-      thumbnailButton.disabled = !thumbnailReady;
+      thumbnailButton.disabled = !thumbnailReady || Boolean(data.interpolated);
       const title = field.selectedOptions[0].textContent;
       const placement = currentAxis ? entry.label() : '유체 체적 표면';
       canvas.setAttribute('aria-label', title + ' 컨투어 · ' + placement);
@@ -1324,6 +1923,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       pause();
       shown = null;
       viewport.setModel(null);
+      gpuFastState = null;
       legend.hidden = true;
       status.textContent = error.message;
     }
@@ -1363,6 +1963,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       pause();
       exporting?.abort();
       if (!exporting) playbackMessage();
+      customPlayback = null;
       frames = [];
       frameFields.clear();
       byId('playback').hidden = responsePanel.hidden = true;
@@ -1398,6 +1999,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     sliceBusy = false;
     sliceQueued = false;
     viewport?.setModel(null);
+    gpuFastState = null;
     shown = null;
     bounds = null;
     panel.hidden = !runId;
@@ -1431,6 +2033,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     playbackMessage();
     note('');
     syncRangeControls();
+    if (!canScrub() && customPlayback) clearCustomPlayback(false);
     syncPlayback();
     const surface = SURFACE_ONLY.has(field.value);
     if (surface && axis.value) {
@@ -1467,8 +2070,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     updatePosition();
     if (readSliceMode() === 'preload' && shown && axis.value) {
       const snapFrac = Math.round(selectedFraction() * (PRELOAD_STEPS - 1)) / (PRELOAD_STEPS - 1);
-      const snapKey = contourParameters(+slider.value, {omitVectors: true, binary: true, fractionOverride: snapFrac});
-      const cached = contourCache.get(snapKey);
+      const snapKey = contourParameters(currentFrameIndex(), {omitVectors: true, binary: true, fractionOverride: snapFrac});
+      const cached = slicePreloadCache.get(snapKey) ?? contourCache.get(snapKey);
       if (cached) {
         shown = {...shown, data: cached.data};
         paint();
@@ -1536,7 +2139,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
         controller.signal.throwIfAborted();
         const blob = await encodeWebm(output, plan, async (_index, slot) => {
           const frac = plan.fractions[slot];
-          const key = contourParameters(+slider.value, {binary: true, fractionOverride: frac});
+          const key = contourParameters(currentFrameIndex(), {binary: true, fractionOverride: frac});
           const data = await fetchContour(key, controller.signal, true);
           controller.signal.throwIfAborted();
           position.value = String(Math.round(frac * 1000));
@@ -1583,8 +2186,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     clearTimeout(timer);
     if (readSliceMode() === 'preload' && shown && axis.value) {
       const snapFrac = Math.round(selectedFraction() * (PRELOAD_STEPS - 1)) / (PRELOAD_STEPS - 1);
-      const snapKey = contourParameters(+slider.value, {omitVectors: true, binary: true, fractionOverride: snapFrac});
-      const cached = contourCache.get(snapKey);
+      const snapKey = contourParameters(currentFrameIndex(), {omitVectors: true, binary: true, fractionOverride: snapFrac});
+      const cached = slicePreloadCache.get(snapKey) ?? contourCache.get(snapKey);
       if (cached) {
         shown = {...shown, data: cached.data};
         paint();
@@ -1759,7 +2362,10 @@ export function pairedContours(request) {
   el('png').onclick=()=>{
     const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
     canvas.width=2400;canvas.height=260+Math.round(1160*panels[0].querySelector('canvas').clientHeight/panels[0].querySelector('canvas').clientWidth);
-    ctx.fillStyle='#0b1523';ctx.fillRect(0,0,canvas.width,canvas.height);
+    const rootStyle = getComputedStyle(document.documentElement);
+    const cssVar = (name, fallback) => rootStyle.getPropertyValue(name).trim() || fallback;
+    ctx.fillStyle = cssVar('--plot-bg', '#0b1523');
+    ctx.fillRect(0,0,canvas.width,canvas.height);
     each((p,i)=>{
       const x=i*1200+20;
       ctx.fillStyle='white';ctx.font='bold 28px sans-serif';
