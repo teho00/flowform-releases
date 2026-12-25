@@ -1,4 +1,5 @@
 import {withActivity} from '/activity.js';
+import {shortRunId} from '/ui-format.js';
 const SVG = 'http://www.w3.org/2000/svg';
 const CM_PER_INCH = 2.54;
 const DPI = 600;
@@ -13,10 +14,17 @@ function element(name, attrs, content) {
   return node;
 }
 
-export function publicationName(project, subject, id, extension) {
-  const clean = (value, fallback) => String(value || fallback).trim()
-    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[ .]+$/g, '').slice(0, 70) || fallback;
-  return ['flowform', clean(project, 'project'), clean(subject, 'figure'), clean(id, 'untitled')].join('-') + '.' + extension;
+// Every saved picture, video and chart: FlowForm_<6-character run id>_<subject>_<YYMMDD-HHMM>.<ext>.
+// The project name stands in only when there is no run (CAD). id may be a list (a comparison of
+// runs); subject may be a list (field, section, options) and its empty parts are left out.
+export function publicationName(project, subject, id, extension, now = new Date()) {
+  const clean = value => [...String(value || '').replace(/[<>:"/\\|?*\x00-\x1f_]/g, ' ').trim().replace(/\s+/g, '-')]
+    .slice(0, 30).join('').replace(/^[.\-]+|[.\-]+$/g, '');
+  const pad = value => String(value).padStart(2, '0');
+  const stamp = pad(now.getFullYear() % 100) + pad(now.getMonth() + 1) + pad(now.getDate())
+    + '-' + pad(now.getHours()) + pad(now.getMinutes());
+  const run = [id].flat().filter(Boolean).map(shortRunId).join('-');
+  return ['FlowForm', run || clean(project), ...[subject].flat().map(clean), stamp].filter(Boolean).join('_') + '.' + extension;
 }
 
 export function clearPublicationDownload(link) {

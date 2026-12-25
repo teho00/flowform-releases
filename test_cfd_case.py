@@ -204,6 +204,11 @@ class CfdCaseTests(unittest.TestCase):
         self.assertIn("inlet { level (0 0);", dictionary)
         self.assertIn("walls_curve_1 { level (2 2);", dictionary)
         self.assertIn("writeFlags (layerFields);", dictionary)
+        # A face picked for refinement goes one level finer than the rest.
+        mesh["wall_regions"]["walls_curve_1"]["refined"] = True
+        cfd_case.write_snappy(self.case, {**STEADY, "curvature_refinement": 2}, mesh)
+        self.assertIn("walls_curve_1 { level (3 3);", self.stored("system/snappyHexMeshDict"))
+        self.assertIn("walls { level (0 0);", self.stored("system/snappyHexMeshDict"))
         cfd_case.foam_file(self.case, "constant/polyMesh", "boundary", "polyBoundaryMesh", """2
 (
     walls { startFace 0; nFaces 2; }
@@ -218,6 +223,63 @@ class CfdCaseTests(unittest.TestCase):
         planar, curved = cfd_case.snappy_layer_regions(self.case, log, mesh["wall_regions"], 3)
         self.assertEqual((planar["minimum"], curved["minimum"], curved["average"]), (3, 0, 1))
         self.assertEqual(curved["faces"], 3)
+
+    def test_mesh_verdict_weighs_layers_by_area_and_compares_the_family(self):
+        cfd_case.prepare(self.case, STEADY)
+        mesh = self.case / "constant" / "polyMesh"
+        mesh.mkdir()
+        # Two walls of a body along x: a 3 m2 face with 4 layers and a 1 m2 face with 1 layer.
+        cfd_case.foam_file(self.case, "constant/polyMesh", "points", "vectorField", """8
+(
+(0 0 0)
+(3 0 0)
+(3 0 1)
+(0 0 1)
+(9 9 9)
+(3 0 0)
+(4 0 0)
+(4 0 1)
+)""")
+        cfd_case.foam_file(self.case, "constant/polyMesh", "faces", "faceList", """3
+(
+3(0 1 4)
+
+4
+(
+0
+1
+2
+3
+)
+
+4(5 6 7 2)
+)""")  # OpenFOAM writes a face with many points over several lines.
+        cfd_case.foam_file(self.case, "constant/polyMesh", "boundary", "polyBoundaryMesh", """2
+(
+    walls_body { startFace 1; nFaces 1; }
+    walls_curve_1 { startFace 2; nFaces 1; }
+)""")
+        cfd_case.foam_file(self.case, "0", "nSurfaceLayers", "volScalarField", """boundaryField
+{
+    walls_body { value uniform 4; }
+    walls_curve_1 { value nonuniform List<scalar> 1 (1); }
+}""")
+        regions = {"walls_body": {"interior": True}, "walls_curve_1": {"interior": True}}
+        setup = {"inlet": {"normal": [-1, 0, 0]}, "freestream_faces": [{"normal": [0, 1, 0]}]}
+        coverage = cfd_case.layer_coverage(self.case, regions, 5, setup)
+        self.assertAlmostEqual(coverage["area_m2"], 4)
+        self.assertAlmostEqual(coverage["enough_percent"], 75)
+        self.assertAlmostEqual(coverage["average"], 3.25)
+        self.assertEqual([region["name"] for region in coverage["regions"]], ["walls_curve_1"])
+        self.assertEqual(coverage["regions"][0]["point_mm"], [3500, 0, 500])
+        rows = cfd_case.mesh_verdict({"cells": 2000, "coverage": coverage}, [
+            {"cells": 1000, "average": 3.0}, {"cells": 2000, "average": 3.25}])
+        verdict = {row["label"]: row["passed"] for row in rows}
+        self.assertTrue(verdict["1층 이상 면적 · 전체"])
+        self.assertFalse(verdict["3층 이상 면적 · 전체"])
+        self.assertFalse(verdict["메쉬 간격 비 · 2개 비교"])  # 2x the cells is only 1.26 in spacing.
+        self.assertTrue(verdict["평균 층 수 차이 · 2개 비교"])
+        self.assertIsNone(cfd_case.layer_coverage(self.case, regions, 5, {"inlet": {"normal": [-1, 0, 0]}}))
 
     def test_smooth_regions_split_at_sharp_edges(self):
         import mesh_preview
@@ -623,6 +685,18 @@ class CfdCaseTests(unittest.TestCase):
         merge_walls = (self.case / "system/mergeWallsDict").read_text(encoding="utf-8")
         self.assertIn("name walls;", merge_walls)
         self.assertIn("name body;", merge_walls)
+        self.assertIn("featureAngle 60;", snappy)
+        self.assertNotIn("body.eMesh", snappy)
+        # Creases of the body: cells one level finer than its surface, from a surface without the outer box.
+        (self.case / "domain.stl").write_text(
+            "solid walls\nfacet a\nendsolid walls\nsolid walls_body\nfacet b\nendsolid walls_body\n", encoding="ascii")
+        cfd_case.write_snappy(self.case, {**setup, "body_edge_refinement": True}, mesh)
+        snappy = (self.case / "system/snappyHexMeshDict").read_text(encoding="utf-8")
+        self.assertIn('{ file "body.eMesh"; level 3; }', snappy)
+        self.assertIn("    featureAngle 130;\n    mergeFaces no;", snappy)
+        self.assertIn('surfaces ("domain.stl" "body.stl");', self.stored("system/surfaceFeaturesDict"))
+        self.assertEqual((self.case / "constant/geometry/body.stl").read_text(encoding="ascii"),
+                         "solid walls_body\nfacet b\nendsolid walls_body\n")
 
     def test_aerodynamics_reads_forces_and_computes_cd_cl(self):
         setup = {
@@ -895,6 +969,14 @@ class CfdCaseTests(unittest.TestCase):
         drifting_d = [100.0 + 0.01 * i + (1.2 if i % 2 else -1.2) for i in range(700)]
         self.assertIsNone(cfd_case.should_early_stop(res_osc, dp_long, "kOmegaSST", external=True,
                                                      drag_history=drifting_d, lift_history=osc_l))
+
+    def test_steady_advice_only_for_late_unsettled_drag(self):
+        swing = [100.0 + (4.0 if i % 2 else -4.0) for i in range(1200)]
+        self.assertAlmostEqual(cfd_case.steady_advice(swing)["cd_band_percent"], 8.0)
+        self.assertIsNone(cfd_case.steady_advice(swing[:999]))
+        drifting = [100.0 + 0.01 * i for i in range(1200)]
+        self.assertGreater(cfd_case.steady_advice(drifting)["cd_drift_percent"], 0.2)
+        self.assertIsNone(cfd_case.steady_advice([100.0 + (1.0 if i % 2 else -1.0) for i in range(1200)]))
 
     def test_max_courant_and_copy_initial_fields(self):
         inlet = {"normal": [-1, 0, 0], "area_mm2": 4.0, "perimeter_mm": 8.0}

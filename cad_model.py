@@ -233,8 +233,12 @@ def preview_domain_subtract(document):
             raise ValueError("유체 체적 미리보기를 계산하지 못했습니다. 형상과 입력 치수를 확인하세요.") from error
 
 
-def flow_domain(document, boundary_refs=None):
-    """Return pickable fluid geometry, or one STEP snapshot with verified boundary faces."""
+def flow_domain(document, boundary_refs=None, refine_refs=()):
+    """Return pickable fluid geometry, or one STEP snapshot with verified boundary faces.
+
+    refine_refs are wall faces of any shape to mesh one level finer; their descriptors follow the
+    boundary faces in the returned list.
+    """
     require_kernel()
     with KERNEL_LOCK:
         try:
@@ -266,8 +270,13 @@ def flow_domain(document, boundary_refs=None):
             unique_faces = {ref: faces[0] for ref, faces in boundaries.items() if len(faces) == 1}
             if boundary_refs is None:
                 geometry = preview(domain)
+                walls = wall_faces(domain)
                 for face in geometry["faces"]:
                     face.update(unique_faces.get(face["ref"], {}))
+                    # Named apart from center_mm, which marks the planar faces a boundary can use.
+                    if face["ref"] in walls:
+                        face["wall_center_mm"] = walls[face["ref"]]["center_mm"]
+                        face["wall_area_mm2"] = walls[face["ref"]]["area_mm2"]
                     if face["ref"] in rectangles: face["rectangle_mm"]=rectangles[face["ref"]]
                 d_bounds = geometry.get("bounds")
                 if d_bounds and len(d_bounds) == 6:
@@ -319,9 +328,26 @@ def flow_domain(document, boundary_refs=None):
                 if index == 0:
                     entry = {**entry, "plane_bounds_mm": coplanar_bounds(entry, unique_faces.values())}
                 selected.append(entry)
+            if refine_refs:
+                walls = wall_faces(domain)
+                if any(ref not in walls or ref in seen_extra for ref in refine_refs):
+                    raise ValueError("더 촘촘하게 할 면을 찾지 못했습니다. 메쉬 설정에서 세분화 면을 다시 선택하세요.")
+                selected += [walls[ref] for ref in refine_refs]
             return step_bytes(domain), selected
         except (RuntimeError, Standard_Failure) as error:
             raise ValueError("유체 체적을 처리하지 못했습니다. CAD 형상을 확인하세요.") from error
+
+
+def wall_faces(domain):
+    """{ref: descriptor} of every face, flat or curved, whose reference is unique."""
+    found = {}
+    for face in model_faces(domain):
+        reference = face_reference(face)
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, props)
+        found.setdefault(reference, []).append({
+            "ref": reference, "center_mm": coordinates(props.CentreOfMass()), "area_mm2": props.Mass()})
+    return {ref: faces[0] for ref, faces in found.items() if len(faces) == 1}
 
 
 def coplanar_bounds(face, faces, tolerance=1e-6):

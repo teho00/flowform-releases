@@ -3214,7 +3214,7 @@ export function createViewport(canvas, {
         const link = document.createElement('a');
         const url = URL.createObjectURL(blob);
         link.href = url;
-        link.download = 'FlowForm-' + captureName + '-' + new Date().toISOString().slice(0, 23).replaceAll(':', '-') + '.png';
+        link.download = publicationName(details.project, details.subject || captureName, details.id, 'png');
         document.body.append(link);
         link.click();
         link.remove();

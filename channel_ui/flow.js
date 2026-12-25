@@ -3,7 +3,7 @@ import {captureLength, createViewport, formatArea, formatCount, formatDisplayNum
 import {contourModel, createContourPanel, pairedContours} from '/contour-view.js';
 import {encodeWebm, sweepPlan, webmAvailable} from '/contour-webm.js';
 import {createTimeHistory} from '/time-history.js';
-import {setChartPublication} from '/publication-export.js';
+import {publicationName, setChartPublication} from '/publication-export.js';
 import {estimateCells, estimateRun, formatClock, overheadKey, formatDuration as formatPhysicalTime, PEAK_SPEED_FACTOR, rectangleSides, solverProcesses} from '/run-estimate.js';
 import {CUSTOM_FLUID, FLUIDS as fluidModels, MACH_INCOMPRESSIBLE_LIMIT, actualFlowRate, fluidProperties, gasThermalFactor, isGasFluid, isHumidifiedFluid, isPemfcFluid, pemfcStoichiometry} from '/fluid-properties.js';
 import {buildComparisonCsv, compareChange, compareNotes, convergenceCell} from '/flow-compare.js';
@@ -17,6 +17,9 @@ const gridColors = {inlet: portColors.inlet, outlet: portColors.outlet, walls: [
 let slipRefs = new Set();
 let freestreamRefs = new Set();
 let movingGroundRefs = new Set();
+let refineRefs = new Set();  // Walls meshed one level finer; not a boundary role.
+let wallFaces = new Map();  // Every face of the fluid domain by ref, curved ones included.
+const refineColor = [1, .42, .62, 1];  // flow.css .port-color.refine
 const specialRoleLabels = {slip: '미끄럼 외벽', freestream: '자유류', movingGround: '움직이는 바닥'};
 const specialRoleSet = (role) => role === 'slip' ? slipRefs : role === 'freestream' ? freestreamRefs : role === 'movingGround' ? movingGroundRefs : null;
 let interiorBounds = null;
@@ -78,6 +81,8 @@ function reportUiState() {
   }, 150);
 }
 let pendingFinishPreview;
+let pendingTransient;  // Steady run being finished to continue as a transient run.
+const adviceDismissed = new Set();
 let requestingFinish;
 const inletUnits = {
   speed: {'m/s': 1, 'km/h': 1 / 3.6, 'cm/s': 0.01, 'mm/s': 0.001},
@@ -307,7 +312,69 @@ function autoFitRefinementBox(silent = false) {
   updateRefinementBoxUi();
 }
 
+// PEMFC channel mesh standard, the same rule as flow_setup.channel_mesh_standard.
+const CHANNEL_CELLS_ACROSS = 10, CHANNEL_SIZE_TOLERANCE = 1.06;
+let cadChannel = null;  // Smaller of channel width and depth of the CAD serpentine channel (mm).
+function channelPreset() {
+  const channel = byId('preset-channel').valueAsNumber;
+  return channel > 0 ? Number((channel / CHANNEL_CELLS_ACROSS).toPrecision(3)) : null;
+}
+function fillPresetChannel() {
+  if (cadChannel) byId('preset-channel').value = cadChannel;
+  updateMeshPreset();
+}
+function updateMeshPreset() {
+  byId('mesh-preset').hidden = outerRolesSet();  // Channels only; a wind tunnel has its own rules.
+  const target = channelPreset();
+  const note = byId('preset-note');
+  byId('preset-apply').disabled = !target;
+  note.dataset.tone = '';
+  if (!target) {
+    note.textContent = '채널 폭과 깊이 중 작은 값을 넣으면 검증한 유로 표준 메쉬를 적용할 수 있습니다.';
+    return;
+  }
+  const size = byId('mesh-size').valueAsNumber;
+  const differences = [
+    byId('mesh-method').value !== 'snappy-hex' && '메쉬 방식',
+    !(size <= channelPreset() * CHANNEL_SIZE_TOLERANCE) && '메쉬 길이',
+    byId('boundary-layers').valueAsNumber !== 3 && '경계층 수',
+    byId('layer-thickness').value !== '' && '경계층 두께',
+    (byId('curvature-refinement').value !== '1' || byId('surface-refinement-target').value !== 'curved') && '표면 세분화',
+    (byId('refinement-box-enabled').checked || refineRefs.size > 0) && '추가 세분화',
+    byId('convection-scheme').value !== 'upwind' && '대류항',
+  ].filter(Boolean);
+  const rule = '배경 ' + format(target, 'mm') + '(채널당 ' + CHANNEL_CELLS_ACROSS + '셀) · 경계층 3층 · 곡면 1단계 · 1차 대류항';
+  note.textContent = differences.length ? '유로 표준: ' + rule + '. 지금 다른 항목: ' + differences.join(', ')
+    : (size < target / CHANNEL_SIZE_TOLERANCE ? '유로 표준보다 촘촘함(지금 ' + format(size, 'mm') + ') · 표준은 ' : '유로 표준 적용됨 · ') + rule + '. 정상 층류·GDL 없음에서 확인한 압력차의 메쉬 영향은 약 5 %입니다.';
+}
+byId('preset-apply').onclick = () => {
+  const target = channelPreset();
+  if (!target) return;
+  byId('mesh-method').value = 'snappy-hex';
+  byId('mesh-size').value = target;
+  byId('boundary-layers').value = 3;
+  byId('layer-thickness').value = '';
+  byId('curvature-refinement').value = '1';
+  byId('surface-refinement-target').value = 'curved';
+  byId('refinement-box-enabled').checked = false;
+  byId('convection-scheme').value = 'upwind';
+  refineRefs.clear();
+  syncPorts();
+  updateConditionNotes('');
+  rememberConditions();
+};
+for (const type of ['input', 'change']) byId('setup-fields').addEventListener(type, () => updateMeshPreset());
+
+const outerRolesSet = () => slipRefs.size + freestreamRefs.size + movingGroundRefs.size > 0;
+const bodyEdges = () => byId('mesh-method').value === 'snappy-hex' && outerRolesSet() && byId('body-edge-refinement').checked;
+
 function updateRefinementNote() {
+  byId('body-edges-wrap').hidden = byId('mesh-method').value !== 'snappy-hex' || !outerRolesSet();
+  byId('refine-clear').disabled = !refineRefs.size;
+  const spacing = byId('mesh-size').valueAsNumber, finest = 2 ** (Number(byId('curvature-refinement').value) + 1);
+  byId('refine-summary').textContent = refineRefs.size
+    ? '면 ' + refineRefs.size + '개 · 세분화 대상이면 ' + (spacing > 0 ? format(spacing / finest, 'mm') : '1/' + finest) + ' 셀, 아니면 배경의 1/2'
+    : '고른 면 없음 · 경계층이 부족하거나 곡률이 큰 면만 골라 촘촘하게 할 수 있습니다.';
   const note = byId('surface-refinement-note');
   if (!note) return;
   const level = Number(byId('curvature-refinement').value) || 0;
@@ -341,6 +408,7 @@ function sweepEstimate() {
   const method = byId('mesh-method').value;
   const hex = method.startsWith('hex-');
   const snappy = method === 'snappy-hex';
+  updateMeshPreset();
   byId('layers-field').hidden = !snappy;
   byId('layer-note').hidden = !snappy;
   byId('boundary-layers').disabled = !snappy;
@@ -348,6 +416,8 @@ function sweepEstimate() {
   byId('curvature-field').hidden = !snappy;
   byId('curvature-refinement').disabled = !snappy;
   byId('surface-refinement-target').disabled = !snappy;
+  byId('refine-faces-wrap').hidden = byId('pick-refine').hidden = !snappy;
+  if (!snappy && activePort === 'refine') setActivePort('inlet');
   byId('surface-refinement-note').hidden = !snappy;
   updateRefinementBoxUi();
   if (snappy) {
@@ -368,7 +438,7 @@ function sweepEstimate() {
     : '직사각 입구를 선택하면 단면 분할과 예상 셀 수가 표시됩니다.';
 }
 for(const id of ['mesh-method','mesh-size','width-cells','height-cells']) byId(id).addEventListener('input',sweepEstimate);
-byId('mesh-method').addEventListener('change', sweepEstimate);
+byId('mesh-method').addEventListener('change', syncPorts);
 function refreshButtons() {
   sweepEstimate();
   const selected = Boolean(ports.inlet.value && ports.outlet.value) && ports.inlet.value !== ports.outlet.value;
@@ -390,6 +460,7 @@ function refreshButtons() {
   const savedGrid = canReuseMesh(shownRun);
   const solverReady = canRunSolver();
   byId('solve-mesh-button').disabled = submitting || !savedGrid || !solverReady;
+  byId('continue-transient').disabled = byId('solve-mesh-button').disabled;
   byId('refine-three').disabled = submitting || !savedGrid || !solverReady;
   byId('mesh-solve-fields').disabled = submitting;
   byId('mesh-solve-cancel').disabled = submitting;
@@ -664,11 +735,25 @@ for (const id of ['gdl-face', 'gdl-layers', 'mesh-size']) {
 // The face list a 3D pick fills: inlet, outlet, or the GDL contact face.
 const pickSelect = (role) => role === 'gdl' ? byId('gdl-face') : ports[role];
 
+// Picking walls to refine: the outer box would hide the body, so leave its flat faces out.
+let shownDomain = null, bodyShown = false;
+function showBodyFaces(on) {
+  on = Boolean(on && shownDomain && interiorBounds);
+  if (on === bodyShown || !viewport) return;
+  bodyShown = on;
+  const onBox = face => face.bounds_mm && [0, 1, 2].some(i => [domainBounds[i], domainBounds[i + 3]].some(side =>
+    Math.abs(face.bounds_mm[i] - side) < 1e-3 && Math.abs(face.bounds_mm[i + 3] - side) < 1e-3));
+  viewport.setModel({domain: on
+    ? {...shownDomain, bounds: interiorBounds, faces: shownDomain.faces.filter(face => !onBox(face))} : shownDomain});
+  viewport.fit();
+}
+
 function setActivePort(role) {
   activePort = role;
+  showBodyFaces(role === 'refine');
   const radio = document.querySelector('input[name="pick-role"][value="' + role + '"]');
   if (radio) radio.checked = true;
-  const nonSelectRole = role === 'wall' || role === 'slip' || role === 'freestream' || role === 'movingGround';
+  const nonSelectRole = role === 'wall' || role === 'slip' || role === 'freestream' || role === 'movingGround' || role === 'refine';
   byId('port-view').disabled = nonSelectRole || !planarFaces.get(pickSelect(role)?.value)?.plane;
 }
 
@@ -1005,7 +1090,14 @@ function estimateInput(prefix) {
   const stepCount = byId(prefix + 'time-step').valueAsNumber;
   const schedule = scheduleRows(prefix);
   const gdl = prefix ? Boolean(solveSource?.setup?.gdl) : gdlEnabled();
+  const external = prefix ? externalFlow(solveSource?.setup ?? {}) : outerRolesSet();
+  const snappy = prefix ? solveSource?.mesh?.curvature_refinement != null : byId('mesh-method').value === 'snappy-hex';
+  const refinement = (prefix ? solveSource?.mesh?.curvature_refinement : Number(byId('curvature-refinement').value))
+    + Boolean(prefix ? solveSource?.setup?.refined_faces?.length || solveSource?.setup?.body_edge_refinement
+      : refineRefs.size || bodyEdges());
   return {
+    surfaceMm: external && snappy ? sizeMm / 2 ** (refinement || 0) : null,
+    maxCourant: prefix ? Number(byId(prefix + 'max-courant').value) : null,
     mode: transient ? 'transient' : 'steady', model: byId(prefix + 'flow-model').value,
     backend, cells, cellsExact, volumeMm3: volume, sizeMm, acrossCells, wallLayerMm,
     processes: solverProcesses({backend, cells, gdl, cores: environment?.solver_cores,
@@ -1200,7 +1292,8 @@ byId('flow-form').addEventListener('invalid', event => {
 function updateBlockagePreview() {
   const note = byId('blockage-preview');
   if (!note) return;
-  if (!domainBounds || !Array.isArray(interiorBounds) || interiorBounds.length !== 6) {
+  // The walls between the turns of a CAD channel are no body in a wind tunnel.
+  if (cadChannel || !domainBounds || !Array.isArray(interiorBounds) || interiorBounds.length !== 6) {
     notice('blockage-preview', '');
     note.dataset.tone = '';
     return;
@@ -1320,6 +1413,9 @@ function syncPorts() {
       }
     }
   }
+  for (const ref of [...refineRefs]) {
+    if (!wallFaces.has(ref) || ref === ports.inlet.value || ref === ports.outlet.value || seen.has(ref)) refineRefs.delete(ref);
+  }
   const gdlFace = gdlEnabled() && planarFaces.get(byId('gdl-face').value);
   const roleHighlights = (set, color) => [...set].flatMap((ref) => {
     const face = planarFaces.get(ref);
@@ -1331,7 +1427,8 @@ function syncPorts() {
   }), ...(gdlFace ? [{id: gdlFace.id, color: [...portColors.gdl.slice(0,3),.64]}] : []),
   ...roleHighlights(slipRefs, portColors.slip),
   ...roleHighlights(freestreamRefs, portColors.freestream),
-  ...roleHighlights(movingGroundRefs, portColors.movingGround)];
+  ...roleHighlights(movingGroundRefs, portColors.movingGround),
+  ...(byId('mesh-method').value === 'snappy-hex' ? [...refineRefs].map(ref => ({id: wallFaces.get(ref).id, color: refineColor})) : [])];
   viewport?.setFaceHighlights(highlightedPorts);
   requestAnimationFrame(drawPortArrows);
   reviewSetup();
@@ -1343,7 +1440,83 @@ function syncPorts() {
   refreshButtons();
 }
 
+// The face across the body's middle plane, side to side, with the same area; null when there is none.
+function mirrorFace(face) {
+  const inlet = planarFaces.get(ports.inlet.value)?.normal, box = interiorBounds ?? domainBounds;
+  if (!inlet || !box) return null;
+  const drag = [0, 1, 2].reduce((best, i) => Math.abs(inlet[i]) > Math.abs(inlet[best]) ? i : best, 0);
+  const side = 3 - drag - (drag === 2 ? 1 : 2);  // Lift is z unless the flow runs along z (cfd_case.aero_axes).
+  const target = face.wall_center_mm.map((value, i) => i === side ? box[i] + box[i + 3] - value : value);
+  const near = 5e-3 * Math.sqrt(face.wall_area_mm2);
+  return [...wallFaces.values()].find(other => other.ref !== face.ref
+    && Math.abs(other.wall_area_mm2 / face.wall_area_mm2 - 1) < 5e-3
+    && Math.hypot(...other.wall_center_mm.map((value, i) => value - target[i])) <= near) ?? null;
+}
+
+function wallFaceLabel(face) {
+  return planarFaces.has(face.ref) ? faceLabel(planarFaces.get(face.ref))
+    : '곡면 ' + (face.id + 1) + ' · ' + formatArea(face.wall_area_mm2) + ' · (' + face.wall_center_mm.map(v => format(v)).join(', ') + ') mm';
+}
+
+function toggleRefinedFace(ref) {
+  const face = wallFaces.get(ref);
+  const taken = [ports.inlet.value, ports.outlet.value, gdlEnabled() ? byId('gdl-face').value : ''].includes(ref)
+    || [slipRefs, freestreamRefs, movingGroundRefs].some(set => set.has(ref));
+  if (!face || taken) {
+    byId('pick-status').textContent = '세분화 면은 입구·출구·미끄럼·자유류·움직이는 바닥이 아닌 벽에서 고르세요.';
+    return;
+  }
+  const mirror = byId('refine-mirror').checked ? mirrorFace(face) : null;
+  const on = !refineRefs.has(ref);
+  for (const item of [face, mirror]) if (item) on ? refineRefs.add(item.ref) : refineRefs.delete(item.ref);
+  byId('pick-status').textContent = (on ? '한 단계 더 촘촘하게' : '세분화 해제') + ' · ' + wallFaceLabel(face)
+    + (mirror ? ' · 좌우 짝 포함' : '');
+  syncPorts();
+  rememberConditions();
+}
+
+// Mesh Check → Setup: the open CAD project must have the faces of the checked mesh.
+function refineCheckedFaces() {
+  const status = byId('mesh-check-refine-note');
+  const found = meshCheckRegions.flatMap(region => {
+    const face = region.center_mm && [...wallFaces.values()].find(item =>
+      Math.hypot(...item.wall_center_mm.map((value, i) => value - region.center_mm[i])) <= 1e-3 * Math.sqrt(item.wall_area_mm2));
+    return face ? [face, mirrorFace(face)].filter(Boolean) : [];
+  });
+  status.hidden = false;
+  if (!found.length) {
+    status.textContent = '지금 열린 CAD 프로젝트에서 이 면들을 찾지 못했습니다. 이 메쉬를 만든 CAD 프로젝트를 연 뒤 다시 누르세요.';
+    return;
+  }
+  // The faces already refined for this mesh stay refined, or fixing one part would undo another.
+  const already = new Set((shownRun?.setup?.refined_faces ?? []).map(saved => saved.ref));
+  if (found.every(face => already.has(face.ref))) {
+    status.textContent = '이 면들은 이 메쉬에서 이미 한 단계 더 촘촘합니다. 배경 메쉬 길이를 줄이거나 경계층 두께를 줄여 보세요.';
+    return;
+  }
+  for (const saved of shownRun?.setup?.refined_faces ?? []) if (wallFaces.has(saved.ref)) refineRefs.add(saved.ref);
+  for (const face of found) refineRefs.add(face.ref);
+  syncPorts();
+  rememberConditions();
+  status.textContent = '면 ' + refineRefs.size + '개를 Setup의 세분화 면에 넣었습니다. 메쉬 조건을 확인하고 메쉬를 다시 만드세요.';
+  location.hash = '#domain-preview';
+}
+byId('mesh-check-refine').onclick = refineCheckedFaces;
+byId('refine-pick').onclick = () => {
+  setActivePort('refine');
+  byId('pick-status').textContent = '3D에서 촘촘하게 할 면을 클릭하세요. 다시 클릭하면 해제됩니다.';
+};
+byId('refine-clear').onclick = () => {
+  refineRefs.clear();
+  syncPorts();
+  rememberConditions();
+};
+
 function setPort(role, ref) {
+  if (role === 'refine') {
+    toggleRefinedFace(ref);
+    return;
+  }
   const gdlRef = gdlEnabled() ? byId('gdl-face').value : '';
   if (role === 'wall') {
     const face = planarFaces.get(ref);
@@ -1449,7 +1622,7 @@ const conditionFields = ['fluid', 'rho', 'mu', 'temperature', 'reference-pressur
   'inlet-condition', 'inlet-unit', 'inlet-flow-basis', 'inlet-flow-ref', 'pemfc-area', 'pemfc-current', 'pemfc-target-lambda',
   'inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'convection-scheme', 'compute-backend', 'end-time',
   'time-step-mode', 'time-step', 'save-mode', 'save-start', 'save-video-seconds', 'save-video-fps', 'save-count', 'save-interval', 'save-vorticity', 'mesh-size', 'mesh-method',
-  'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'surface-refinement-target',
+  'width-cells', 'height-cells', 'preset-channel', 'boundary-layers', 'layer-thickness', 'curvature-refinement', 'surface-refinement-target',
   'refinement-box-level', ...boxCoordIds, 'outer-auto-role', 'ground-speed', 'gdl-enabled', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through'];
 let restoredBackend = null;
 
@@ -1471,6 +1644,9 @@ function rememberConditions() {
   values['slip-refs'] = [...slipRefs];
   values['freestream-refs'] = [...freestreamRefs];
   values['moving-ground-refs'] = [...movingGroundRefs];
+  values['refine-refs'] = [...refineRefs];
+  values['refine-mirror'] = byId('refine-mirror').checked;
+  values['body-edge-refinement'] = byId('body-edge-refinement').checked;
   values['refinement-box-enabled'] = byId('refinement-box-enabled').checked;
   values.model_chosen = modelChosen[''];
   values.backend_default = BACKEND_DEFAULT_VERSION;
@@ -1496,7 +1672,7 @@ function restoreConditions(source) {
   for (const id of ['fluid', 'rho', 'mu', 'temperature', 'reference-pressure', 'humidifier-temperature', 'inlet-condition', 'inlet-flow-basis', 'inlet-flow-ref', 'pemfc-area', 'pemfc-current', 'pemfc-target-lambda']) set(id);
   showInletUnits('', values['inlet-unit']);
   for (const id of ['inlet-value', 'outlet-mode', 'outlet-pressure', 'mode', 'flow-model', 'convection-scheme', 'end-time', 'time-step-mode',
-    'time-step', 'save-mode', 'save-start', 'save-video-seconds', 'save-video-fps', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'boundary-layers', 'layer-thickness',
+    'time-step', 'save-mode', 'save-start', 'save-video-seconds', 'save-video-fps', 'save-count', 'save-interval', 'mesh-size', 'mesh-method', 'width-cells', 'height-cells', 'preset-channel', 'boundary-layers', 'layer-thickness',
     'curvature-refinement', 'surface-refinement-target', 'refinement-box-level', ...boxCoordIds, 'outer-auto-role', 'ground-speed', 'gdl-thickness', 'gdl-layers', 'gdl-k-in', 'gdl-k-through', 'gdl-face']) set(id);
   byId('save-vorticity').checked = values['save-vorticity'] === true;
   byId('gdl-enabled').checked = values['gdl-enabled'] === true;
@@ -1504,6 +1680,9 @@ function restoreConditions(source) {
   slipRefs = new Set((Array.isArray(values['slip-refs']) ? values['slip-refs'] : []).filter(ref => planarFaces.has(ref)));
   freestreamRefs = new Set((Array.isArray(values['freestream-refs']) ? values['freestream-refs'] : []).filter(ref => planarFaces.has(ref)));
   movingGroundRefs = new Set((Array.isArray(values['moving-ground-refs']) ? values['moving-ground-refs'] : []).filter(ref => planarFaces.has(ref)));
+  refineRefs = new Set((Array.isArray(values['refine-refs']) ? values['refine-refs'] : []).filter(ref => wallFaces.has(ref)));
+  byId('refine-mirror').checked = values['refine-mirror'] !== false;
+  byId('body-edge-refinement').checked = values['body-edge-refinement'] !== false;
   modelChosen[''] = values.model_chosen === true;
   // The GPU option is enabled only once the environment answers (showEnvironment).
   restoredBackend = typeof values['compute-backend'] === 'string' ? values['compute-backend'] : null;
@@ -1566,6 +1745,7 @@ function updateDomainSection() {
 
 function clearDomain() {
   documentState = null;
+  cadChannel = null;
   domainBounds = null;
   interiorBounds = null;
   byId('project-name-note').hidden = true;
@@ -1573,10 +1753,14 @@ function clearDomain() {
   slipRefs = new Set();
   freestreamRefs = new Set();
   movingGroundRefs = new Set();
+  refineRefs = new Set();
+  wallFaces = new Map();
   viewport?.setRefinementBox(null);
   byId('domain-preview').hidden = true;
   byId('domain-volume').hidden = true;
   byId('domain-status').hidden = false;
+  shownDomain = null;
+  bodyShown = false;
   viewport?.setModel(null);
   updateDomainSection();
   renderFaceOptions();
@@ -1589,6 +1773,8 @@ function showDomain(domain, source) {
   documentState = source;
   domainBounds = domain.bounds ?? null;
   interiorBounds = domain.interior_bounds_mm ?? null;
+  wallFaces = new Map(domain.faces.filter(face => typeof face.ref === 'string' && face.wall_area_mm2 > 0)
+    .map(face => [face.ref, face]));
   planarFaces = new Map(domain.faces.filter((face) =>
     typeof face.ref === 'string' && face.area_mm2 > 0 && Array.isArray(face.center_mm),
   ).map((face) => [face.ref, face]));
@@ -1607,6 +1793,8 @@ function showDomain(domain, source) {
   setActivePort('inlet');
   if (viewport) {
     byId('domain-preview').hidden = false;
+    shownDomain = domain;
+    bodyShown = false;
     viewport.setModel({domain});
     viewport.setFocus('domain');
     viewport.setView('iso');
@@ -1628,13 +1816,17 @@ async function loadDomain(source) {
   }
   try {
     const previous = previousPorts(source);
-    const {domain, revision, ports: found, preferredPorts} = await request('/api/flow/domain', previous ? {...source, previousPorts: previous} : source);
+    const {domain, revision, ports: found, preferredPorts, serpentine} = await request('/api/flow/domain', previous ? {...source, previousPorts: previous} : source);
     if (version === domainVersion) {
       currentRevision = revision;
+      const sizes = [serpentine?.channel, serpentine?.depth];
+      cadChannel = sizes.every(value => value > 0) ? Math.min(...sizes) : null;
       showDomain(domain, source);
       byId('project-name-note').hidden = !documentState || Boolean(projectName(source)?.trim());
       if (documentState) {
+        byId('preset-channel').value = '';
         const restored = restoreConditions(source);
+        fillPresetChannel();
         restorePorts(preferredPorts ?? found);
         if (restored) byId('pick-status').textContent += ' 지난 해석 조건(유체·입구·솔버·메쉬)를 불러왔습니다.';
       }
@@ -2957,7 +3149,19 @@ function steadyConvergenceIteration(rows, turbulent) {
   return Math.min(steadyIterationLimit, Math.ceil(end));
 }
 
+// The server judges the drag of a long steady run (cfd_case.steady_advice); the user decides.
+function showSteadyAdvice(run) {
+  const advice = run?.steady_advice;
+  const show = Boolean(advice && run.status === 'running' && run.stage === 'foamRun' && !run.finish_requested
+    && !run.stop_requested && requestingFinish !== run.id && !adviceDismissed.has(run.id));
+  byId('steady-advice').hidden = !show;
+  if (show) byId('steady-advice-text').textContent = formatCount(advice.iteration) + '회를 계산했지만 최근 400회 동안 Cd가 '
+    + format(advice.cd_band_percent, '%') + ' 폭으로 변하고 평균이 ' + format(advice.cd_drift_percent, '%')
+    + ' 움직였습니다. 비정상 해석의 평균을 쓰는 것을 권장합니다.';
+}
+
 function showProgress(run) {
+  showSteadyAdvice(run);
   const output = byId('open-run-output');
   output.hidden = run?.status !== 'complete';
   output.textContent = run?.mesh_only ? '생성 메쉬 보기' : '해석 결과 보기';
@@ -3085,10 +3289,11 @@ function download(id, run, key, filename) {
 // A boundary face region (mesh_preview patch_regions): one CAD face or one smooth wall area.
 const regionKey = (patch, region) => patch + '#' + region;
 
-function surfaceEdges(data, hidden = null) {
+function surfaceEdges(data, hidden = null, only = null) {
   const edges = new Map();
   const points = data.points_mm;
   for (const [patch, polygons] of Object.entries(data.patches)) {
+    if (only && patch !== only) continue;
     const regions = data.patch_regions?.[patch] ?? [];
     for (const [order, polygon] of polygons.entries()) {
       if (hidden?.has(regionKey(patch, regions[order] ?? 0))) continue;
@@ -3179,6 +3384,7 @@ async function portsForRun(runId, gdl) {
 
 // Boundary regions hidden in the mesh view, and the one picked for hiding.
 const meshHidden = new Set();
+let meshBodyOnly = false;  // External flow: the outer box hides the body in the whole-surface view.
 let meshSelected = null;
 
 function updateMeshFaceTools() {
@@ -3206,6 +3412,15 @@ function hideMeshFace() {
   meshSelected = null;
   updateMeshFaceTools();
   loadMeshPreview(false);
+}
+
+function setMeshBodyOnly(on) {
+  meshBodyOnly = on;
+  byId('mesh-body-only').setAttribute('aria-pressed', String(on));
+  if (byId('mesh-section').value) {
+    byId('mesh-section').value = '';
+    byId('mesh-section').dispatchEvent(new Event('change'));
+  } else loadMeshPreview(true);
 }
 
 function showMeshFaces() {
@@ -3256,7 +3471,9 @@ function meshModel(data, axis, surfaceWireframe, hidden = meshHidden) {
   // Boundary faces grouped by region so one can be picked and hidden; hidden
   // regions are left out (meshHidden). A section shows its cells, plus the
   // faces behind it when "단면 뒤쪽 표면" is on (the server sends only those).
+  const only = meshBodyOnly && !axis && data.patches?.body ? 'body' : null;
   for (const [patch, polygons] of Object.entries(data.patches ?? {})) {
+    if (only && patch !== only) continue;
     const regions = data.patch_regions?.[patch] ?? [];
     const byRegion = new Map();
     for (const [order, polygon] of polygons.entries()) {
@@ -3270,8 +3487,15 @@ function meshModel(data, axis, surfaceWireframe, hidden = meshHidden) {
   if (axis && data.section?.length) faces.push({id: 'section', positions: triangles(data.section), color: gridColors.section});
   const sectionEdges = axis ? data.section_edges.map(([start, end]) => [...points[start], ...points[end]]) : [];
   const edges = axis ? [...sectionEdges, ...surfaceEdges(data, hidden)]
-    : hidden.size ? surfaceEdges(data, hidden) : surfaceWireframe.edges;
-  const bounds = [...data.bounds_mm];
+    : hidden.size || only ? surfaceEdges(data, hidden, only) : surfaceWireframe.edges;
+  let bounds = [...data.bounds_mm];
+  if (only) {
+    bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (const index of data.patches.body.flat()) points[index].forEach((value, i) => {
+      bounds[i] = Math.min(bounds[i], value);
+      bounds[i + 3] = Math.max(bounds[i + 3], value);
+    });
+  }
   if (axis) {
     const coordinate = sectionAxes.indexOf(axis);
     bounds[coordinate] = bounds[coordinate + 3] = data.section_position_mm;
@@ -3465,6 +3689,8 @@ function showMeshPreview(run) {
   byId('mesh-thumbnail-status').textContent = '';
   meshBounds = null;
   meshHidden.clear();
+  meshBodyOnly = false;
+  byId('mesh-body-only').setAttribute('aria-pressed', 'false');
   meshSelected = null;
   updateMeshFaceTools();
   previewAbort?.abort();
@@ -3485,7 +3711,7 @@ function showMeshPreview(run) {
       meshViewport = createViewport(byId('mesh-canvas'), {
         inspectMesh: true, captureFrames: true, onPick: selectMeshFace, captureName: 'Mesh',
         captureDetails: () => ({title: 'Mesh (메쉬)', lines: meshCaptureLines, id: meshRunId,
-          project: shownRun?.setup?.project_name || shownRun?.label}),
+          project: shownRun?.label || shownRun?.setup?.project_name}),
       });
       const wireSlider = byId('mesh-wireframe-opacity');
       if (wireSlider) meshViewport.setWireframeOpacity(Number(wireSlider.value) / 100);
@@ -3514,7 +3740,10 @@ function showMesh(run) {
   // Gmsh meshes from domain.msh; Hex Dominant from its OpenFOAM polyMesh (mesh_quality.polymesh_quality).
   // Read when the Mesh step is open (navigateStep).
   qualityWanted = run?.files?.msh || (run?.mesh?.method === 'snappy-hex' && run.files?.mesh) ? run.id : '';
+  meshCheckWanted = mesh?.coverage ? run.id : '';
+  byId('mesh-body-only').hidden = !(mesh?.has_body && mesh.method === 'snappy-hex');
   if (!qualityWanted || document.body.dataset.step === 'mesh') loadQuality(qualityWanted);
+  if (!meshCheckWanted || document.body.dataset.step === 'mesh') loadMeshCheck(meshCheckWanted);
   if (card.hidden) return;
   if (wasHidden && location.hash === '#mesh-results') card.scrollIntoView();
   download('mesh-link', run, 'msh', 'domain.msh');
@@ -3553,6 +3782,7 @@ function showMesh(run) {
       ...(mesh.boundary_layers ? [['Layer Coverage (경계층 달성률)', format(100 * mesh.layers.average / mesh.boundary_layers, '%')
         + ' (평균 층수 / 요청 층수, 근사)']] : [])] : []),
     ...(mesh.curvature_refinement != null ? [['곡면 세분화', mesh.curvature_refinement ? formatCount(mesh.curvature_refinement) + '단계 (곡면 셀 1/' + 2 ** mesh.curvature_refinement + ')' : '끔']] : []),
+    ...(shownRun?.setup?.body_edge_refinement ? [['물체 모서리 보강', '켬 (모서리 한 단계 더 세분화)']] : []),
     ...layerRegionRows(mesh),
     ['절점', formatCount(mesh.nodes)],
     ['입구 면적', formatArea(mesh.inlet_area_mm2)],
@@ -3566,7 +3796,8 @@ function showMesh(run) {
   byId('mesh-data').replaceChildren(...rows.filter(([, value]) => !/^[—\s/]+$/.test(value))
     .map(([term, value]) => description(term, value)));
   // The overall average hides a wall part with no layers (e.g. a small cylinder): say where.
-  const bare = (mesh?.layer_regions ?? []).filter(region => region.faces && region.minimum === 0);
+  // An external-flow mesh has its own verdict table (loadMeshCheck).
+  const bare = (mesh?.coverage ? [] : mesh?.layer_regions ?? []).filter(region => region.faces && region.minimum === 0);
   // An imported body can have dozens of such faces; name a few and leave the rest to the details below.
   const bareNames = bare.slice(0, 3).map(layerRegionName).join(', ')
     + (bare.length > 3 ? ` 외 ${bare.length - 3}개 (전체는 아래 Mesh Details)` : '');
@@ -3581,7 +3812,7 @@ function showMesh(run) {
 }
 
 function chartPublication(host, run, name, xLabel, xUnit, yLabel, yUnit, series, options = {}) {
-  const project = run?.setup?.project_name || run?.project_name || run?.label;
+  const project = run?.label || run?.setup?.project_name || run?.project_name;
   const {panel, ...axes} = options;
   setChartPublication(host, {name, project, id: run?.id, xLabel, xUnit,
     panels: [{yLabel, yUnit, series, ...panel}], ...axes});
@@ -3813,6 +4044,7 @@ function resultChecks(run, type, aero) {
     else if (type !== 'external' && drop?.avg_state) add(...averagingCheck('압력차', drop, value => format(value, 'Pa')));
     else add('비정상 · 평균 안정성 미판정');
   }
+  if (run.mesh_standard && summary.steady_converged === true) add('유로 표준 메쉬 · 압력차 메쉬 영향 약 ' + run.mesh_standard.mesh_percent + ' %');
   add('유량 불일치 ' + format(summary.flux_imbalance_percent, '%'));
   if (reynolds) add('Re ' + formatCount(Math.round(reynolds.re)) + ' · ' + (sst ? 'k-ω SST' : '층류'),
     reynoldsWarns(reynolds) ? reynoldsText({...reynolds, peak: false}) : '');
@@ -3851,6 +4083,9 @@ function resultDetails(run, type, aero) {
     summary.outlet_pressure_pa && ['Inlet / Outlet Pressure (입구 / 출구 평균 압력)',
       format(summary.inlet_pressure_pa) + ' / ' + format(summary.outlet_pressure_pa, 'Pa')],
     resultExtras.drop && !external && ['Final Pressure Drop (최종 시점 압력차)', format(summary.pressure_drop_pa, 'Pa')],
+    run.mesh_standard && summary.steady_converged === true && ['Channel Mesh Standard (유로 표준 메쉬)',
+      '채널당 ' + format(run.mesh_standard.cells_across) + '셀 · 메쉬 영향 약 ' + run.mesh_standard.mesh_percent
+        + ' % · 2차 대류항과 약 ' + run.mesh_standard.scheme_percent + ' %'],
     ['Maximum Speed (최대 속력)', format(summary.max_speed_m_s, 'm/s')],
     ['Mean Speed (셀 평균 속력)', format(summary.mean_speed_m_s, 'm/s')],
     setup?.gdl && ['GDL (두께 · K 면/두께)', format(setup.gdl.thickness_mm, 'mm') + ' · ' + format(setup.gdl.permeability_in_plane_m2)
@@ -3891,6 +4126,8 @@ function renderResultSummary(run) {
   byId('result-checks').replaceChildren(...checks.map(([text, warning]) => listItem(text, warning)));
   byId('result-warnings').replaceChildren(...(warnings.length ? warnings.map(text => listItem(text, true))
     : run.result_source === 'sample' ? [] : [listItem('자동 확인 항목에 경고 없음 · 메쉬 독립성은 따로 확인하세요.', false)]));
+  byId('continue-transient').hidden = !(run.setup?.mode === 'steady' && externalFlow(run.setup)
+    && aero?.cd_state === 'oscillating' && canReuseMesh(run));
   byId('field-data').replaceChildren(...resultDetails(run, type, aero).map(([term, value]) => description(term, value)));
 }
 
@@ -4112,6 +4349,16 @@ function showRun(run) {
     if (run.status === 'complete' && document.body.dataset.step === 'run') navigateStep('results');
   }
   refreshButtons();
+  if (run && pendingTransient) {
+    const ended = ['complete', 'failed', 'stopped'].includes(run.status);
+    const wanted = run.id === pendingTransient;
+    if (!wanted || ended) pendingTransient = null;  // Another run was opened, or the wait is over.
+    if (wanted && run.status === 'complete') {
+      openMeshSolveDialog({continueTransient: true});
+      if (!byId('mesh-solve-dialog').open) notice('request-error', '비정상 해석 창을 열지 못했습니다. 실행 환경을 확인한 뒤 Mesh 탭의 저장 메쉬 해석에서 Transient (비정상)을 선택하세요.');
+    }
+    else if (wanted && ended) notice('request-error', '정상 해석을 마무리하지 못해 비정상 해석 창을 열지 않았습니다. 실행 상태의 오류를 확인하세요.');
+  }
 }
 
 // What the page opens on without ?run=: the run in progress, else the newest one of the open project.
@@ -4183,6 +4430,8 @@ async function submitRun(event) {
       layer_thickness_mm: byId('layer-thickness').valueAsNumber || null,
       curvature_refinement: Number(byId('curvature-refinement').value),
       surface_refinement_target: byId('surface-refinement-target').value,
+      refine_refs: [...refineRefs],
+      body_edge_refinement: bodyEdges(),
       refinement_box: refinementBoxRequest()} : {}),
     slip_refs: [...slipRefs],
     freestream_refs: [...freestreamRefs],
@@ -4595,7 +4844,14 @@ function syncSavedFlowSweep(fillDefaults = false) {
   }
 }
 
-function openMeshSolveDialog() {
+// Seconds for the inlet flow to pass 40 body lengths (length = sqrt of the frontal area): 10 to forget the
+// initial field, as cfd_case.AVERAGING_BODY_LENGTHS, and 30 to average. Two digits; null without a body.
+function suggestedTransientEnd(run) {
+  const seconds = 40 * Math.sqrt(run.summary?.aerodynamics?.frontal_area_m2) / Math.abs(run.setup.inlet_speed_m_s);
+  return seconds > 0 && Number.isFinite(seconds) ? Number(seconds.toPrecision(2)) : null;
+}
+
+function openMeshSolveDialog({continueTransient = false} = {}) {
   if (submitting || !canReuseMesh(shownRun) || !canRunSolver()) return;
   solveSource = shownRun;
   const setup = solveSource.setup;
@@ -4610,7 +4866,8 @@ function openMeshSolveDialog() {
     'pemfc-area': setup.pemfc?.active_area_cm2 ?? 1,
     'pemfc-current': setup.pemfc?.current_density_a_cm2 ?? 1,
     'compute-backend': defaultComputeBackend(),
-    mode: setup.mode, 'end-time': setup.end_time_s ?? 0.1,
+    mode: continueTransient ? 'transient' : setup.mode,
+    'end-time': setup.end_time_s ?? (continueTransient && suggestedTransientEnd(solveSource)) ?? 0.1,
     'time-step-mode': setup.time_step_mode ?? (setup.step_count ? 'fixed' : 'adaptive'),
     'time-step': setup.step_count ?? setup.requested_step_count
       ?? Math.max(1, Math.min(100000, Math.round((setup.end_time_s ?? 0.1) / (setup.time_step_s ?? 0.001)))),
@@ -4647,6 +4904,7 @@ function openMeshSolveDialog() {
     + format(setup.mesh_mm, 'mm') + ' · 입구 면적 ' + formatArea(inletArea);
   solveSourceEl.title = solveSource.id;
   showTransientFields('saved-');
+  if (continueTransient) byId('saved-init-steady').checked = !byId('saved-init-steady').disabled;
   const sweepToggle = byId('saved-flow-sweep-enabled');
   if (sweepToggle) sweepToggle.checked = false;
   if (byId('saved-flow-sweep-values')) byId('saved-flow-sweep-values').value = '';
@@ -4764,6 +5022,7 @@ document.querySelectorAll('[data-mesh-view]').forEach((button) => {
 byId('mesh-fit').onclick = () => meshViewport?.fit();
 byId('mesh-hide-face').onclick = hideMeshFace;
 byId('mesh-show-faces').onclick = showMeshFaces;
+byId('mesh-body-only').onclick = () => setMeshBodyOnly(!meshBodyOnly || Boolean(byId('mesh-section').value));
 byId('mesh-clip').onchange = () => { stopMeshSweep(); stopMeshPreload(); loadMeshPreview(false).then(() => startMeshPreload()); };
 const meshSliceModeSelect = byId('mesh-slice-mode');
 if (meshSliceModeSelect) {
@@ -4916,6 +5175,7 @@ if (meshSweepExportBtn) {
     const savedPos = slider.value;
     const id = meshRunId;
     const clip = byId('mesh-clip').checked;
+    const savedName = shownRun?.label || shownRun?.setup?.project_name;
     const output = document.createElement('canvas');
     const scale = Math.min(1, 960 / canvas.clientWidth, 640 / canvas.clientHeight);
     output.width = Math.max(2, 2 * Math.round(canvas.clientWidth * scale / 2));
@@ -4953,7 +5213,7 @@ if (meshSweepExportBtn) {
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `flowform-${id}-mesh-${axis}-sweep.webm`;
+      link.download = publicationName(savedName, ['메쉬', axis.toUpperCase() + '스윕'], id, 'webm');
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       if (meshSweepStatusEl) meshSweepStatusEl.textContent = 'WebM 저장 완료';
@@ -4994,9 +5254,11 @@ byId('mesh-position').onchange = () => {
     loadMeshPreview(false, {interactive: false});
   }
 };
-byId('solve-mesh-button').onclick = openMeshSolveDialog;
+byId('solve-mesh-button').onclick = () => openMeshSolveDialog();
+byId('continue-transient').onclick = () => openMeshSolveDialog({continueTransient: true});
 byId('mesh-solve-form').onsubmit = submitSavedMesh;
-byId('mesh-solve-dialog').onclose = () => { solveSource = null; };
+// The close event waits for the next painted frame; a dialog reopened before it keeps its new source.
+byId('mesh-solve-dialog').onclose = event => { if (!event.currentTarget.open) solveSource = null; };
 byId('mesh-solve-dialog').oncancel = (event) => { if (submitting) event.preventDefault(); };
 byId('mesh-solve-cancel').onclick = () => byId('mesh-solve-dialog').close();
 byId('flow-form').onsubmit = submitRun;
@@ -5014,7 +5276,7 @@ byId('stop-run').onclick = async () => {
   await controlRun('stop', {});
   if (!shownRun?.stop_requested) button.disabled = false;
 };
-byId('finish-run').onclick = async () => {
+async function finishShownRun() {
   const run = shownRun;
   if (!run || requestingFinish || run.finish_requested || run.stop_requested) return;
   requestingFinish = run.id;
@@ -5026,11 +5288,22 @@ byId('finish-run').onclick = async () => {
     if (shownRun?.id === run.id) shownRun = null;
     await refresh();
   } catch (error) {
+    pendingTransient = null;
     notice('request-error', error.message);
   } finally {
     requestingFinish = null;
     showProgress(shownRun);
   }
+}
+byId('finish-run').onclick = finishShownRun;
+byId('advice-finish').onclick = finishShownRun;
+byId('advice-transient').onclick = () => {
+  pendingTransient = shownRun?.id;
+  finishShownRun();
+};
+byId('advice-continue').onclick = () => {
+  adviceDismissed.add(shownRun?.id);
+  showSteadyAdvice(shownRun);
 };
 byId('live-inlet').onsubmit = async event => {
   event.preventDefault();
@@ -5180,6 +5453,9 @@ let qualityRun = '';
 let residualKey = '';
 let residualRequest;
 let qualityWanted = '';
+let meshCheckWanted = '';
+let meshCheckRun = '';
+let meshCheckRegions = [];
 let storageRead = false;
 function navigateStep(step, updateURL = true) {
   const active = stepLinks.find(link => link.dataset.step === step) || stepLinks[0];
@@ -5193,6 +5469,7 @@ function navigateStep(step, updateURL = true) {
   }
   if (updateURL && location.hash !== active.hash) history.pushState(null, '', active.hash);
   if (active.dataset.step === 'mesh' && qualityWanted) loadQuality(qualityWanted);
+  if (active.dataset.step === 'mesh' && meshCheckWanted) loadMeshCheck(meshCheckWanted);
   if (active.dataset.step === 'history' && !storageRead) refreshStorage();
   reportUiState();
 }
@@ -5340,6 +5617,50 @@ function renderSpectrum(title, stats, reverse, formatValue = format, unit = '') 
   section.append(heading, summary, distribution, bands);
   return section;
 }
+// Verdict on an external-flow mesh (app.mesh_check, cfd_case.mesh_verdict).
+async function loadMeshCheck(id) {
+  if (meshCheckRun === id) return;
+  meshCheckRun = id;
+  byId('mesh-check').hidden = true;
+  meshCheckRegions = [];
+  showMeshCheckMarkers();
+  if (!id) return;
+  try {
+    const check = await request(runPath + '/' + id + '/mesh-check');
+    if (meshCheckRun !== id || !check.rows.length) return;
+    const failed = check.rows.filter(row => !row.passed).length;
+    byId('mesh-check').hidden = false;
+    byId('mesh-check-summary').dataset.passed = String(!failed);
+    byId('mesh-check-summary').textContent = failed ? '기준에 못 미친 항목이 ' + failed + '개 있습니다. 해석 전에 확인하세요.'
+      : '모든 항목이 기준을 만족합니다.';
+    byId('mesh-check-rows').replaceChildren(...check.rows.map(row => {
+      const line = document.createElement('tr');
+      line.dataset.passed = String(row.passed);
+      line.append(...[row.label, row.limit, row.value, row.passed ? '통과' : '미달']
+        .map(text => Object.assign(document.createElement('td'), {textContent: text})));
+      return line;
+    }));
+    meshCheckRegions = check.regions;
+    byId('mesh-check-weak').hidden = !check.regions.length;
+    byId('mesh-check-regions').replaceChildren(...check.regions.map(region => Object.assign(document.createElement('li'), {
+      textContent: (region.name === 'walls_body' ? '평면 벽' : layerRegionName({name: region.name}))
+        + ' (' + region.point_mm.map(v => format(v)).join(', ') + ' mm) · 부족한 면적은 차체의 ' + format(region.lost_percent, '%')
+        + ' · 평균 ' + format(region.average) + '층',
+    })));
+    showMeshCheckMarkers();
+  } catch (error) {
+    if (meshCheckRun !== id) return;
+    meshCheckRun = '';
+    notice('mesh-preview-status', error.message);
+  }
+}
+
+function showMeshCheckMarkers() {
+  const shown = byId('mesh-check-markers').checked ? meshCheckRegions : [];
+  meshViewport?.setPathOverlay({lines: [], markers: shown.map(region => ({point: region.point_mm, color: '#f3a354'}))});
+}
+byId('mesh-check-markers').addEventListener('change', showMeshCheckMarkers);
+
 async function loadQuality(id) {
   if (qualityRun === id) return;
   qualityRun = id;

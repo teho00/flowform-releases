@@ -1,7 +1,7 @@
 // Every-step time history of a transient run (app.send_time_history): one signal
 // plotted with its mean, amplitude and dominant frequency (cfd_case.oscillation)
 // from an analysis start time that skips the start-up.
-import {formatDisplayNumber} from '/cad-view.js';
+import {formatDisplayNumber, shortRunId} from '/cad-view.js';
 import {setChartPublication} from '/publication-export.js';
 
 const byId = (id) => document.getElementById(id);
@@ -17,7 +17,7 @@ const FORCE_SIGNALS = [['drag_n', 'Drag Force (항력)', 'N'], ['lift_n', 'Lift 
 const LEFT = 78, RIGHT = 688, TOP = 14, BOTTOM = 176;
 const REFRESH_MS = 3000;
 const COMPARE_COLORS = ['#ffbd79', '#c5a6ff', '#f788a4'];
-const titleOf = record => (record.label || record.setup.project_name || '유동해석') + ' · ' + record.id.slice(-6);
+const titleOf = record => (record.label || record.setup.project_name || '유동해석') + ' · ' + shortRunId(record.id);
 
 export function createTimeHistory(request, {onStartChange, opensOnDrag} = {}) {
   const panel = byId('results-trace');
@@ -158,7 +158,7 @@ export function createTimeHistory(request, {onStartChange, opensOnDrag} = {}) {
     const series = traces.map(({series, offset, name}) => ({name,
       points: series.time.map((t, i) => [t - offset, series.values[i]])}));
     if (Number.isFinite(mean)) series.push({name: 'Mean', points: [[cutoff, mean], [end - primaryOffset, mean]]});
-    setChartPublication(plot, {name: 'time-history-' + data.signal, project: run.setup.project_name || run.label, id: run.id,
+    setChartPublication(plot, {name: 'time-history-' + data.signal, project: run.label || run.setup.project_name, id: run.id,
       xLabel: minTime < 0 ? 'Time from Flow Change' : 'Time', xUnit: 's', xDomain,
       panels: [{yLabel: signalName.split(' · ').at(-1).split(' (')[0], yUnit: unitOf(data.signal),
         yDomain: [lo, hi], series}]});

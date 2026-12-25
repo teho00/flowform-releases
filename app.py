@@ -891,7 +891,8 @@ class FlowRuns(Runs):
     def condition_key(setup):
         keys = ("mode", "fluid", "rho", "mu", "inlet", "outlet", "outlet_pressure_pa", "gdl",
                 "slip_faces", "freestream_faces", "moving_ground_faces", "ground_speed_m_s",
-                "curvature_refinement", "surface_refinement_target", "refinement_box", "cad_revision")
+                "curvature_refinement", "surface_refinement_target", "refinement_box", "refined_faces", "body_edge_refinement",
+                "cad_revision")
         data = [flow_setup.flow_model(setup), flow_setup.convection_scheme(setup),
                 setup.get("outlet_mode", "target"), *(setup.get(k) for k in keys)]
         return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
@@ -902,6 +903,31 @@ class FlowRuns(Runs):
         _, marker, entities = step.partition(b"DATA;")
         entities = re.sub(rb"'Open CASCADE STEP translator [0-9.]+ [0-9]+'", b"'OCCT'", entities)
         return hashlib.sha256(entities if marker else step).hexdigest()
+
+    def mesh_check(self, source):
+        """Verdict on an external-flow mesh, with the saved meshes of the same shape and layer settings."""
+        def key(setup):
+            names = ("inlet", "outlet", "slip_faces", "freestream_faces", "moving_ground_faces", "curvature_refinement",
+                     "surface_refinement_target", "refinement_box", "refined_faces", "body_edge_refinement",
+                     "boundary_layers", "layer_thickness_mm")
+            return [setup.get(name) for name in names]
+
+        folder = self.directory / source["id"] / "case"
+        mesh = json.loads((folder / "mesh.json").read_text(encoding="utf-8"))
+        family = []
+        if mesh.get("coverage"):
+            shape = self.geometry_key(folder)
+            for run in self.list():
+                case = self.directory / run["id"] / "case"
+                if run["status"] != "complete" or key(run["setup"]) != key(source["setup"]):
+                    continue
+                try:
+                    other = json.loads((case / "mesh.json").read_text(encoding="utf-8"))
+                    if other.get("coverage") and self.geometry_key(case) == shape:
+                        family.append({"cells": other["cells"], "average": other["coverage"]["average"]})
+                except (OSError, ValueError):
+                    continue
+        return {"rows": cfd_case.mesh_verdict(mesh, family), "regions": (mesh.get("coverage") or {}).get("regions", [])}
 
     def mesh_comparison(self, source):
         condition = self.condition_key(source["setup"])
@@ -1551,6 +1577,7 @@ class FlowRuns(Runs):
             applied = [row.get("ml_min") for row in run.get("inlet_history", [])] + [run.get("applied_ml_min")]
             detail["reynolds"] = flow_setup.reynolds(run["setup"], applied)
             detail["mach"] = flow_setup.mach(run["setup"], rates_ml_min=applied)
+            detail["mesh_standard"] = flow_setup.channel_mesh_standard(run["setup"])
             pemfc = run["setup"].get("pemfc")
             area_mm2 = run["setup"].get("inlet", {}).get("area_mm2")
             if pemfc and area_mm2:
@@ -1668,6 +1695,7 @@ class FlowRuns(Runs):
                 )
             snappy = self.log_path(run, FLOW_LOGS["snappy"]).read_text(encoding="utf-8", errors="replace")
             regions = cfd_case.snappy_layer_regions(case, snappy, mesh["wall_regions"], setup.get("boundary_layers", 3))
+            coverage = cfd_case.layer_coverage(case, mesh["wall_regions"], setup.get("boundary_layers", 3), setup)
             if (case / "system" / "mergeWallsDict").is_file():
                 self.run_command(
                     run, case, "mergeWalls", command(env, case, "createPatch", "-overwrite", "-dict", "mergeWallsDict"),
@@ -1683,6 +1711,8 @@ class FlowRuns(Runs):
             raise RuntimeError("snappyHexMesh 메쉬가 checkMesh를 통과하지 못했습니다. 목표 메쉬 길이나 경계층 수를 바꿔 보세요.")
         report = cfd_case.snappy_report(snappy, check)
         report["layer_regions"] = regions
+        if coverage:
+            report["coverage"] = coverage
         covered = [row["minimum"] for row in regions if row["faces"]]
         if covered and all(value is not None for value in covered) and "layers" in report:
             report["layers"]["minimum"] = min(covered)
@@ -1812,6 +1842,10 @@ class FlowRuns(Runs):
                                 early_state["done"] = True
                                 cfd_case.write_json(case / "early_converged.json", {**hit, "residuals": early_state["recent"]})
                                 (case / "flowformStop").touch()
+                            elif drag_hist and prev_step % 100 == 0:
+                                advice = cfd_case.steady_advice(drag_hist)
+                                if advice != run.get("steady_advice"):
+                                    self.update(run, steady_advice=advice)
                     early_state["step"] = int(m_time[1])
                     early_state["current"] = {}
                     return
@@ -1975,7 +2009,7 @@ def configure_runs(server, directory, demo, *, flow_demo=None, cad_projects=None
 # Reading a mesh, a field or a solver log is seconds of Python work. Side by side these requests only
 # slow each other down, read the same mesh several times and hold up the run list, so they take turns.
 HEAVY_ACTIONS = {"mid-profile", "residuals", "quality-map", "mesh-preview", "contour", "history", "aero",
-                 "path-pressure", "timeline", "comparison"}
+                 "path-pressure", "timeline", "comparison", "mesh-check"}
 
 
 class Turns:
@@ -2244,6 +2278,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if action == "path-pressure":
                 self.send_path_pressure(store, run)
+                return
+            if action == "mesh-check" and store.has_mesh(run):
+                try:
+                    self.send_json(store.mesh_check(run))
+                except (OSError, KeyError, ValueError) as error:
+                    self.send_json({"error": "메쉬 판정을 읽지 못했습니다. " + str(error)}, 422)
                 return
             if action in ("timeline", "comparison") and run["status"] == "complete" and not run["mesh_only"]:
                 case = store.directory / run["id"] / "case"
@@ -2856,7 +2896,7 @@ class Handler(BaseHTTPRequestHandler):
                         run = store.get(control[1])
                         if control[2] == "finish":
                             if not store.request_finish(run):
-                                self.send_json({"error": "첫 스텝이 완료된 비정상 해석의 솔버 실행 중에 결과를 저장할 수 있습니다."}, 409)
+                                self.send_json({"error": "솔버가 첫 스텝을 끝낸 뒤부터 해석이 끝나기 전까지만 결과를 저장하고 마무리할 수 있습니다."}, 409)
                                 return
                         else:
                             if run["status"] not in ("running", "queued") or run["finish_requested"]:
@@ -3148,6 +3188,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = cad_model.preview_domain_subtract(document)
             elif self.path == "/api/flow/domain":
                 result = cad_model.flow_domain(document)
+                result["serpentine"] = cad_model.serpentine_setup(document)
                 if isinstance(document, dict) and "previousPorts" in document:
                     result["ports"] = flow_setup.match_ports(document["previousPorts"], result["domain"]["faces"])
             elif self.path == "/api/flow/runs":
@@ -3163,7 +3204,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"error": "헥스 도미넌트 메쉬는 WSL의 OpenFOAM v14로 만듭니다. "
                                     + " ".join(env["solver_problems"])}, 503)
                     return
-                step, faces = cad_model.flow_domain(document["document"], refs)
+                refine = (list(dict.fromkeys(document.get("refine_refs") or ()))
+                          if setup["mesh_method"] == flow_setup.SNAPPY_METHOD else [])
+                step, faces = cad_model.flow_domain(document["document"], refs, refine)
+                if refine:
+                    setup["refined_faces"] = list(faces[-len(refine):])
                 setup["inlet"], setup["outlet"] = faces[:2]
                 offset = 2
                 if setup.get("gdl"):

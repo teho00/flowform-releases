@@ -292,6 +292,8 @@ class RuntimeSetupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "경계층 전체 두께"):
             flow_setup.parse({**body, "mesh_method": "snappy-hex", "layer_thickness_mm": 0})
         self.assertEqual(refs, ("a", "b"))
+        with self.assertRaisesRegex(ValueError, "세분화 면"):
+            flow_setup.parse({**body, "mesh_method": "snappy-hex", "refine_refs": ["a"]})
         gdl = {"ref": "c", **flow_setup.GDL_DEFAULTS}
         setup, refs = flow_setup.parse({**body, "gdl": gdl})
         self.assertEqual(refs, ("a", "b", "c"))
@@ -594,6 +596,20 @@ class RuntimeSetupTest(unittest.TestCase):
         self.assertEqual(setup["pemfc"], {"active_area_cm2": 1.0, "current_density_a_cm2": 2.0})
         with self.assertRaisesRegex(ValueError, "표준상태 기준 온도"):
             flow_setup.parse({**base, "inlet_flow_ref_c": 15})
+
+    def test_channel_mesh_standard_only_claims_its_checked_scope(self):
+        setup = {"mode": "steady", "mesh_method": "snappy-hex", "mesh_mm": 0.05, "boundary_layers": 3,
+                 "curvature_refinement": 1, "surface_refinement_target": "curved",
+                 "serpentine": {"channel": 0.525, "depth": 0.6}}
+        found = flow_setup.channel_mesh_standard(setup)
+        self.assertAlmostEqual(found["cells_across"], 10.5)
+        self.assertEqual(found["mesh_percent"], 5)
+        self.assertIsNotNone(flow_setup.channel_mesh_standard({**setup, "mesh_mm": 0.0525}))
+        for change in ({"mesh_mm": 0.075}, {"serpentine": None}, {"serpentine": {"channel": 0.525, "depth": 0.3}},
+                       {"convection_scheme": "linearUpwind"}, {"mode": "transient"}, {"gdl": {"thickness_mm": 0.2}},
+                       {"flow_model": "kOmegaSST"}, {"boundary_layers": 2}, {"curvature_refinement": 0}):
+            with self.subTest(change=change):
+                self.assertIsNone(flow_setup.channel_mesh_standard({**setup, **change}))
 
     def test_convection_scheme_validation(self):
         base = {

@@ -4,6 +4,9 @@
 // mean inlet speed on meshes from 15,000 to 119,000 cells.
 export const COURANT_TARGET = 0.5;
 export const PEAK_SPEED_FACTOR = 2.4;
+// Flow around a body: the refined cells on its surface set the step, not the mean cell. Measured on two
+// car runs (320 mm Co 0.5: 35,000 steps in 5 s; 200 mm Co 1: 10,602 in 2 s, 3 levels): 5.0 and 4.8.
+const SURFACE_SPEED_FACTOR = 4.9;
 const STEADY_MAX_ITERATIONS = 2000;
 const STEADY_TYPICAL_ITERATIONS = 100;
 // Seconds per step before this PC has runs with the current solver settings
@@ -132,7 +135,8 @@ function stepSeconds(speed, backend, mode, flowModel, cells, processes = 1) {
  * Everything is SI except where a name says mm.
  * input: {mode, backend, cells, cellsExact, volumeMm3, sizeMm, inletAreaMm2, inletFace,
  *         hydraulicDiameterMm, rho, mu, speed, peakSpeed, endTime, fixed, stepCount,
- *         saves, lastChange, speedStats}
+ *         saves, lastChange, speedStats,
+ *         maxCourant: target of an adaptive run, surfaceMm: refined surface cell of an external flow}
  */
 export function estimateRun(input) {
   const {mode, backend, cells, volumeMm3, inletAreaMm2, rho, mu, speed} = input;
@@ -197,7 +201,10 @@ export function estimateRun(input) {
   const end = input.endTime;
   const count = input.stepCount;
   if (!(end > 0 && count > 0)) return null;
-  const courantStep = COURANT_TARGET * (cellMm / 1000) / (PEAK_SPEED_FACTOR * peak);
+  // A fixed step is judged against COURANT_TARGET below, whatever the adaptive target says.
+  const target = !input.fixed && input.maxCourant > 0 ? input.maxCourant : COURANT_TARGET;
+  const courantStep = target * (input.surfaceMm > 0 ? input.surfaceMm / SURFACE_SPEED_FACTOR : cellMm / PEAK_SPEED_FACTOR)
+    / 1000 / peak;
   const baseStep = end / count;
   let deltaT, steps, limitedBy, courant = null;
   if (input.fixed) {

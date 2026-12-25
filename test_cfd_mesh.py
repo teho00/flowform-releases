@@ -95,6 +95,33 @@ class MeshTests(unittest.TestCase):
             xs = [float(line.split()[1]) for line in stl.splitlines() if line.strip().startswith("vertex")]
             self.assertAlmostEqual(max(xs), 0.003)
 
+    def test_snappy_surface_keeps_refined_curved_and_flat_walls_apart(self):
+        plane = {"origin": [0, 0, 0], "x": [1, 0, 0], "y": [0, 1, 0]}
+        document = {
+            "version": 1, "domainCut": None,
+            "operations": [
+                {"type": "extrude", "profile": "circle", "x": 8, "y": 5, "z": 0, "radius": 2, "height": 4},
+                {"type": "sketch", "id": "base", "plane": plane, "entities": [
+                    {"id": "outer", "kind": "rectangle", "x": 0, "y": 0, "width": 20, "length": 10}]}],
+            "domainSubtract": {"sketch": "base", "region": "outer", "distance": 8, "excludeBodies": ["body-1-1"]}}
+        faces = cad_model.flow_domain(document)["domain"]["faces"]
+        ends = [next(f["ref"] for f in faces if f.get("center_mm") and abs(f["center_mm"][0] - x) < 1e-6) for x in (0, 20)]
+        side = next(f["ref"] for f in faces if not f.get("center_mm"))
+        top = next(f["ref"] for f in faces if f.get("center_mm") and abs(f["center_mm"][2] - 4) < 1e-6 and f["area_mm2"] < 20)
+        step, picked = cad_model.flow_domain(document, ends, [side, top])
+        with tempfile.TemporaryDirectory(prefix="openfoam-mesh-test-") as temporary:
+            case = Path(temporary)
+            (case / "domain.step").write_bytes(step)
+            (case / "setup.json").write_text(json.dumps({
+                "inlet": picked[0], "outlet": picked[1], "refined_faces": picked[2:], "mesh_mm": 2,
+                "mesh_method": "snappy-hex", "curvature_refinement": 1}), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(HERE / "cfd_mesh.py"), str(case)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            regions = json.loads((case / "mesh.json").read_text(encoding="utf-8"))["wall_regions"]
+        self.assertEqual({name for name, region in regions.items() if region.get("refined")}, {"walls_curve_1", "walls_flat_1"})
+        with self.assertRaisesRegex(ValueError, "촘촘하게"):
+            cad_model.flow_domain(document, ends, [ends[0]])
+
     def test_snappy_surface_rejects_meshes_over_the_hex_dominant_limit(self):
         import cfd_mesh
 

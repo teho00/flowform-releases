@@ -66,6 +66,18 @@ def match_face(gmsh, surfaces, descriptor, label):
     return matches[0]
 
 
+def match_wall(gmsh, surfaces, descriptor):
+    """The wall, flat or curved, with this centroid and area: spline faces integrate a little differently here."""
+    occ, center = gmsh.model.occ, coordinates(descriptor["center_mm"], 3)
+    area = positive_number(descriptor["area_mm2"], "세분화 면 면적")
+    near = 1e-3 * math.sqrt(area)
+    matches = [tag for tag in surfaces if math.isclose(area, occ.getMass(2, tag), rel_tol=1e-3)
+               and math.dist(center, occ.getCenterOfMass(2, tag)) <= near]
+    if len(matches) != 1:
+        raise ValueError("STEP에서 더 촘촘하게 할 면을 하나로 찾지 못했습니다. 메쉬 설정에서 세분화 면을 다시 선택하세요.")
+    return matches[0]
+
+
 def elements(gmsh, dimension, tag, element_type):
     types, labels, _ = gmsh.model.mesh.getElements(dimension, tag)
     if len(types) != 1 or types[0] != element_type or not len(labels[0]):
@@ -129,11 +141,14 @@ def build_mesh(gmsh, setup):
     freestream_tags = match_role_faces("freestream_faces", "자유류 경계")
     moving_ground_tags = match_role_faces("moving_ground_faces", "움직이는 바닥")
     if method == SNAPPY_METHOD:
+        refined = {match_wall(gmsh, surfaces, face) for face in setup.get("refined_faces") or ()}
+        if refined & used_tags:
+            raise ValueError("세분화 면은 입구·출구와 다른 경계 역할이 아닌 벽이어야 합니다.")
         return snappy_surface(gmsh, volume, surfaces, inlet, outlet, size,
                               setup.get("curvature_refinement", 0),
                               target=setup.get("surface_refinement_target", "curved"),
                               slip=slip_tags, freestream=freestream_tags,
-                              moving_ground=moving_ground_tags)
+                              moving_ground=moving_ground_tags, refined=refined)
     if method in HEX_MESH_METHODS:
         from cfd_sweep import generate
         return generate(gmsh, {**setup, "mesh_method": method}, surfaces, volume, inlet, outlet,
@@ -257,12 +272,13 @@ def _is_interior_face(gmsh, tag, bounds):
 
 
 def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size, refinement, target="curved",
-                   slip=(), freestream=(), moving_ground=()):
+                   slip=(), freestream=(), moving_ground=(), refined=()):
     """Named STL surface (metres) and an inside point for snappyHexMesh.
 
     The STL has one solid per port (inlet, outlet, optional slip/freestream),
     optional movingGround wall, outer flat walls ('walls'), optional interior
     body flat walls ('walls_body'), and one solid per curved wall ('walls_curve_*').
+    refined: walls to mesh one level finer; a flat one gets a solid of its own ('walls_flat_*').
     """
     occ = gmsh.model.occ
     slip_set = set(slip or ())
@@ -279,8 +295,8 @@ def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size, refinement, targ
     bounds = list(gmsh.model.getBoundingBox(3, volume))
     types = {tag: gmsh.model.getType(2, tag) for tag in sorted(walls)}
     interior = {tag: _is_interior_face(gmsh, tag, bounds) for tag in sorted(walls)}
-    outer_planar = [tag for tag, kind in types.items() if kind == "Plane" and not interior[tag]]
-    body_planar = [tag for tag, kind in types.items() if kind == "Plane" and interior[tag]]
+    outer_planar = [tag for tag, kind in types.items() if kind == "Plane" and not interior[tag] and tag not in refined]
+    body_planar = [tag for tag, kind in types.items() if kind == "Plane" and interior[tag] and tag not in refined]
     curved = [tag for tag, kind in types.items() if kind != "Plane"]
     regions = {}
     groups = {"inlet": [inlet], "outlet": [outlet]}
@@ -301,6 +317,11 @@ def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size, refinement, targ
         name = f"walls_curve_{index}"
         groups[name] = [tag]
         regions[name] = {"kind": "curved", "interior": interior[tag], "surface_type": types[tag],
+                         "center_mm": list(occ.getCenterOfMass(2, tag)), **({"refined": True} if tag in refined else {})}
+    for index, tag in enumerate((tag for tag in sorted(refined) if types[tag] == "Plane"), 1):
+        name = f"walls_flat_{index}"
+        groups[name] = [tag]
+        regions[name] = {"kind": "planar", "interior": interior[tag], "refined": True,
                          "center_mm": list(occ.getCenterOfMass(2, tag))}
     for number, (name, tags) in enumerate(groups.items(), 1):
         gmsh.model.addPhysicalGroup(2, tags, number, name)
@@ -308,8 +329,9 @@ def snappy_surface(gmsh, volume, surfaces, inlet, outlet, size, refinement, targ
     # Surface triangles follow the target size and refinement; the volume mesh
     # only has to find an inside point, so it may be coarse.
     gmsh.option.setNumber("Mesh.MeshSizeMax", size)
-    if refinement and (curved or target in ("interior", "all")):
-        scale = 2 ** refinement
+    if refined or refinement and (curved or target in ("interior", "all")):
+        # Not one level more for `refined`: the size applies to every face, and a car's STL grew to 570 MB.
+        scale = 2 ** max(refinement, 1)
         if curved:
             gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 24 * scale)
         gmsh.option.setNumber("Mesh.MeshSizeMin", size / (4 * scale))

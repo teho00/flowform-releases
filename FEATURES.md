@@ -127,7 +127,9 @@ FlowForm
 | 단면 속도 벡터 화살표(방향·크기·색·밀도)와 배경 컨투어 투명도(0~100 %) | ✅ | X·Y·Z 단면 전용, 벡터 켤 때 배경 자동 40 %(0 % = 벡터만), 재생·WebM 연동 | `flow_contours.section_vectors`, `channel_ui/contour-view.js` |
 | 색 범위 직접 입력 | ✅ | 물리량별, 페이지를 새로 열면 자동 | |
 | CSV(전체 셀), 케이스 ZIP, 메쉬 파일 다운로드 | ✅ | | |
-| 메싱 방법 확립(PEMFC 유로 35, 자동차 풍동 36)과 메쉬 프리셋 | ⏳35·36 | 단계와 통과 기준은 HANDOFF 명세 | `HANDOFF.md` |
+| 메쉬 판정표(층 면적·좌우·간격 비) ✅, 면별 세분화 ✅, 물체 모서리 보강 ✅, 층 부족 면 자동 보완 | ⏳37 | 자동 보완만 남음 | `HANDOFF.md` 37 명세 |
+| 유로 표준 메쉬 프리셋(채널당 10셀)과 결과의 메쉬 영향 표시 | ✅ | 정상 층류·GDL 없음에서 확인. 실측 비교는 자료 대기(35-E) | `flow_setup.channel_mesh_standard`, `flow.js` `channelPreset` · [유로 표준 메쉬](docs/VALIDATION.md#channel-standard) |
+| 풍동 메쉬 프리셋(자동차 36-F) | ⏳36 | 메쉬 기준은 통과, 비정상 해석은 중단 | `HANDOFF.md` |
 | 메쉬 독립성 GCI(3단계 계산) | ✅ | 정상 해석. 형상마다 확인 필요 | `flow_setup.grid_convergence` |
 | 유량 묶음 실행과 ΔP–Q 비교 | ✅ | 저장 메쉬에서 정상 해석 2~12개 조건 순차 실행 | [사용법](docs/USER_GUIDE.md#results) |
 | 설계 비교 표·CSV, 메쉬 비교 표, 높이별 속력 프로파일 | ✅ | 모델·메쉬·유체·GDL 혼합 경고, 수렴 미기록 구분, 조건별 ΔP–Q 곡선과 GCI 수렴 건수 표시 | `app.py` `mesh_comparison` |

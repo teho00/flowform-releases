@@ -3,7 +3,7 @@ import {captureLength, createViewport, formatCount, formatDisplayNumber as forma
 
 import {MAX_CUSTOM_FPS, MAX_PLAYBACK_SECONDS, MIN_CUSTOM_FPS, blendPosition, blendScenes, customPlaybackPlan, playbackPlan} from '/contour-playback.js';
 import {VIDEO_PRESETS, encodeVideo, encodeWebm, estimateVideoBytes, mp4Available, sweepPlan, webmAvailable} from '/contour-webm.js';
-import {setChartPublication} from '/publication-export.js';
+import {publicationName, setChartPublication} from '/publication-export.js';
 
 const colors = [
   [31, 41, 98], [33, 90, 170], [18, 153, 172],
@@ -744,7 +744,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     }
     svg('text',{x:responseLeft,y:149},'0 s'); svg('text',{x:responseRight,y:149,'text-anchor':'end'},format(end)+' s');
     svg('line',{id:'response-cursor',x1:responseRight,x2:responseRight,y1:12,y2:125,stroke:'var(--ink, #fff)','stroke-dasharray':'3 3'});
-    setChartPublication(graph, {name: 'flow-response', project: captureRun?.setup?.project_name || captureRun?.label,
+    setChartPublication(graph, {name: 'flow-response', project: captureRun?.label || captureRun?.setup?.project_name,
       id: runId, xLabel: 'Time', xUnit: 's', xDomain: [0, end],
       panels: [['ml_min', inlet.speed ? 'Inlet Speed' : 'Inlet Flow', inlet.unit], ['pressure_drop_pa', 'Pressure Drop', 'Pa']].map(([key, name, unit]) => ({
         yLabel: name, yUnit: unit, series: [{name, points: frames.map(frame => [Number(frame.time), key === 'ml_min' ? frame[key] / inlet.factor : frame[key]]),
@@ -1125,6 +1125,10 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     };
   }
 
+  // File name parts: where the picture was taken and which run it shows.
+  const sectionName = (axis, data) => axis ? axis.toUpperCase() + captureLength(data.position_mm).replace(/\s+/g, '') : '표면';
+  const runName = () => captureRun?.label || captureRun?.setup?.project_name;
+
   function captureDetails(colorMap) {
     const palette = colorMap === 'viridis' ? viridis : colors;
     if (!shown) return {title: 'Contours (유동 컨투어)'};
@@ -1161,7 +1165,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
     const outward = setup.inlet?.normal;
     const inletDirection = outward?.length === 3 && outward.every(Number.isFinite) ? outward.map(value => -value) : null;
     return {title: fieldTitle, lines, legends, inletDirection, project: geometry, id: runId,
-      subject: colorMap ? ['contour', fieldKey, colorMap].join('-') : null};
+      subject: [fieldKey, sectionName(axis, data), colorMap === 'viridis' && 'viridis']};
   }
 
   function publicationModel() {
@@ -1329,7 +1333,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
         }
         collectCachedRange(id, exportField, rangeKeys);
       }
-      let previous;
+      const savedName = runName();
+      let previous, section;
       const blob = await encodeVideo(output, plan, async (index, slot) => {
         const slotKey = usesSlots
           ? (plan.slots[slot].mix <= 1e-6 ? plan.slots[slot].from : plan.slots[slot].mix >= 1 - 1e-6 ? plan.slots[slot].to : -1 - slot)
@@ -1344,6 +1349,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
           } else data = await fetchContour(keys[slot], signal, true);
           signal.throwIfAborted();
           shown = {data, axis: currentAxis, wireframe, ports};
+          section ??= sectionName(currentAxis, data);
           paint(chosenPalette);
           viewport.setFocus('domain');
           byId('frame-time').textContent = sceneTime(data, true);
@@ -1358,9 +1364,8 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'FlowForm-' + id + '-' + exportField
-        + (chosenPaletteName === 'viridis' ? '-viridis' : '')
-        + (blended ? '-interpolated' : '') + '.' + chosenFormat;
+      link.download = publicationName(savedName, [exportField, section,
+        chosenPaletteName === 'viridis' && 'viridis', blended && '보간'], id, chosenFormat);
       document.body.append(link);
       link.click();
       link.remove();
@@ -2134,6 +2139,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
       const title = (byId('contour-sample').hidden ? '' : '시험용 데이터 · ') + field.selectedOptions[0].textContent;
       const output = videoCanvas();
       const context = output.getContext('2d');
+      const savedName = runName();
       try {
         const [wireframe, ports] = await Promise.all([wireframeForRun(id), portsForRun(id, gdl)]);
         controller.signal.throwIfAborted();
@@ -2158,7 +2164,7 @@ export function createContourPanel(request, wireframeForRun, portsForRun, saveTh
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = `flowform-${id}-${exportField}-${currentAxis}-sweep.webm`;
+        link.download = publicationName(savedName, [exportField, currentAxis.toUpperCase() + '스윕'], id, 'webm');
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         if (sweepStatusEl) sweepStatusEl.textContent = 'WebM 저장 완료';
@@ -2379,7 +2385,7 @@ export function pairedContours(request) {
       ctx.fillStyle=bar;ctx.fillRect(x,canvas.height-90,1160,20);
       ctx.fillStyle='white';ctx.fillText(p.querySelector('.pair-values').textContent,x,canvas.height-28);
     });
-    canvas.toBlob(blob=>{if(!blob)return;const a=document.createElement('a');a.download='FlowForm-'+runs.map(r=>r.id).join('-')+'.png';
+    canvas.toBlob(blob=>{if(!blob)return;const a=document.createElement('a');a.download=publicationName('비교',[el('field').value,el('axis').value.toUpperCase()||'표면'],runs.map(r=>r.id),'png');
       a.href=URL.createObjectURL(blob);a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);});
   };
   return selected=>{

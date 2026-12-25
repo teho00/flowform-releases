@@ -6,6 +6,7 @@ import json
 import math
 import re
 from bisect import bisect_left, bisect_right
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -755,6 +756,30 @@ def step_responses(times, values, changes):
     return responses
 
 
+STEADY_ADVICE_MIN_ITERATIONS = 1000
+
+
+def steady_advice(drag_history):
+    """Why a steady external run is unlikely to converge, or None.
+
+    Judged on the window of the oscillation stop: past STEADY_ADVICE_MIN_ITERATIONS without an early
+    stop, the drag still swings by more than that stop accepts or its mean still moves. The run is
+    not stopped; flow.js showSteadyAdvice lets the user choose.
+    """
+    if len(drag_history) < STEADY_ADVICE_MIN_ITERATIONS:
+        return None
+    window = drag_history[-OSC_STOP_WINDOW:]
+    half = OSC_STOP_WINDOW // 2
+    mean = math.fsum(window) / OSC_STOP_WINDOW
+    if not math.isfinite(mean) or not mean:
+        return None
+    band = 100 * (max(window) - min(window)) / abs(mean)
+    drift = 100 * abs(math.fsum(window[half:]) - math.fsum(window[:half])) / half / abs(mean)
+    if band <= OSC_STOP_CD_BAND_MAX_PERCENT and drift <= OSC_STOP_CD_DRIFT_PERCENT:
+        return None
+    return {"iteration": len(drag_history), "cd_band_percent": band, "cd_drift_percent": drift}
+
+
 def pressure_drop_stability(history):
     """Use up to 100 samples for display. Early stop requires the full window."""
     if len(history) < 2:
@@ -918,6 +943,17 @@ def effective_steady_iterations(steps, converged=None, band_percent=None, settle
 SNAPPY_MESH = "snappyMesh"  # Untouched copy of the snappyHexMesh polyMesh, reused by later runs.
 
 
+def write_body_surface(source, target, names):
+    """Copy the named solids of an ASCII STL, for the feature edges of the body alone."""
+    keep = False
+    with source.open(encoding="ascii") as lines, target.open("w", encoding="ascii", newline="\n") as output:
+        for line in lines:
+            if line.startswith("solid "):
+                keep = line.split()[1] in names
+            if keep:
+                output.write(line)
+
+
 def write_snappy(case, setup, mesh):
     """Dictionaries for a snappyHexMesh mesh of the named STL from cfd_mesh.snappy_surface.
 
@@ -940,10 +976,15 @@ vertices ( {vertices} );
 blocks ( hex (0 1 2 3 4 5 6 7) ({counts[0]} {counts[1]} {counts[2]}) simpleGrading (1 1 1) );
 boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 7 6 2) (0 4 7 3) (1 2 6 5) ); }} );
 """)
-    foam_file(case, "system", "surfaceFeaturesDict", "dictionary",
-              'surfaces ("domain.stl");\nincludedAngle 150;\n')
     layers = int(setup.get("boundary_layers", 3))
     wall_regions = mesh.get("wall_regions", {"walls": {"kind": "planar"}})
+    # Around a body, layers stop at its creases (window frames, wheel arches): cells one level finer
+    # along those edges, and layers carried over sharper corners. The outer box keeps its cells.
+    body = [name for name, meta in wall_regions.items() if meta.get("interior")]
+    edges = bool(setup.get("body_edge_refinement") and body)
+    body_file = ' "body.stl"' if edges else ""
+    foam_file(case, "system", "surfaceFeaturesDict", "dictionary",
+              f'surfaces ("domain.stl"{body_file});\nincludedAngle 150;\n')
     ports = {"inlet": "patch", "outlet": "patch"}
     if mesh.get("has_slip") or setup.get("slip_faces"):
         ports["slip"] = "patch"
@@ -964,8 +1005,16 @@ boundary ( defaultFaces {{ type patch; faces ( (0 3 2 1) (4 5 6 7) (0 1 5 4) (3 
             level = refinement if meta.get("interior") else 0
         else:
             level = refinement if meta.get("kind") == "curved" else 0
+        level += bool(meta and meta.get("refined"))
         levels.append(f"{name} {{ level ({level} {level}); patchInfo {{ type {kind}; }} }}")
     surfaces = "\n                ".join(levels)
+    features = '{ file "domain.eMesh"; level 0; }'
+    layer_angle = "featureAngle 60;"
+    if edges:
+        # snappyHexMesh also merges the faces of a cell that meet at less than featureAngle before it
+        # adds layers. At 130° that would cut the right-angled edges of the box and the body.
+        layer_angle = "featureAngle 130;\n    mergeFaces no;"
+        features += f' {{ file "body.eMesh"; level {refinement + 1}; }}'
     wall_layers = " ".join(
         f"{name} {{ nSurfaceLayers {0 if meta.get('moving_ground') else layers}; }}"
         for name, meta in wall_regions.items())
@@ -1005,7 +1054,7 @@ castellatedMeshControls
     minRefinementCells 0;
     maxLoadUnbalance 0.1;
     nCellsBetweenLevels 2;
-    features ( {{ file "domain.eMesh"; level 0; }} );
+    features ( {features} );
     refinementSurfaces
     {{
         domain
@@ -1037,7 +1086,7 @@ addLayersControls
     layers {{ {wall_layers} }}
     {sizing}
     nGrow 0;
-    featureAngle 60;
+    {layer_angle}
     slipFeatureAngle 30;
     nRelaxIter 5;
     nSmoothSurfaceNormals 1;
@@ -1063,6 +1112,8 @@ mergeTolerance 1e-6;
     source = case / "domain.stl"
     if source.is_file():
         (geometry / "domain.stl").write_bytes(source.read_bytes())
+        if edges:
+            write_body_surface(source, geometry / "body.stl", set(body))
     interior_names = [name for name, meta in wall_regions.items() if meta.get("interior")]
     outer_names = [name for name, meta in wall_regions.items()
                    if not meta.get("interior") and not meta.get("moving_ground")]
@@ -1146,6 +1197,179 @@ def snappy_layer_regions(case, log, wall_regions, requested):
                         row["minimum"] = int(min(map(float, counts)))
         regions.append(row)
     return regions
+
+
+def patch_layer_counts(case, names):
+    """{patch: layers on each of its faces} from the nSurfaceLayers field snappyHexMesh wrote."""
+    path = next((case / time / "nSurfaceLayers" for time in ("0", "constant")
+                 if (case / time / "nSurfaceLayers").is_file()), None)
+    if path is None:
+        return {}
+    values, counts = dict(PATCH_BLOCK.findall(foam_text(path))), {}
+    patches = read_boundary_patches(case / "constant" / "polyMesh" / "boundary")
+    for name in names:
+        size, field = patches.get(name, (0, 0))[1], values.get(name, "")
+        uniform = re.search(rf"\bvalue\s+uniform\s+({NUMBER})\s*;", field)
+        listing = re.search(r"\bvalue\s+nonuniform\s+List<scalar>\s+(\d+)\s*\(([^()]*)\)", field)
+        if size and uniform:
+            counts[name] = np.full(size, float(uniform[1]))
+        elif size and listing and int(listing[1]) == size:
+            counts[name] = np.array(listing[2].split(), dtype=float)
+    return {name: row for name, row in counts.items() if row.size == patches[name][1]}
+
+
+def patch_face_geometry(mesh, names):
+    """{patch: (areas, centres)}, reading only the points and faces those patches use."""
+    patches = {name: value for name, value in read_boundary_patches(mesh / "boundary").items() if name in names and value[1]}
+
+    def rows(path, wanted):
+        """Entries of an ASCII OpenFOAM list whose index is in the sorted list `wanted`."""
+        def entries(stream):
+            """One text per entry: a face with more than ten points is written over several lines."""
+            entry = ""
+            for line in stream:
+                entry += line
+                if ")" in line:
+                    yield entry
+                    entry = ""
+
+        with path.open(encoding="ascii") as stream:
+            for line in stream:
+                if line.strip() == "(":
+                    break
+            position, stream = 0, entries(stream)
+            for index in wanted:
+                yield next(islice(stream, index - position, None))
+                position = index + 1
+
+    wanted = sorted(i for start, count in patches.values() for i in range(start, start + count))
+    faces = [list(map(int, line[line.index("(") + 1:line.index(")")].split())) for line in rows(mesh / "faces", wanted)]
+    used = sorted({i for face in faces for i in face})
+    points = np.array([line.strip()[1:-1].split() for line in rows(mesh / "points", used)], dtype=float).reshape(-1, 3)
+    local = {number: i for i, number in enumerate(used)}
+    areas, centres = np.empty(len(faces)), np.empty((len(faces), 3))
+    by_size = {}
+    for i, face in enumerate(faces):
+        by_size.setdefault(len(face), []).append(i)
+    for members in by_size.values():
+        corners = points[np.array([[local[p] for p in faces[i]] for i in members])]
+        middle = corners.mean(axis=1)
+        spokes = corners - middle[:, None]
+        areas[members] = np.linalg.norm(np.cross(spokes, np.roll(spokes, -1, axis=1)).sum(axis=1), axis=1) / 2
+        centres[members] = middle
+    row = {number: i for i, number in enumerate(wanted)}
+    return {name: (areas[row[start]:row[start] + count], centres[row[start]:row[start] + count])
+            for name, (start, count) in patches.items()}
+
+
+COVERAGE_ENOUGH_LAYERS = 3
+COVERAGE_ZONE_MIN_PERCENT = 2.0  # Smaller zones (a mirror tip) say little about the body.
+
+
+def layer_coverage(case, wall_regions, requested, setup):
+    """Area share of the body in an external flow that has wall layers, before its patches are merged.
+
+    Zones are four equal lengths along the flow, each split at half height. "regions" lists the faces
+    that lose most area below COVERAGE_ENOUGH_LAYERS, with a point on such a face for the 3D view.
+    None without layers, body or axes.
+    """
+    axes = aero_axes(setup) if requested and external_flow(setup) else None
+    counts = patch_layer_counts(case, [n for n, meta in wall_regions.items() if meta.get("interior")]) if axes else {}
+    if not counts:
+        return None
+    geometry = patch_face_geometry(case / "constant" / "polyMesh", set(counts))
+    names = list(counts)
+    layers = np.concatenate([counts[n] for n in names])
+    areas = np.concatenate([geometry[n][0] for n in names])
+    centres = np.concatenate([geometry[n][1] for n in names])
+    owner = np.repeat(np.arange(len(names)), [counts[n].size for n in names])
+    enough = min(COVERAGE_ENOUGH_LAYERS, requested)
+    total = float(areas.sum())
+    if not total > 0:
+        return None
+
+    def share(selected):
+        area = float(areas[selected].sum())
+        weight = areas[selected] / area
+        return {"area_percent": 100 * area / total, "one_percent": 100 * float(weight[layers[selected] >= 1].sum()),
+                "enough_percent": 100 * float(weight[layers[selected] >= enough].sum()),
+                "average": float((weight * layers[selected]).sum())}
+
+    along, up = centres @ np.array(axes["drag_dir"], float), centres @ np.array(axes["lift_dir"], float)
+    part = np.minimum(3, (4 * (along - along.min()) / max(np.ptp(along), 1e-12)).astype(int))
+    high = up > (up.min() + up.max()) / 2
+    zones = []
+    for i, place in enumerate(("앞", "중간 앞", "중간 뒤", "뒤")):
+        for top, level in ((False, "아래"), (True, "위")):
+            selected = (part == i) & (high == top)
+            if areas[selected].sum() >= COVERAGE_ZONE_MIN_PERCENT / 100 * total:
+                zones.append({"name": f"{place} · {level}", **share(selected)})
+    regions = []
+    for i, name in enumerate(names):
+        thin = (owner == i) & (layers < enough)
+        lost = float(areas[thin].sum())
+        if lost > 0:
+            middle = areas[thin] @ centres[thin] / lost
+            point = centres[thin][np.argmin(np.linalg.norm(centres[thin] - middle, axis=1))]
+            regions.append({"name": name, "center_mm": wall_regions[name].get("center_mm"), "lost_percent": 100 * lost / total, **share(owner == i),
+                            "point_mm": (1000 * point).tolist()})
+    regions.sort(key=lambda region: -region["lost_percent"])
+    # Left and right only mean something for a body that is itself symmetric about its middle.
+    side = centres @ np.cross(axes["drag_dir"], axes["lift_dir"])
+    left = side > (side.min() + side.max()) / 2
+    halves = (share(left), share(~left)) if left.any() and not left.all() else None
+    symmetric = halves and abs(halves[0]["area_percent"] - halves[1]["area_percent"]) <= 1
+    return {"requested": requested, "enough_layers": enough, "area_m2": total, **share(np.ones(layers.size, bool)),
+            "zones": zones, "regions": regions[:8],
+            "side_difference": abs(halves[0]["average"] - halves[1]["average"]) if symmetric else None}
+
+
+# Proposed limits (HANDOFF task 37), from one car on three meshes: not a published standard.
+VERDICT_ONE = (90, 80)  # Whole body, worst zone: area % with at least one layer.
+VERDICT_ENOUGH = (80, 70)  # The same for COVERAGE_ENOUGH_LAYERS.
+VERDICT_SIDE_LAYERS = 0.1
+VERDICT_SPACING_RATIO = 1.3
+VERDICT_LAYER_SPREAD = 0.5
+
+
+def mesh_verdict(mesh, family=()):
+    """Rows {label, limit, value, passed} judging an external-flow mesh before it is solved.
+
+    family: {cells, average} of meshes of the same shape and layer settings, this one included.
+    """
+    coverage = mesh.get("coverage")
+    if not coverage:
+        return []
+    rows = []
+
+    def add(label, limit, value, passed):
+        rows.append({"label": label, "limit": limit, "value": value, "passed": bool(passed)})
+
+    angle = mesh.get("max_non_orthogonality_deg")
+    add("checkMesh", "통과", "통과" + (f" · 최대 비직교각 {angle:.3g}°" if angle is not None else ""), True)
+    enough = coverage["enough_layers"]
+    checks = [("one_percent", "1층 이상", VERDICT_ONE)]
+    if enough > 1:
+        checks.append(("enough_percent", f"{enough}층 이상", VERDICT_ENOUGH))
+    for key, label, (whole, zone) in checks:
+        add(f"{label} 면적 · 전체", f"{whole} % 이상", f"{coverage[key]:.3g} %", coverage[key] >= whole)
+        if coverage["zones"]:
+            worst = min(coverage["zones"], key=lambda item: item[key])
+            add(f"{label} 면적 · 최저 부위", f"{zone} % 이상", f"{worst[key]:.3g} % ({worst['name']})", worst[key] >= zone)
+    if coverage.get("side_difference") is not None:
+        add("좌우 평균 층 수 차이", f"{VERDICT_SIDE_LAYERS} 이하", f"{coverage['side_difference']:.2g}",
+            coverage["side_difference"] <= VERDICT_SIDE_LAYERS)
+    ordered = sorted({row["cells"]: row for row in family}.values(), key=lambda row: row["cells"])
+    here = next((i for i, row in enumerate(ordered) if row["cells"] == mesh.get("cells")), None)
+    if here is not None and len(ordered) > 1:
+        near = ordered[max(0, min(here - 1, len(ordered) - 3)):][:3]
+        ratios = [(b["cells"] / a["cells"]) ** (1 / 3) for a, b in zip(near, near[1:])]
+        add(f"메쉬 간격 비 · {len(near)}개 비교", f"{VERDICT_SPACING_RATIO} 이상", " / ".join(f"{r:.3f}" for r in ratios),
+            min(ratios) >= VERDICT_SPACING_RATIO)
+        spread = max(row["average"] for row in near) - min(row["average"] for row in near)
+        add(f"평균 층 수 차이 · {len(near)}개 비교", f"{VERDICT_LAYER_SPREAD} 이하",
+            f"{spread:.2f} ({' / '.join(format(row['average'], '.2f') for row in near)})", spread <= VERDICT_LAYER_SPREAD)
+    return rows
 
 
 def gdl_flux(case, time):

@@ -104,6 +104,15 @@
                 <p class="subtle" id="wall-note">나머지 면에는 고정 벽과 무미끄럼 조건을 적용합니다.</p>
                 <p class="subtle" id="blockage-preview" role="status" hidden></p>
                 <h3 class="group-title">Mesh Settings (메쉬 설정)</h3>
+                <div id="mesh-preset">
+                  <div class="field-pair">
+                    <label class="field">Channel Size (채널 폭·깊이 중 작은 값) · mm
+                      <input type="number" id="preset-channel" min="0.001" step="any" placeholder="예: 0.525">
+                    </label>
+                    <button type="button" class="secondary-button" id="preset-apply">PEMFC Channel Preset<br>(유로 표준 메쉬 적용)</button>
+                  </div>
+                  <p class="subtle" id="preset-note" role="status"></p>
+                </div>
                 <label class="field">Mesh Method (메쉬 방식)
                   <select id="mesh-method">
                     <option value="snappy-hex" selected>Hex Dominant (헥스 도미넌트 · snappyHexMesh)</option>
@@ -134,6 +143,19 @@
                   </label>
                 </div>
                 <p class="subtle" id="surface-refinement-note"></p>
+                <div class="field" id="body-edges-wrap" hidden>
+                  <label class="check-field"><input type="checkbox" id="body-edge-refinement" checked> Body Edge Refinement (물체 모서리 보강)</label>
+                  <p class="subtle">꺾인 모서리만 한 단계 촘촘하게 하고 그 위로 경계층을 이어 쌓습니다. 셀이 조금 늘어납니다.</p>
+                </div>
+                <div class="field" id="refine-faces-wrap">
+                  <span>Refined Faces (한 단계 더 촘촘하게 할 면)</span>
+                  <div class="slip-actions">
+                    <button type="button" class="secondary-button" id="refine-pick">3D에서 면 고르기</button>
+                    <button type="button" class="secondary-button" id="refine-clear" disabled>선택 해제</button>
+                  </div>
+                  <label class="check-field"><input type="checkbox" id="refine-mirror" checked> 좌우 짝인 면도 함께</label>
+                  <p class="subtle" id="refine-summary" role="status"></p>
+                </div>
                 <div class="field refinement-box-field" id="refinement-box-wrap">
                   <label class="check-field"><input type="checkbox" id="refinement-box-enabled">Wake / Region Box (후류·관심 영역 세분화 박스)</label>
                   <div id="refinement-box-fields" class="refinement-box-fields" hidden>
@@ -497,6 +519,7 @@
                 <label title="Slip (미끄럼 외벽)"><input type="radio" name="pick-role" value="slip"><i class="port-color slip" aria-hidden="true"></i>미끄럼</label>
                 <label title="Freestream (자유류)"><input type="radio" name="pick-role" value="freestream"><i class="port-color freestream" aria-hidden="true"></i>자유류</label>
                 <label title="Moving Ground (움직이는 바닥)"><input type="radio" name="pick-role" value="movingGround"><i class="port-color moving-ground" aria-hidden="true"></i>이동 바닥</label>
+                <label id="pick-refine" title="Refined Face (더 촘촘하게 할 면)"><input type="radio" name="pick-role" value="refine"><i class="port-color refine" aria-hidden="true"></i>세분화</label>
                 <label id="pick-gdl" hidden title="GDL Contact Face"><input type="radio" name="pick-role" value="gdl"><i class="port-color gdl" aria-hidden="true"></i>GDL</label>
               </fieldset>
               <div class="view-buttons">
@@ -563,6 +586,7 @@
                   <div class="view-buttons" aria-label="메쉬 보기 방향">
                     <button type="button" id="mesh-section-view" hidden>단면 정면</button>
                     <button type="button" id="mesh-fit">맞춤</button>
+                    <button type="button" id="mesh-body-only" aria-pressed="false" hidden>물체만 보기</button>
                   </div>
                   <details class="contour-menu">
                     <summary>표시 · 면 도구</summary>
@@ -645,6 +669,21 @@
               <p id="mesh-solve-availability" class="subtle"></p>
               <dl id="mesh-quality-summary" class="metrics mesh-readouts" hidden></dl>
               <p class="subtle" id="mesh-layer-note" role="status" hidden></p>
+              <section class="mesh-assessment mesh-check" id="mesh-check" aria-labelledby="mesh-check-title" hidden>
+                <h3 id="mesh-check-title">Mesh Check (해석 전 메쉬 판정)</h3>
+                <p id="mesh-check-summary" role="status"></p>
+                <table>
+                  <thead><tr><th scope="col">항목</th><th scope="col">기준</th><th scope="col">결과</th><th scope="col">판정</th></tr></thead>
+                  <tbody id="mesh-check-rows"></tbody>
+                </table>
+                <div id="mesh-check-weak" hidden>
+                  <label class="check-field"><input type="checkbox" id="mesh-check-markers" checked> 층이 부족한 면을 3D에 점으로 표시</label>
+                  <ol id="mesh-check-regions"></ol>
+                  <button type="button" class="secondary-button" id="mesh-check-refine">이 면들을 다음 메쉬에서 한 단계 더 촘촘하게</button>
+                  <p class="subtle" id="mesh-check-refine-note" role="status" hidden></p>
+                </div>
+                <p class="subtle">기준은 자동차 형상 하나로 정한 제안값이며 공인 기준이 아닙니다. 표면 y⁺는 해석해 봐야 알 수 있어 여기에 없습니다.</p>
+              </section>
               <section class="mesh-assessment" aria-labelledby="quality-title">
                 <details class="mesh-help">
                   <summary>비직교각 · 크기 비 판정 기준</summary>
@@ -709,6 +748,15 @@
                   <div id="run-finish-card"><dt id="run-finish-label">예상 완료 시각</dt><dd id="run-finish">—</dd></div>
                 </dl>
                 <p id="run-timing-note" class="subtle" hidden></p>
+                <section id="steady-advice" class="notice steady-advice" aria-labelledby="steady-advice-title" hidden>
+                  <h3 id="steady-advice-title">정상 해석으로 수렴하기 어려워 보입니다</h3>
+                  <p id="steady-advice-text" role="status"></p>
+                  <div class="steady-advice-actions">
+                    <button id="advice-transient" class="primary" type="button">비정상으로 이어서 해석</button>
+                    <button id="advice-finish" class="secondary-button" type="button">지금까지 결과로 끝내기</button>
+                    <button id="advice-continue" class="secondary-button" type="button">계속</button>
+                  </div>
+                </section>
                 <button id="open-run-output" class="secondary-button" type="button" hidden>결과 보기</button>
                 <section class="notice error run-failure" id="run-error" aria-labelledby="run-error-title" hidden>
                   <div role="alert">
@@ -988,6 +1036,7 @@
                   <dl class="metrics result-headline" id="result-headline"></dl>
                   <ul class="result-checks" id="result-checks" aria-label="신뢰성 확인"></ul>
                   <ul class="result-warnings" id="result-warnings" role="status"></ul>
+                  <button id="continue-transient" class="secondary-button continue-transient" type="button" title="저장 메쉬와 정상 결과를 초기장으로 쓰는 비정상 해석 창을 엽니다" hidden>비정상으로 이어서 해석</button>
                 </section>
                 <section id="results-path-pressure" class="chart-section" aria-labelledby="path-pressure-heading" hidden>
                   <div class="section-head">

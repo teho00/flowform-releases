@@ -708,6 +708,11 @@ def parse(body):
         if body.get("layer_thickness_mm") is not None:
             setup["layer_thickness_mm"] = number(body, "layer_thickness_mm", "경계층 전체 두께 (mm)",
                                                  minimum=0.0001, maximum=10)
+        edges = body.get("body_edge_refinement", False)
+        if type(edges) is not bool:
+            raise ValueError("물체 모서리 보강 설정이 올바르지 않습니다.")
+        if edges:
+            setup["body_edge_refinement"] = True
         box = body.get("refinement_box")
         if box is not None:
             if not isinstance(box, dict):
@@ -756,6 +761,8 @@ def parse(body):
             raise ValueError("한 면에는 한 가지 역할만 지정할 수 있습니다.")
         roles_used.update(refs_group)
     used = ports_used | roles_used
+    if setup["mesh_method"] == SNAPPY_METHOD and any(ref in used for ref in parse_ref_list("refine_refs", "세분화 면")):
+        raise ValueError("세분화 면은 입구·출구·미끄럼·자유류·움직이는 바닥이 아닌 벽에서 선택하세요.")
     raw_ground_speed = body.get("ground_speed_m_s")
     if moving_ground_refs or raw_ground_speed not in (None, ""):
         setup["ground_speed_m_s"] = (
@@ -989,6 +996,38 @@ LAMINAR_RE, TURBULENT_RE = 2000, 4000
 # Runs saved without flow_model were solved laminar.
 FLOW_MODELS = ("laminar", "kOmegaSST")
 CONVECTION_SCHEMES = ("upwind", "linearUpwind")
+
+
+# PEMFC channel mesh standard (user decision 2026-12-25, HANDOFF 35): ten cells across the
+# smaller of channel width and depth, three layers, curved walls one level finer, first-order
+# convection. flow.js channelPreset applies the same rule. The percentages are the largest seen in
+# docs/VALIDATION.md: 4.5 % above the extrapolated value (1 mm square turns), 3.8 % between schemes.
+CHANNEL_CELLS_ACROSS = 10
+CHANNEL_SIZE_TOLERANCE = 1.06  # 0.05 mm for a 0.5 mm channel up to 0.0525 mm for 0.525 mm, rounded sizes.
+CHANNEL_MESH_ERROR_PERCENT = 5
+CHANNEL_SCHEME_ERROR_PERCENT = 4
+
+
+def channel_mesh_standard(setup):
+    """Known pressure-drop uncertainty of a run meshed by the channel standard, or None.
+
+    Only for the checked scope: steady laminar flow in a CAD serpentine channel without GDL.
+    """
+    channel = setup.get("serpentine") or {}
+    sizes = [channel.get("channel"), channel.get("depth")]
+    mesh = setup.get("mesh_mm")
+    if not all(isinstance(v, (int, float)) and v > 0 for v in (*sizes, mesh)):
+        return None
+    across = min(sizes) / mesh
+    if (across * CHANNEL_SIZE_TOLERANCE < CHANNEL_CELLS_ACROSS or setup.get("mode") != "steady"
+            or setup.get("mesh_method") != SNAPPY_METHOD or setup.get("boundary_layers") != 3
+            or setup.get("layer_thickness_mm") is not None or setup.get("curvature_refinement") != 1
+            or setup.get("surface_refinement_target", "curved") != "curved"
+            or setup.get("refinement_box") or setup.get("refined_faces") or setup.get("gdl")
+            or flow_model(setup) != "laminar" or convection_scheme(setup) != "upwind"):
+        return None
+    return {"cells_across": across, "mesh_percent": CHANNEL_MESH_ERROR_PERCENT,
+            "scheme_percent": CHANNEL_SCHEME_ERROR_PERCENT}
 
 
 def flow_model(setup):

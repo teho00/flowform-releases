@@ -7,6 +7,7 @@
 .field { display: grid; align-content: start; gap: 5px; min-width: 0; margin-bottom: 12px; color: var(--muted); font-size: .85rem; line-height: 1.35; }
 .field-pair { display: grid; gap: 11px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 12px; }
 .field-pair > .field { align-content: end; margin-bottom: 0; }
+.field-pair > #preset-apply { align-self: end; margin: 0; }
 .field :is(select, input, textarea), .axis-select select, .color-range-tools :is(select, input) {
   width: 100%;
   min-width: 0;
@@ -67,6 +68,7 @@
 .port-color.slip { background: #5eead4; }
 .port-color.freestream { background: #4ade80; }
 .port-color.moving-ground { background: #facc15; }
+.port-color.refine { background: #ff6b9e; }
 .slip-field .slip-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
 .slip-field .slip-actions select { width: auto; flex: 1 1 130px; min-height: 32px; padding: 4px 8px; font-size: .78rem; }
 .slip-field .slip-actions button { padding: 5px 9px; font-size: .78rem; }
@@ -390,6 +392,17 @@ body[data-step]:not([data-step="setup"]) .setup-split-handle { display: none; }
 .stage-content > :first-child { margin-top: 0; }
 .mesh-assessment { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--field); }
 .mesh-assessment > .subtle { margin-top: 0; }
+.mesh-check { margin: 12px 0; }
+.mesh-check h3 { margin: 0 0 4px; }
+#mesh-check-summary { margin: 0 0 8px; }
+.mesh-check table { width: 100%; border-collapse: collapse; font-size: .92rem; }
+.mesh-check :is(th, td) { padding: 4px 10px 4px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+#mesh-check-weak { margin-top: 10px; font-size: .92rem; }
+#mesh-body-only[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.mesh-check td:last-child { font-weight: 700; white-space: nowrap; color: var(--success); }
+.mesh-check tr[data-passed="false"] td:last-child, #mesh-check-summary[data-passed="false"] { color: var(--warning); }
+.mesh-check > .subtle { margin: 8px 0 0; }
+#mesh-check-regions { margin: 6px 0 0; padding-left: 1.5em; }
 .mesh-heading { flex-wrap: wrap; }
 .mesh-viewport canvas { cursor: grab; }
 .run-split > .stage-visual,
@@ -1025,6 +1038,12 @@ body[data-step="history"] .flow-layout .panel { padding: 12px 16px; }
 .result-checks { display: flex; flex-wrap: wrap; gap: 5px; }
 .result-checks li { padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--field); }
 .result-warnings li { margin-top: 4px; color: var(--muted); }
+.continue-transient { margin-top: 9px; }
+.steady-advice { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--warning); border-radius: 8px; }
+.steady-advice h3 { margin: 0 0 4px; font-size: .9rem; }
+.steady-advice p { margin: 0; }
+.steady-advice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 9px; }
+.flow-workspace .steady-advice-actions button { width: auto; margin: 0; }
 .result-checks li[data-tone="warning"] { border-color: var(--warning); color: var(--warning); }
 .result-warnings li[data-tone="warning"] { color: var(--warning); }
 .flow-workspace :is(.result-headline, .mesh-readouts) > div:first-child {
